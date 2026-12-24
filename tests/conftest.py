@@ -47,6 +47,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_MCP_CALL_TIMEOUT_S", "15")
     # Extra HITL gates stay off so mock demos and existing tool calls are unchanged.
     monkeypatch.setenv("PROAGENT_TOOL_APPROVAL_REQUIRED", "")
+    # Default 30s bound. Fast mock tools finish well under this. Dedicated
+    # timeout tests lower it. 0 disables. Overrides stay empty unless a case sets them.
+    monkeypatch.setenv("PROAGENT_TOOL_TIMEOUT_S", "30")
+    monkeypatch.setenv("PROAGENT_TOOL_TIMEOUTS", "")
     # Tracing stays off so pytest does not import opentelemetry.
     monkeypatch.setenv("PROAGENT_OTEL_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_OTEL_EXPORTER", "none")

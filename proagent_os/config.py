@@ -41,6 +41,17 @@ class Settings(BaseSettings):
     # tools reuse the existing awaiting_human pause and execute-once receipt.
     # See docs/TOOLS.md.
     tool_approval_required: str = ""
+    # Per-tool execution bound for ToolRegistry.invoke. Default 30s so a stalled
+    # tool cannot hang a specialist round or a HITL resume. 0 or any value <= 0
+    # disables the default timeout. Positive values are clamped to 300s.
+    # Fast mock tools finish well under 30s, so demos and CI stay unchanged.
+    # See docs/TOOLS.md.
+    tool_timeout_s: float = 30.0
+    # Optional per-name overrides. JSON object ({"http_fetch": 10}) or
+    # name=seconds,name2=seconds. Invalid entries are logged and skipped.
+    # Resolution: this map > Tool.timeout_s > tool_timeout_s. A winning value
+    # <= 0 disables the timeout for that tool. See docs/TOOLS.md.
+    tool_timeouts: str = ""
 
     # Opt-in MCP stdio client. Default off: the adapter module is not imported,
     # no subprocess is started, and mock CI is unchanged. When enabled,
@@ -170,11 +181,29 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
-    @field_validator("tool_approval_required", mode="before")
+    @field_validator("tool_approval_required", "tool_timeouts", mode="before")
     @classmethod
     def _strip_tool_approval_required(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip()
+        return value
+
+    @field_validator("tool_timeout_s", mode="before")
+    @classmethod
+    def _coerce_tool_timeout_s(cls, value: object) -> object:
+        # Keep startup alive on a bad env value. invoke still clamps / disables.
+        if value is None or value == "":
+            return 30.0
+        if isinstance(value, bool):
+            return 30.0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 30.0
+            try:
+                return float(text)
+            except ValueError:
+                return 30.0
         return value
 
     @property

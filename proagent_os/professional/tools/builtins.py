@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
@@ -26,16 +27,19 @@ class HttpFetchTool(Tool):
         if not url:
             return ToolResult(ok=False, output=None, error="url required")
         if url.startswith("fixture://"):
-            name = url.replace("fixture://", "")
-            path = Path("fixtures") / name
-            if not path.exists():
-                return ToolResult(ok=False, output=None, error=f"fixture not found: {name}")
-            text = path.read_text(encoding="utf-8")
-            return ToolResult(ok=True, output={"url": url, "status": 200, "text": text[:8000]})
+            return await asyncio.to_thread(self._read_fixture, url)
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
             resp = await client.get(url, headers={"User-Agent": "ProAgentOS/0.1"})
             text = resp.text[:8000]
             return ToolResult(ok=True, output={"url": url, "status": resp.status_code, "text": text})
+
+    def _read_fixture(self, url: str) -> ToolResult:
+        name = url.replace("fixture://", "")
+        path = Path("fixtures") / name
+        if not path.exists():
+            return ToolResult(ok=False, output=None, error=f"fixture not found: {name}")
+        text = path.read_text(encoding="utf-8")
+        return ToolResult(ok=True, output={"url": url, "status": 200, "text": text[:8000]})
 
 
 class FileReadTool(Tool):
@@ -50,6 +54,12 @@ class FileReadTool(Tool):
     }
 
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+        del ctx
+        # Disk I/O must not block the event loop, or ToolRegistry.invoke
+        # cannot enforce asyncio.wait_for on the deadline.
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: Dict[str, Any]) -> ToolResult:
         path_str = arguments.get("path", "")
         path = Path(path_str)
         allowed_roots = [Path("fixtures").resolve(), Path("data").resolve(), Path("skills").resolve()]
@@ -81,9 +91,12 @@ class KbSearchTool(Tool):
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         query = arguments.get("query", "")
         top_k = int(arguments.get("top_k", 5))
-        kb = KnowledgeBase()
-        hits = kb.search(ctx.tenant_id, query, top_k=top_k)
+        hits = await asyncio.to_thread(self._search, ctx.tenant_id, query, top_k)
         return ToolResult(ok=True, output={"query": query, "hits": hits})
+
+    def _search(self, tenant_id: str, query: str, top_k: int) -> Any:
+        kb = KnowledgeBase()
+        return kb.search(tenant_id, query, top_k=top_k)
 
 
 class ClockTool(Tool):
@@ -119,7 +132,8 @@ class EmitRecommendationTool(Tool):
         rationale = arguments.get("rationale") or ""
         raw_action = arguments.get("action") or {}
         action = raw_action if isinstance(raw_action, dict) else {}
-        rec = RecommendationService().create(
+        rec = await asyncio.to_thread(
+            RecommendationService().create,
             ctx.tenant_id,
             title=title,
             rationale=rationale,
@@ -207,12 +221,22 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
     ``PROAGENT_TOOL_APPROVAL_REQUIRED`` (default empty) may mark matching
     builtins as ``requires_human_approval``. ``request_run_approval`` stays
     gated either way.
-    """
-    if strict_schema is None:
-        from proagent_os.config import get_settings
 
-        strict_schema = bool(get_settings().tool_schema_strict)
-    registry = ToolRegistry(strict_schema=strict_schema)
+    ``PROAGENT_TOOL_TIMEOUT_S`` (default 30) and optional
+    ``PROAGENT_TOOL_TIMEOUTS`` are copied onto the registry. ``invoke``
+    bounds ``tool.run`` with that policy. ``0`` disables the default.
+    """
+    from proagent_os.config import get_settings
+    from proagent_os.professional.tools.timeout import parse_tool_timeouts
+
+    settings = get_settings()
+    if strict_schema is None:
+        strict_schema = bool(settings.tool_schema_strict)
+    registry = ToolRegistry(
+        strict_schema=strict_schema,
+        default_timeout_s=settings.tool_timeout_s,
+        timeout_overrides=parse_tool_timeouts(settings.tool_timeouts),
+    )
     for tool in (
         HttpFetchTool(),
         FileReadTool(),
