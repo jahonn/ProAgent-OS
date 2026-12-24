@@ -63,6 +63,7 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9_]+")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HTTP_TRANSPORTS = frozenset({"streamable_http", "http", "streamable-http"})
 _ACCEPT = "application/json, text/event-stream"
+_MISSING = object()
 
 # Tests may assign an httpx transport so Streamable HTTP stays offline.
 # Production leaves this None.
@@ -572,6 +573,66 @@ def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
+def _host_header(hostname: str, port: Optional[int], scheme: str) -> str:
+    try:
+        literal = ipaddress.ip_address(hostname)
+        host = f"[{hostname}]" if literal.version == 6 else hostname
+    except ValueError:
+        host = hostname
+    default = 443 if scheme == "https" else 80
+    if port and port != default:
+        return f"{host}:{port}"
+    return host
+
+
+def resolve_mcp_http_connect_ip(url: str, *, allow_private_url: bool = False) -> str:
+    """Resolve ``url`` and return one address that is safe to connect to.
+
+    Unless ``allow_private_url`` is true, every resolved address must be
+    public. The returned IP is what the HTTP client should dial so a later
+    DNS change cannot redirect the socket to a private host.
+    """
+    text = (url or "").strip()
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https"):
+        raise McpClientError("MCP HTTP url scheme must be http or https")
+    host = parsed.hostname
+    if not host:
+        raise McpClientError("MCP HTTP url is missing a host")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    addresses: List[str] = []
+    if literal is not None:
+        addresses.append(str(literal))
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise McpClientError(f"MCP HTTP url host could not be resolved: {exc}") from exc
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr:
+                addresses.append(str(sockaddr[0]))
+    if not addresses:
+        raise McpClientError("MCP HTTP url host could not be resolved")
+    chosen: Optional[str] = None
+    for raw in addresses:
+        try:
+            resolved = ipaddress.ip_address(raw)
+        except ValueError as exc:
+            raise McpClientError("MCP HTTP url resolved to an unusable address") from exc
+        if not allow_private_url and _ip_is_blocked(resolved):
+            raise McpClientError("MCP HTTP url host is not a public address")
+        if chosen is None:
+            chosen = str(resolved)
+    if chosen is None:
+        raise McpClientError("MCP HTTP url host could not be resolved")
+    return chosen
+
+
 def validate_mcp_http_url(url: str, *, allow_private_url: bool = False) -> str:
     """Return a usable MCP HTTP URL or raise ``McpClientError``.
 
@@ -581,39 +642,74 @@ def validate_mcp_http_url(url: str, *, allow_private_url: bool = False) -> str:
     of this check and are never logged here.
     """
     text = (url or "").strip()
-    parsed = urlparse(text)
-    if parsed.scheme not in ("http", "https"):
-        raise McpClientError("MCP HTTP url scheme must be http or https")
-    host = parsed.hostname
-    if not host:
-        raise McpClientError("MCP HTTP url is missing a host")
-    if allow_private_url:
-        return text
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        if _ip_is_blocked(literal):
-            raise McpClientError("MCP HTTP url host is not a public address")
-        return text
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        raise McpClientError(f"MCP HTTP url host could not be resolved: {exc}") from exc
-    if not infos:
-        raise McpClientError("MCP HTTP url host could not be resolved")
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        try:
-            resolved = ipaddress.ip_address(sockaddr[0])
-        except ValueError:
-            raise McpClientError("MCP HTTP url resolved to an unusable address")
-        if _ip_is_blocked(resolved):
-            raise McpClientError("MCP HTTP url host resolves to a non-public address")
+    resolve_mcp_http_connect_ip(text, allow_private_url=allow_private_url)
     return text
+
+
+def pin_mcp_http_request(request: httpx.Request, *, allow_private_url: bool) -> httpx.Request:
+    """Rewrite ``request`` to a validated IP while keeping Host and TLS SNI."""
+    original_host = request.url.host
+    if not original_host:
+        raise McpClientError("MCP HTTP url is missing a host")
+    connect_ip = resolve_mcp_http_connect_ip(str(request.url), allow_private_url=allow_private_url)
+    parsed = urlparse(str(request.url))
+    headers = httpx.Headers(request.headers)
+    headers["Host"] = _host_header(original_host, parsed.port, parsed.scheme)
+    extensions = dict(request.extensions)
+    extensions["sni_hostname"] = original_host
+    return httpx.Request(
+        method=request.method,
+        url=request.url.copy_with(host=connect_ip),
+        headers=headers,
+        stream=request.stream,
+        extensions=extensions,
+    )
+
+
+class SsrfSafeTransport(httpx.BaseTransport):
+    """Sync transport that dials only addresses that pass the SSRF policy."""
+
+    def __init__(
+        self,
+        *,
+        allow_private_url: bool,
+        inner: Optional[httpx.BaseTransport] = None,
+    ) -> None:
+        self.allow_private_url = allow_private_url
+        self._inner = inner if inner is not None else httpx.HTTPTransport()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._inner.handle_request(
+            pin_mcp_http_request(request, allow_private_url=self.allow_private_url)
+        )
+
+    def close(self) -> None:
+        close = getattr(self._inner, "close", None)
+        if callable(close):
+            close()
+
+
+class SsrfSafeAsyncTransport(httpx.AsyncBaseTransport):
+    """Async transport that dials only addresses that pass the SSRF policy."""
+
+    def __init__(
+        self,
+        *,
+        allow_private_url: bool,
+        inner: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
+        self.allow_private_url = allow_private_url
+        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(
+            pin_mcp_http_request(request, allow_private_url=self.allow_private_url)
+        )
+
+    async def aclose(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if callable(close):
+            await close()
 
 
 def _header_value(headers: httpx.Headers, name: str) -> Optional[str]:
@@ -639,53 +735,73 @@ def _safe_session_id(raw: Optional[str]) -> Optional[str]:
     return raw
 
 
-def parse_sse_jsonrpc(payload: str, msg_id: Any) -> Any:
-    """Read SSE frames until the JSON-RPC response matching ``msg_id``."""
-    data_lines: List[str] = []
-    skipped = 0
+class _SseJsonRpcParser:
+    """Incremental SSE reader that stops at the JSON-RPC response for ``msg_id``."""
 
-    def flush() -> Optional[Any]:
-        nonlocal skipped
-        if not data_lines:
-            return None
-        blob = "\n".join(data_lines)
-        data_lines.clear()
+    def __init__(self, msg_id: Any) -> None:
+        self.msg_id = msg_id
+        self.data_lines: List[str] = []
+        self.skipped = 0
+        self.result: Any = None
+        self.matched = False
+
+    def feed_line(self, raw_line: str) -> bool:
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if line.startswith(":"):
+            return False
+        if line == "":
+            return self._flush()
+        if line.startswith("data:"):
+            self.data_lines.append(line[5:].lstrip(" "))
+        return False
+
+    def finish(self) -> Any:
+        if self.matched:
+            return self.result
+        if self._flush():
+            return self.result
+        raise McpClientError("MCP HTTP SSE stream ended without a matching JSON-RPC response")
+
+    def _flush(self) -> bool:
+        if not self.data_lines:
+            return False
+        blob = "\n".join(self.data_lines)
+        self.data_lines.clear()
         if not blob.strip():
-            return None
+            return False
         try:
             msg = json.loads(blob)
         except json.JSONDecodeError:
-            return None
+            return False
         if not isinstance(msg, dict):
-            return None
-        if msg.get("id") != msg_id:
-            skipped += 1
-            if skipped > 50:
+            return False
+        if msg.get("id") != self.msg_id:
+            self.skipped += 1
+            if self.skipped > 50:
                 raise McpClientError("MCP HTTP server sent too many unrelated messages")
-            return None
+            return False
         if "error" in msg:
             err = msg.get("error")
             message = err.get("message") if isinstance(err, dict) else str(err)
             raise McpClientError(f"JSON-RPC failed: {message}")
         if "result" not in msg:
             raise McpClientError("JSON-RPC returned no result")
-        return msg["result"]
+        self.result = msg["result"]
+        self.matched = True
+        return True
 
+
+def parse_sse_jsonrpc(payload: str, msg_id: Any) -> Any:
+    """Read SSE frames until the JSON-RPC response matching ``msg_id``."""
+    parser = _SseJsonRpcParser(msg_id)
     for raw_line in payload.splitlines():
-        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        if line.startswith(":"):
-            continue
-        if line == "":
-            found = flush()
-            if found is not None:
-                return found
-            continue
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-    found = flush()
-    if found is not None:
-        return found
-    raise McpClientError("MCP HTTP SSE stream ended without a matching JSON-RPC response")
+        if parser.feed_line(raw_line):
+            return parser.result
+    return parser.finish()
+
+
+def _http_transport_error(server: str, exc: Exception) -> McpClientError:
+    return McpClientError(f"MCP server {server!r} HTTP request failed: {exc}")
 
 
 def _jsonrpc_result(msg: Any, method: str, server: str) -> Any:
@@ -808,11 +924,10 @@ class McpHttpSession:
     def _notify_sync(self, method: str) -> None:
         body = {"jsonrpc": "2.0", "method": method}
         headers = self._base_headers(method=method, mcp_name=None, include_session=True)
-        with self._sync_client(timeout_s=self.timeout_s) as client:
-            response = client.post(self.spec.url, headers=headers, json=body)
-        if response.status_code not in (200, 202, 204):
+        status = self._post_sync_status(headers, body, timeout_s=self.timeout_s)
+        if status not in (200, 202, 204):
             raise McpClientError(
-                f"MCP server {self.spec.name!r} {method} returned HTTP {response.status_code}"
+                f"MCP server {self.spec.name!r} {method} returned HTTP {status}"
             )
 
     def _request_sync(
@@ -829,9 +944,10 @@ class McpHttpSession:
         if params is not None:
             body["params"] = params
         headers = self._base_headers(method=method, mcp_name=mcp_name, include_session=not capture_session)
-        with self._sync_client(timeout_s=self.timeout_s) as client:
-            response = client.post(self.spec.url, headers=headers, json=body)
-        if response.status_code == 404 and self.session_id and not capture_session:
+        status, resp_headers, result = self._post_sync_rpc(
+            headers, body, method, msg_id, timeout_s=self.timeout_s
+        )
+        if status == 404 and self.session_id and not capture_session:
             if retried:
                 raise McpClientError(f"MCP server {self.spec.name!r} session expired")
             self._reinitialize_sync()
@@ -843,10 +959,12 @@ class McpHttpSession:
                 retried=True,
             )
         if capture_session:
-            assigned = _safe_session_id(_header_value(response.headers, "mcp-session-id"))
+            assigned = _safe_session_id(_header_value(resp_headers, "mcp-session-id"))
             if assigned:
                 self.session_id = assigned
-        return self._read_response(response, method, msg_id)
+        if status >= 400 or result is _MISSING:
+            self._raise_http_status(method, status)
+        return result
 
     async def _request_async(
         self,
@@ -865,9 +983,10 @@ class McpHttpSession:
         if params is not None:
             body["params"] = params
         headers = self._base_headers(method=method, mcp_name=mcp_name, include_session=True)
-        async with self._async_client(timeout_s=timeout_s) as client:
-            response = await client.post(self.spec.url, headers=headers, json=body)
-        if response.status_code == 404 and self.session_id:
+        status, _resp_headers, result = await self._post_async_rpc(
+            headers, body, method, msg_id, timeout_s=timeout_s
+        )
+        if status == 404 and self.session_id:
             if retried:
                 raise McpClientError(f"MCP server {self.spec.name!r} session expired")
             await self._reinitialize_async(deadline=deadline)
@@ -878,7 +997,9 @@ class McpHttpSession:
                 deadline=deadline,
                 retried=True,
             )
-        return self._read_response(response, method, msg_id)
+        if status >= 400 or result is _MISSING:
+            self._raise_http_status(method, status)
+        return result
 
     def _reinitialize_sync(self) -> None:
         self.session_id = None
@@ -901,12 +1022,14 @@ class McpHttpSession:
             },
         }
         headers = self._base_headers(method="initialize", mcp_name=None, include_session=False)
-        async with self._async_client(timeout_s=timeout_s) as client:
-            response = await client.post(self.spec.url, headers=headers, json=body)
-        assigned = _safe_session_id(_header_value(response.headers, "mcp-session-id"))
+        status, resp_headers, result = await self._post_async_rpc(
+            headers, body, "initialize", msg_id, timeout_s=timeout_s
+        )
+        assigned = _safe_session_id(_header_value(resp_headers, "mcp-session-id"))
         if assigned:
             self.session_id = assigned
-        result = self._read_response(response, "initialize", msg_id)
+        if status >= 400 or result is _MISSING:
+            self._raise_http_status("initialize", status)
         if not isinstance(result, dict):
             raise McpClientError(f"MCP server {self.spec.name!r} initialize result was not an object")
         negotiated = result.get("protocolVersion")
@@ -916,15 +1039,121 @@ class McpHttpSession:
         note_headers = self._base_headers(
             method="notifications/initialized", mcp_name=None, include_session=True
         )
-        async with self._async_client(timeout_s=self._budget(deadline)) as client:
-            note_resp = await client.post(self.spec.url, headers=note_headers, json=note)
-        if note_resp.status_code not in (200, 202, 204):
+        note_status = await self._post_async_status(
+            note_headers, note, timeout_s=self._budget(deadline)
+        )
+        if note_status not in (200, 202, 204):
             raise McpClientError(
-                f"MCP server {self.spec.name!r} notifications/initialized returned HTTP {note_resp.status_code}"
+                f"MCP server {self.spec.name!r} notifications/initialized returned HTTP {note_status}"
             )
         self._initialized = True
 
-    def _read_response(self, response: httpx.Response, method: str, msg_id: Any) -> Any:
+    def _raise_http_status(self, method: str, status: int) -> None:
+        if 300 <= status < 400:
+            raise McpClientError(
+                f"MCP server {self.spec.name!r} returned HTTP redirect {status}"
+            )
+        raise McpClientError(
+            f"MCP server {self.spec.name!r} {method} returned HTTP {status}"
+        )
+
+    def _post_sync_status(self, headers: Dict[str, str], body: Dict[str, Any], *, timeout_s: float) -> int:
+        try:
+            with self._sync_client(timeout_s=timeout_s) as client:
+                with client.stream("POST", self.spec.url, headers=headers, json=body) as response:
+                    self._drain_limited(response.iter_bytes())
+                    if response.is_redirect:
+                        raise McpClientError(
+                            f"MCP server {self.spec.name!r} returned HTTP redirect {response.status_code}"
+                        )
+                    return response.status_code
+        except McpClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise _http_transport_error(self.spec.name, exc) from exc
+
+    async def _post_async_status(
+        self, headers: Dict[str, str], body: Dict[str, Any], *, timeout_s: float
+    ) -> int:
+        try:
+            async with self._async_client(timeout_s=timeout_s) as client:
+                async with client.stream("POST", self.spec.url, headers=headers, json=body) as response:
+                    await self._adrain_limited(response.aiter_bytes())
+                    if response.is_redirect:
+                        raise McpClientError(
+                            f"MCP server {self.spec.name!r} returned HTTP redirect {response.status_code}"
+                        )
+                    return response.status_code
+        except McpClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise _http_transport_error(self.spec.name, exc) from exc
+
+    def _post_sync_rpc(
+        self,
+        headers: Dict[str, str],
+        body: Dict[str, Any],
+        method: str,
+        msg_id: Any,
+        *,
+        timeout_s: float,
+    ) -> tuple[int, httpx.Headers, Any]:
+        try:
+            with self._sync_client(timeout_s=timeout_s) as client:
+                with client.stream("POST", self.spec.url, headers=headers, json=body) as response:
+                    if response.status_code == 404:
+                        return response.status_code, response.headers, _MISSING
+                    result = self._read_stream_sync(response, method, msg_id)
+                    return response.status_code, response.headers, result
+        except McpClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise _http_transport_error(self.spec.name, exc) from exc
+
+    async def _post_async_rpc(
+        self,
+        headers: Dict[str, str],
+        body: Dict[str, Any],
+        method: str,
+        msg_id: Any,
+        *,
+        timeout_s: float,
+    ) -> tuple[int, httpx.Headers, Any]:
+        try:
+            async with self._async_client(timeout_s=timeout_s) as client:
+                async with client.stream("POST", self.spec.url, headers=headers, json=body) as response:
+                    if response.status_code == 404:
+                        return response.status_code, response.headers, _MISSING
+                    result = await self._read_stream_async(response, method, msg_id)
+                    return response.status_code, response.headers, result
+        except McpClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise _http_transport_error(self.spec.name, exc) from exc
+
+    def _read_stream_sync(self, response: httpx.Response, method: str, msg_id: Any) -> Any:
+        self._check_stream_headers(response, method)
+        ctype = _content_type(response.headers)
+        if ctype == "text/event-stream":
+            try:
+                return self._read_sse_sync(response, msg_id)
+            except McpClientError as exc:
+                raise McpClientError(f"{method} failed: {exc}") from exc
+        raw = self._collect_bytes(response.iter_bytes())
+        return self._parse_json_body(raw, method, msg_id)
+
+    async def _read_stream_async(self, response: httpx.Response, method: str, msg_id: Any) -> Any:
+        self._check_stream_headers(response, method)
+        ctype = _content_type(response.headers)
+        if ctype == "text/event-stream":
+            try:
+                return await self._read_sse_async(response, msg_id)
+            except McpClientError as exc:
+                raise McpClientError(f"{method} failed: {exc}") from exc
+        raw = await self._acollect_bytes(response.aiter_bytes())
+        return self._parse_json_body(raw, method, msg_id)
+
+    def _check_stream_headers(self, response: httpx.Response, method: str) -> None:
         if response.is_redirect:
             raise McpClientError(
                 f"MCP server {self.spec.name!r} returned HTTP redirect {response.status_code}"
@@ -933,20 +1162,14 @@ class McpHttpSession:
             raise McpClientError(
                 f"MCP server {self.spec.name!r} {method} returned HTTP {response.status_code}"
             )
-        raw = response.content
-        if len(raw) > _MAX_LINE:
-            raise McpClientError(f"MCP server {self.spec.name!r} message exceeded 1MB")
         ctype = _content_type(response.headers)
-        text = raw.decode("utf-8", errors="replace")
-        if ctype == "text/event-stream":
-            try:
-                return parse_sse_jsonrpc(text, msg_id)
-            except McpClientError as exc:
-                raise McpClientError(f"{method} failed: {exc}") from exc
-        if ctype and ctype != "application/json":
+        if ctype and ctype not in ("application/json", "text/event-stream"):
             raise McpClientError(
                 f"MCP server {self.spec.name!r} {method} returned unsupported content type"
             )
+
+    def _parse_json_body(self, raw: bytes, method: str, msg_id: Any) -> Any:
+        text = raw.decode("utf-8", errors="replace")
         try:
             msg = json.loads(text) if text.strip() else None
         except json.JSONDecodeError as exc:
@@ -954,6 +1177,68 @@ class McpHttpSession:
         if isinstance(msg, dict) and "id" in msg and msg.get("id") != msg_id:
             raise McpClientError(f"MCP server {self.spec.name!r} {method} response id did not match")
         return _jsonrpc_result(msg, method, self.spec.name)
+
+    def _read_sse_sync(self, response: httpx.Response, msg_id: Any) -> Any:
+        parser = _SseJsonRpcParser(msg_id)
+        buf = bytearray()
+        total = 0
+        for chunk in response.iter_bytes():
+            total += len(chunk)
+            if total > _MAX_LINE:
+                raise McpClientError(f"MCP server {self.spec.name!r} message exceeded 1MB")
+            buf.extend(chunk)
+            if self._feed_sse_buffer(parser, buf):
+                return parser.result
+        if buf:
+            parser.feed_line(buf.decode("utf-8", errors="replace"))
+        return parser.finish()
+
+    async def _read_sse_async(self, response: httpx.Response, msg_id: Any) -> Any:
+        parser = _SseJsonRpcParser(msg_id)
+        buf = bytearray()
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > _MAX_LINE:
+                raise McpClientError(f"MCP server {self.spec.name!r} message exceeded 1MB")
+            buf.extend(chunk)
+            if self._feed_sse_buffer(parser, buf):
+                return parser.result
+        if buf:
+            parser.feed_line(buf.decode("utf-8", errors="replace"))
+        return parser.finish()
+
+    def _feed_sse_buffer(self, parser: _SseJsonRpcParser, buf: bytearray) -> bool:
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                return False
+            line = bytes(buf[:nl]).decode("utf-8", errors="replace")
+            del buf[: nl + 1]
+            if parser.feed_line(line):
+                return True
+
+    def _collect_bytes(self, chunks: Any) -> bytes:
+        buf = bytearray()
+        for chunk in chunks:
+            buf.extend(chunk)
+            if len(buf) > _MAX_LINE:
+                raise McpClientError(f"MCP server {self.spec.name!r} message exceeded 1MB")
+        return bytes(buf)
+
+    async def _acollect_bytes(self, chunks: Any) -> bytes:
+        buf = bytearray()
+        async for chunk in chunks:
+            buf.extend(chunk)
+            if len(buf) > _MAX_LINE:
+                raise McpClientError(f"MCP server {self.spec.name!r} message exceeded 1MB")
+        return bytes(buf)
+
+    def _drain_limited(self, chunks: Any) -> None:
+        self._collect_bytes(chunks)
+
+    async def _adrain_limited(self, chunks: Any) -> None:
+        await self._acollect_bytes(chunks)
 
     def _base_headers(
         self,
@@ -990,19 +1275,26 @@ class McpHttpSession:
             return msg_id
 
     def _client_kwargs(self, timeout_s: float) -> Dict[str, Any]:
-        kwargs: Dict[str, Any] = {
+        return {
             "timeout": httpx.Timeout(timeout_s),
             "follow_redirects": False,
         }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return kwargs
 
     def _sync_client(self, *, timeout_s: float) -> httpx.Client:
-        return httpx.Client(**self._client_kwargs(timeout_s))
+        kwargs = self._client_kwargs(timeout_s)
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        else:
+            kwargs["transport"] = SsrfSafeTransport(allow_private_url=self.spec.allow_private_url)
+        return httpx.Client(**kwargs)
 
     def _async_client(self, *, timeout_s: float) -> httpx.AsyncClient:
-        return httpx.AsyncClient(**self._client_kwargs(timeout_s))
+        kwargs = self._client_kwargs(timeout_s)
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        else:
+            kwargs["transport"] = SsrfSafeAsyncTransport(allow_private_url=self.spec.allow_private_url)
+        return httpx.AsyncClient(**kwargs)
 
 
 class McpProxyTool(Tool):

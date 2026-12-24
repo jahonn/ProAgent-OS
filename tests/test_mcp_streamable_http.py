@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
@@ -16,6 +20,7 @@ from proagent_os.professional.tools.mcp_client import (
     McpClientError,
     McpHttpSession,
     McpServerSpec,
+    SsrfSafeTransport,
     parse_mcp_server_specs,
     parse_sse_jsonrpc,
     validate_mcp_http_url,
@@ -449,3 +454,115 @@ def test_http_session_respects_expired_deadline() -> None:
             asyncio.run(session.call_tool("ping", {}, deadline=0.0))
     finally:
         session.close()
+
+
+def test_http_connect_error_is_skipped_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(
+        "proagent_os.professional.tools.mcp_client._TEST_HTTP_TRANSPORT",
+        httpx.MockTransport(boom),
+    )
+    monkeypatch.setenv("PROAGENT_MCP_ENABLED", "true")
+    monkeypatch.setenv(
+        "PROAGENT_MCP_SERVERS",
+        json.dumps([{"name": "down", "url": PUBLIC_URL}]),
+    )
+    get_settings.cache_clear()
+    registry = build_tool_registry()
+    try:
+        assert registry.get("mcp_down_ping") is None
+        assert registry.get("clock") is not None
+    finally:
+        registry.close()
+
+
+def test_sse_returns_when_matching_result_arrives_before_eof() -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            method = payload.get("method")
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            msg_id = payload.get("id")
+            if method == "initialize":
+                body = _jsonrpc_result(
+                    msg_id,
+                    {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "sse-open", "version": "0"},
+                    },
+                )
+            elif method == "tools/list":
+                body = _jsonrpc_result(msg_id, {"tools": TOOLS_PAGE_1})
+            else:
+                body = _jsonrpc_result(
+                    msg_id,
+                    {"content": [{"type": "text", "text": "pong-http"}], "isError": False},
+                )
+            frame = f"data: {json.dumps(body, separators=(',', ':'))}\n\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("MCP-Session-Id", SESSION_ID)
+            self.end_headers()
+            self.wfile.write(frame)
+            self.wfile.flush()
+            time.sleep(5)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    session = McpHttpSession(
+        McpServerSpec(
+            name="local",
+            transport="streamable_http",
+            url=f"http://{host}:{port}/mcp",
+            allow_private_url=True,
+        ),
+        timeout_s=2.0,
+    )
+    started = time.perf_counter()
+    try:
+        session.start()
+        tools = session.list_tools()
+        assert [item["name"] for item in tools] == ["ping"]
+        payload = asyncio.run(session.call_tool("ping", {}))
+        assert payload["content"][0]["text"] == "pong-http"
+        assert time.perf_counter() - started < 2.0
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_ssrf_transport_rejects_dns_rebind_to_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        calls["n"] += 1
+        ip = "8.8.8.8" if calls["n"] == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    seen: List[str] = []
+
+    class Inner(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.host or "")
+            return httpx.Response(200, json={"ok": True})
+
+    transport = SsrfSafeTransport(allow_private_url=False, inner=Inner())
+    transport.handle_request(httpx.Request("POST", "https://mcp.example.test/mcp"))
+    assert seen == ["8.8.8.8"]
+    with pytest.raises(McpClientError, match="public address"):
+        transport.handle_request(httpx.Request("POST", "https://mcp.example.test/mcp"))
+    assert seen == ["8.8.8.8"]

@@ -191,7 +191,7 @@ Streamable HTTP fields:
 | --- | --- | --- |
 | `url` | yes | Single MCP endpoint. Scheme must be `http` or `https` |
 | `headers` | no | Static request headers such as `Authorization`. Values are forwarded and never logged |
-| `allow_private_url` | no | Default `false`. When false, loopback, private, link-local, multicast, unspecified, and reserved addresses are rejected for both literal IPs and DNS results. Redirects are not followed. Set `true` only for local MCP servers in development |
+| `allow_private_url` | no | Default `false`. When false, loopback, private, link-local, multicast, unspecified, and reserved addresses are rejected for both literal IPs and DNS results. Each connection re-resolves and dials only a validated address, keeping the original hostname for Host and TLS. Redirects are not followed. Set `true` only for local MCP servers in development |
 
 Example (local process, no network):
 
