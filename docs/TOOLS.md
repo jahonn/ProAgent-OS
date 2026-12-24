@@ -1,11 +1,12 @@
-# Tool schemas and argument validation
+# Tool schemas, timeouts, and argument validation
 
 Specialists call tools through OpenAI-style function schemas (`Tool.openai_tool()` /
 `Tool.parameters`). Before a tool runs, ProAgent OS validates the model-supplied
 arguments against that JSON schema — the same idea as **OpenAI Agents FunctionTool**
 (JSON schema for args, validate before execution) and **Anthropic tool_use**
-(reject bad inputs into the observation channel). This is not a new tool DSL;
-it hardens the existing registry and builtins.
+(reject bad inputs into the observation channel). After validation,
+`ToolRegistry.invoke` bounds `tool.run` so a stalled tool cannot hang a task
+run. This is not a new tool DSL; it hardens the existing registry and builtins.
 
 ## What is shipped (stub)
 
@@ -20,6 +21,43 @@ it hardens the existing registry and builtins.
 | Trace | Tool phase may set `schema_validation_failed: true` |
 | HITL | `requires_human_approval` tools validate **before** pause; bad args become an observation, not `awaiting_human`. On approve, the same snapshot is validated **again** inside `ToolRegistry.invoke` before `run` |
 | Knob | `PROAGENT_TOOL_SCHEMA_STRICT` (default `true`) |
+| Timeout | `ToolRegistry.invoke` wraps `tool.run` in `asyncio.wait_for` when the effective timeout is `> 0`. A timeout returns `{ok:false, output:{tool, error:tool_timeout, timeout_s}, error}` and does not crash the specialist loop. Outer `CancelledError` is re-raised |
+
+## Per-tool execution timeout
+
+Production harnesses bound tool work so one hung call cannot stall the run:
+LangGraph 1.2 `TimeoutPolicy` is a per-node kill switch, and OpenAI Agents /
+Anthropic client loops likewise expect a tool result or a failure observation
+instead of an unbounded wait. ProAgent applies that idea at
+`ToolRegistry.invoke`. It is a per-invocation deadline, not a LangGraph
+runtime, not a per-tool rate limit, and not Pydantic strict mode.
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `PROAGENT_TOOL_TIMEOUT_S` | `30` | Registry default, in seconds. Fast mock tools finish well under 30s, so offline demos and CI stay unchanged. `0` or any value `<= 0` disables the default timeout. A positive value is clamped to `300`. |
+| `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-name overrides. JSON object (`{"http_fetch": 10}`) or `name=seconds,name2=seconds`. Invalid entries are logged and skipped. Startup does not fail. |
+| `Tool.timeout_s` | `None` | Optional attribute on a `Tool` subclass. `None` falls back to the registry default. |
+
+Resolution order (first match wins):
+
+1. Operator override for that registered name in `PROAGENT_TOOL_TIMEOUTS`.
+2. `tool.timeout_s` when it is not `None`.
+3. Registry default `PROAGENT_TOOL_TIMEOUT_S`.
+
+Exact numeric rule at the winning level: a finite value `<= 0` disables the
+timeout for that invocation; a finite value `> 0` is used as seconds and
+clamped to `300` when larger. An invalid operator entry is skipped, so the
+next level applies. An invalid `Tool.timeout_s` is skipped, so the registry
+default applies.
+
+On timeout, `invoke` returns
+`ToolResult(ok=False, output={"tool": name, "error": "tool_timeout", "timeout_s": <effective>}, error="Tool '<name>' timed out after <effective>s")`.
+The specialist sees that observation and can continue or finish. On HITL
+execute-on-approve, a timed-out gated tool finishes `hitl_execute_receipts`
+as `failed` with that observation. A later resume reuses the `failed` receipt
+and does not invoke again. MCP stdio still has its own
+`PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the registry bound wraps the
+whole `invoke`, including that call.
 
 ## Approve, then execute the gated tool
 
@@ -84,6 +122,8 @@ cannot be selected by rewriting `pending_action`.
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate before execute. Set `false` only for deliberate legacy / fixture looseness |
+| `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `invoke` bound in seconds. `0` or `<= 0` disables. Positive values clamp to `300`. See above |
+| `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-name overrides. JSON object or `name=seconds`. Invalid entries skipped |
 | `PROAGENT_TOOL_APPROVAL_REQUIRED` | empty | Opt-in HITL gate for registered tools. Empty leaves default behavior unchanged. See above |
 | `PROAGENT_HITL_EXECUTE_ON_APPROVE` | `true` | On resume, run the paused gated tool once after a second schema check, with an execute receipt so a retry does not run it again. `false` continues without `run`. The receipt guard is always on when this is true; there is no separate switch. See [ARCHITECTURE.md](ARCHITECTURE.md) |
 
@@ -92,7 +132,7 @@ cannot be selected by rewriting `pending_action`.
 | Stub now | Planned |
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
-| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`) | Per-tool timeout, per-tenant approval store, and rate limits |
+| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`) | Per-tenant approval store and per-tool rate limits |
 | OpenAI function wire format as today | OpenAI **strict** structured-outputs mode (`strict: true` on function tools) end-to-end |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt | Approval that covers later calls in the same run; multi-process fencing beyond the SQLite unique fingerprint |
@@ -150,6 +190,6 @@ Wire protocol is newline-delimited JSON-RPC, `initialize` protocol version `2024
 
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval}.py`
+- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval,timeout}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)

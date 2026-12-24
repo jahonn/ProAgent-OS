@@ -207,12 +207,22 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
     ``PROAGENT_TOOL_APPROVAL_REQUIRED`` (default empty) may mark matching
     builtins as ``requires_human_approval``. ``request_run_approval`` stays
     gated either way.
-    """
-    if strict_schema is None:
-        from proagent_os.config import get_settings
 
-        strict_schema = bool(get_settings().tool_schema_strict)
-    registry = ToolRegistry(strict_schema=strict_schema)
+    ``PROAGENT_TOOL_TIMEOUT_S`` (default 30) and optional
+    ``PROAGENT_TOOL_TIMEOUTS`` are copied onto the registry. ``invoke``
+    bounds ``tool.run`` with that policy. ``0`` disables the default.
+    """
+    from proagent_os.config import get_settings
+    from proagent_os.professional.tools.timeout import parse_tool_timeouts
+
+    settings = get_settings()
+    if strict_schema is None:
+        strict_schema = bool(settings.tool_schema_strict)
+    registry = ToolRegistry(
+        strict_schema=strict_schema,
+        default_timeout_s=settings.tool_timeout_s,
+        timeout_overrides=parse_tool_timeouts(settings.tool_timeouts),
+    )
     for tool in (
         HttpFetchTool(),
         FileReadTool(),

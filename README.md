@@ -198,6 +198,8 @@ docker compose up --build
 | `PROAGENT_LLM_MODEL` | `gpt-4o-mini` | Model id |
 | `PROAGENT_MAX_TOOL_ROUNDS` | `8` | Max tool rounds per specialist |
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate tool args against JSON schema before execute ([TOOLS.md](docs/TOOLS.md)) |
+| `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `ToolRegistry.invoke` bound in seconds. `0` disables. Clamped to `300` ([TOOLS.md](docs/TOOLS.md)) |
+| `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-tool timeout overrides (JSON object or `name=seconds`) |
 | `PROAGENT_MCP_ENABLED` | `false` | Opt-in MCP stdio client. `false` does not import the adapter or start a process ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MCP_SERVERS` | empty | JSON array of stdio servers. Ignored when MCP is off |
 | `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per MCP JSON-RPC read timeout in seconds |

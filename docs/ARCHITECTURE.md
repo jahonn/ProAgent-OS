@@ -52,6 +52,13 @@ This is the same shape as OpenAI’s Agents SDK runner loop and Anthropic’s
 client-side `while stop_reason == tool_use` guidance. ProAgent already did this
 in `Orchestrator._run_specialist`; the phase constants make it inspectable.
 
+Each `ToolRegistry.invoke` is bounded by a per-tool timeout (default 30s,
+`PROAGENT_TOOL_TIMEOUT_S`). A stall returns a structured `tool_timeout`
+observation instead of hanging the round. That is the same resilience idea as
+LangGraph 1.2 `TimeoutPolicy` (a kill switch around a node), applied here to
+one tool call. It is not a LangGraph runtime. Per-tool rate limits and
+Pydantic strict mode are still planned. See [TOOLS.md](TOOLS.md).
+
 ## Proactive HITL loop (separate from task runs)
 
 ```mermaid
@@ -127,7 +134,7 @@ the task to `running`:
 1. Schema-check the stored arguments. A failure does not `run` and does not write a receipt.
 2. Insert `hitl_execute_receipts` with status `started` (unique fingerprint). The fingerprint is the SHA-256 of canonical `{task_id, tool, args_hash}`. `args_hash` is the SHA-256 of the arguments. The raw argument object is not a column. `tool_call_id` is stored beside the fingerprint. A later pause in the same task with the same tool and the same arguments is the same fingerprint and does not run again. Different arguments are a different fingerprint.
 3. `ToolRegistry.invoke` once.
-4. Update that same row to `succeeded` (ok result) or `failed` (tool error) and store an observation snippet (capped, opaque JSON). That update is the durable "this call is done" write. The task trace is filled in when the run finishes; the receipt is what a retry reads.
+4. Update that same row to `succeeded` (ok result) or `failed` (tool error, including a `tool_timeout` observation) and store an observation snippet (capped, opaque JSON). That update is the durable "this call is done" write. The task trace is filled in when the run finishes; the receipt is what a retry reads. A timeout is a finished `failed` receipt, not a leftover `started` row.
 
 A second resume for the same fingerprint:
 
@@ -295,7 +302,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), and a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` | Full tool-call replay; dedicated `task.decide` permission; approval that survives later calls; cross-process fence while the original continue is still alive |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
-| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) | Pydantic models / OpenAI strict mode / per-tool timeout; per-tenant approval store |
+| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides) | Pydantic models / OpenAI strict mode; per-tool rate limits; per-tenant approval store |
 | Opt-in MCP stdio client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry`; optional per-server `require_approval` / `approval_tools` | Streamable HTTP, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant processes |
 | Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |

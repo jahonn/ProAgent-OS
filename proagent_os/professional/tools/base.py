@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -7,6 +8,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger("proagent.tools")
 
+from proagent_os.professional.tools.timeout import (
+    parse_tool_timeouts,
+    resolve_tool_timeout_s,
+    timeout_error_message,
+    timeout_observation,
+)
 from proagent_os.professional.tools.validation import validate_tool_call
 
 
@@ -34,6 +41,10 @@ class Tool(ABC):
     # invoked once through ToolRegistry. Reject never calls ``run``. The
     # snapshot is not a URL or a shell command.
     requires_human_approval: bool = False
+    # Optional per-tool bound in seconds. None falls back to the registry
+    # default (PROAGENT_TOOL_TIMEOUT_S). 0 or <= 0 disables the timeout for
+    # this tool unless PROAGENT_TOOL_TIMEOUTS names it. See docs/TOOLS.md.
+    timeout_s: Optional[float] = None
     parameters: Dict[str, Any] = {
         "type": "object",
         "properties": {},
@@ -63,13 +74,43 @@ class Tool(ABC):
 
 
 class ToolRegistry:
-    def __init__(self, *, strict_schema: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        strict_schema: bool = True,
+        default_timeout_s: Optional[float] = None,
+        timeout_overrides: Optional[Dict[str, float]] = None,
+    ) -> None:
         self._tools: Dict[str, Tool] = {}
         # When True, invoke validates arguments against the tool's JSON schema
         # before run (OpenAI FunctionTool / Anthropic tool_use style).
         self.strict_schema = strict_schema
+        # None means read PROAGENT_TOOL_TIMEOUT_S / PROAGENT_TOOL_TIMEOUTS on
+        # each invoke so tests can change env without reconstructing. An
+        # explicit 0 disables the registry default.
+        self.default_timeout_s = default_timeout_s
+        self.timeout_overrides = timeout_overrides
         # Optional shutdown hooks (MCP stdio sessions). Empty for builtins.
         self._closers: List[Callable[[], None]] = []
+
+    def effective_timeout_s(self, tool: Tool) -> Optional[float]:
+        """Resolve the invoke bound. None means no wait_for timeout."""
+        default_timeout_s = self.default_timeout_s
+        overrides = self.timeout_overrides
+        if default_timeout_s is None or overrides is None:
+            from proagent_os.config import get_settings
+
+            settings = get_settings()
+            if default_timeout_s is None:
+                default_timeout_s = settings.tool_timeout_s
+            if overrides is None:
+                overrides = parse_tool_timeouts(settings.tool_timeouts)
+        return resolve_tool_timeout_s(
+            tool.name,
+            tool_timeout_s=getattr(tool, "timeout_s", None),
+            default_timeout_s=default_timeout_s,
+            overrides=overrides,
+        )
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -134,7 +175,32 @@ class ToolRegistry:
         if not check.ok:
             # Do not execute: no shell-out, no HTTP, no URL follow from bad args.
             return check
+        timeout_s = self.effective_timeout_s(tool)
         try:
+            if timeout_s is not None:
+                try:
+                    return await asyncio.wait_for(
+                        tool.run(arguments or {}, ctx),
+                        timeout=timeout_s,
+                    )
+                except TimeoutError:
+                    # asyncio.TimeoutError is TimeoutError on 3.11+. wait_for
+                    # raises this on its deadline. Outer CancelledError is
+                    # not a TimeoutError and is re-raised below.
+                    logger.warning(
+                        "tool_timeout name=%s timeout_s=%s",
+                        name,
+                        timeout_s,
+                    )
+                    return ToolResult(
+                        ok=False,
+                        output=timeout_observation(name, timeout_s),
+                        error=timeout_error_message(name, timeout_s),
+                    )
             return await tool.run(arguments or {}, ctx)
+        except asyncio.CancelledError:
+            # Client disconnect or task cancel must not become a timeout
+            # observation or a swallowed tool error.
+            raise
         except Exception as exc:  # noqa: BLE001
             return ToolResult(ok=False, output=None, error=str(exc))
