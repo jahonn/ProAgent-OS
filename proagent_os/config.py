@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     # does not execute; the specialist sees a structured observation.
     # See docs/TOOLS.md.
     tool_schema_strict: bool = True
+    # Opt-in HITL gate for registered tools. Empty (default) changes nothing:
+    # only tools that already set requires_human_approval pause the run.
+    # Comma-separated registered names, ``*`` for every registered tool, or a
+    # prefix ending in ``*`` (``mcp_*``). Invalid tokens are skipped. Matching
+    # tools reuse the existing awaiting_human pause and execute-once receipt.
+    # See docs/TOOLS.md.
+    tool_approval_required: str = ""
 
     # Opt-in MCP stdio client. Default off: the adapter module is not imported,
     # no subprocess is started, and mock CI is unchanged. When enabled,
@@ -159,6 +166,13 @@ class Settings(BaseSettings):
     @field_validator("oidc_issuer", "oidc_audience", "oidc_client_id", mode="before")
     @classmethod
     def _strip_oidc(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("tool_approval_required", mode="before")
+    @classmethod
+    def _strip_tool_approval_required(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip()
         return value
