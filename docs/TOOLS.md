@@ -1,4 +1,4 @@
-# Tool schemas, timeouts, and argument validation
+# Tool schemas, timeouts, rate limits, and argument validation
 
 Specialists call tools through OpenAI-style function schemas (`Tool.openai_tool()` /
 `Tool.parameters`). Before a tool runs, ProAgent OS validates the model-supplied
@@ -6,7 +6,9 @@ arguments against that JSON schema — the same idea as **OpenAI Agents Function
 (JSON schema for args, validate before execution) and **Anthropic tool_use**
 (reject bad inputs into the observation channel). After validation,
 `ToolRegistry.invoke` bounds `tool.run` so a stalled tool cannot hang a task
-run. This is not a new tool DSL; it hardens the existing registry and builtins.
+run, and optional per-tool / per-tenant rate limits refuse extra calls
+without executing. This is not a new tool DSL; it hardens the existing
+registry and builtins.
 
 ## What is shipped (stub)
 
@@ -22,6 +24,7 @@ run. This is not a new tool DSL; it hardens the existing registry and builtins.
 | HITL | `requires_human_approval` tools validate **before** pause; bad args become an observation, not `awaiting_human`. On approve, the same snapshot is validated **again** inside `ToolRegistry.invoke` before `run` |
 | Knob | `PROAGENT_TOOL_SCHEMA_STRICT` (default `true`) |
 | Timeout | `ToolRegistry.invoke` wraps `tool.run` in `asyncio.wait_for` when the effective timeout is `> 0`. A timeout returns `{ok:false, output:{tool, error:tool_timeout, timeout_s}, error}` and does not crash the specialist loop. Outer `CancelledError` is re-raised. Custom `Tool.run` implementations should be non-blocking (`async` I/O or `asyncio.to_thread`) so the deadline can fire |
+| Rate limit | After schema validation and before the timeout budget, `invoke` may refuse a call with `{ok:false, output:{tool, error:tool_rate_limited, limit, window_s, retry_after_s}, error}`. Invalid arguments do not consume quota. Keys are `(tenant_id, tool_name)`. Default is unlimited |
 
 ## Per-tool execution timeout
 
@@ -74,6 +77,57 @@ timed-out waiter cannot send a late JSON-RPC request. Streamable HTTP
 POST. MCP still has its own `PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the
 registry bound wraps the whole `invoke`, including that call.
 
+## Per-tool, per-tenant rate limits (opt-in)
+
+Default is off. `PROAGENT_TOOL_RATE_LIMITS` is empty and builtin tools leave
+`Tool.rate_limit` as `None`, so mock demos and CI stay unlimited. When a rule
+applies, `ToolRegistry.invoke` uses an in-process sliding window keyed by
+`(tenant_id, tool_name)`. One noisy tenant cannot starve another tenant.
+Counters live in this process only: a restart or a second worker does not
+share them. This is not the HTTP `/api/v1` request limiter and not a Redis
+quota.
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `PROAGENT_TOOL_RATE_LIMITS` | empty | Operator overrides. JSON object or comma-separated `pattern=max_calls/window_s`. Empty means no operator policy. |
+| `Tool.rate_limit` | `None` | Optional `RateLimitRule(max_calls, window_s)` on a `Tool` subclass. `None` is unlimited unless an operator override matches. |
+
+Accepted values:
+
+* Compact list: `web_fetch=10/60,mcp_*=30/60`
+* JSON object: `{"web_fetch": "10/60", "mcp_*": {"max_calls": 30, "window_s": 60}}`
+* `0` or `"off"` (also `"none"` / `"disabled"`) explicitly disables that pattern, including a tool's built-in `rate_limit`
+* Patterns: exact registered name, prefix glob ending in `*` (`mcp_*`), or `*` as the fallback
+* Invalid entries are logged and skipped. Startup does not fail.
+
+Resolution order (first match wins):
+
+1. Exact operator override for that registered name.
+2. Longest matching prefix glob operator override.
+3. `*` operator override.
+4. `Tool.rate_limit` when it is a usable `RateLimitRule`.
+
+`invoke` order is: unknown tool, schema validation, rate limit, timeout
+budget, then `tool.run`. A schema failure returns `schema_validation_failed`
+and does **not** consume quota. A denied call does not record a timestamp
+and does not start `tool.run`. The specialist sees the structured
+observation and can continue or finish; the loop does not raise.
+
+On HITL, a gated tool that pauses at `awaiting_human` does not call
+`ToolRegistry.invoke`, so the pause does not consume quota. Quota is
+consumed only when approve later invokes the tool. If that invoke returns
+`tool_rate_limited`, `tool.run` never started and the side effect did not
+happen. Unlike `tool_timeout` (indeterminate, receipt stays `started`,
+HTTP 409), the orchestrator stores `hitl_execute_receipts` as `failed`
+with the structured observation, sets `hitl_executed` false, and continues
+the run. A later resume reuses that failed receipt and does not invoke
+again. `POST .../reject` still never invokes.
+
+Stale timestamps are pruned, and the limiter caps tracked keys
+(`max_tracked_keys`, default 4096) so a long-running multi-tenant process
+cannot grow memory without bound. Evicting a live key under that cap
+resets that tenant/tool window.
+
 ## Approve, then execute the gated tool
 
 A tool with `requires_human_approval = True` does not `run` when the model calls
@@ -93,7 +147,7 @@ it. The orchestrator stores a snapshot and pauses the task at `awaiting_human`:
 2. Requires the checkpoint `tool_name` and `gated_arguments` to match.
 3. Refuses tools that are missing, not allowed for the specialist, or not marked `requires_human_approval` (so a pending payload cannot select an ungated `http_fetch`).
 4. Calls `ToolRegistry.invoke` **once** when `PROAGENT_HITL_EXECUTE_ON_APPROVE` is true (default). Schema is checked again before the call; a failure does not `run` and does not write a receipt.
-5. Before `invoke`, inserts an `hitl_execute_receipts` row (`started`) keyed by a fingerprint of task id, tool name, and args hash. After `invoke`, that row becomes `succeeded` or `failed` and stores an observation snippet. A `tool_timeout` is not treated as a finished failure: the receipt stays `started`, the task stays `awaiting_human`, and resume returns HTTP 409. A later resume reuses a finished receipt and does not call `invoke` again. A `started` row while the task is still `awaiting_human` is fail-closed: HTTP 409, no automatic re-run. `{"reexecute": true}` is the explicit re-approve for that in-flight row only and may duplicate the side effect. A `succeeded` or `failed` row is never run again. If the task is already `running` and the receipt for the open checkpoint is finished, the same `POST .../resume` re-injects the stored observation and finishes the plan without a second `invoke`. A `running` task with a `started` receipt is HTTP 409 even with `reexecute`. See [ARCHITECTURE.md](ARCHITECTURE.md).
+5. Before `invoke`, inserts an `hitl_execute_receipts` row (`started`) keyed by a fingerprint of task id, tool name, and args hash. After `invoke`, that row becomes `succeeded` or `failed` and stores an observation snippet. A `tool_timeout` is not treated as a finished failure: the receipt stays `started`, the task stays `awaiting_human`, and resume returns HTTP 409. A `tool_rate_limited` result is a finished failure: `tool.run` never started, the receipt becomes `failed` with that observation, and the run continues. A later resume reuses a finished receipt and does not call `invoke` again. A `started` row while the task is still `awaiting_human` is fail-closed: HTTP 409, no automatic re-run. `{"reexecute": true}` is the explicit re-approve for that in-flight row only and may duplicate the side effect. A `succeeded` or `failed` row is never run again. If the task is already `running` and the receipt for the open checkpoint is finished, the same `POST .../resume` re-injects the stored observation and finishes the plan without a second `invoke`. A `running` task with a `started` receipt is HTTP 409 even with `reexecute`. See [ARCHITECTURE.md](ARCHITECTURE.md).
 6. Appends the observation and finishes remaining plan steps.
 
 `POST .../reject` cancels the task and does not call `invoke`. It also cancels a `running` task that still has an open HITL checkpoint, still without calling `invoke`.
@@ -139,6 +193,7 @@ cannot be selected by rewriting `pending_action`.
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate before execute. Set `false` only for deliberate legacy / fixture looseness |
 | `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `invoke` bound in seconds. `0` or `<= 0` disables. Positive values clamp to `300`. See above |
 | `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-name overrides. JSON object or `name=seconds`. Invalid entries skipped |
+| `PROAGENT_TOOL_RATE_LIMITS` | empty | Opt-in per-tool rate limits. JSON object or `pattern=max_calls/window_s`. Empty leaves invoke unlimited unless `Tool.rate_limit` is set. See above |
 | `PROAGENT_TOOL_APPROVAL_REQUIRED` | empty | Opt-in HITL gate for registered tools. Empty leaves default behavior unchanged. See above |
 | `PROAGENT_HITL_EXECUTE_ON_APPROVE` | `true` | On resume, run the paused gated tool once after a second schema check, with an execute receipt so a retry does not run it again. `false` continues without `run`. The receipt guard is always on when this is true; there is no separate switch. See [ARCHITECTURE.md](ARCHITECTURE.md) |
 
@@ -147,7 +202,7 @@ cannot be selected by rewriting `pending_action`.
 | Stub now | Planned |
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
-| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`) | Per-tenant approval store and per-tool rate limits |
+| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`) | Per-tenant approval store |
 | OpenAI function wire format as today | OpenAI **strict** structured-outputs mode (`strict: true` on function tools) end-to-end |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt | Approval that covers later calls in the same run; multi-process fencing beyond the SQLite unique fingerprint |
@@ -222,6 +277,6 @@ Streamable HTTP follows MCP `2025-11-25` (and `2026-07-28` request headers). Eac
 
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval,timeout}.py`
+- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval,timeout,rate_limit}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)

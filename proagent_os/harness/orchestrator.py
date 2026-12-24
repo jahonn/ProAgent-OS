@@ -759,11 +759,22 @@ class Orchestrator:
             isinstance(observation.get("output"), dict)
             and observation["output"].get("error") == "schema_validation_failed"
         )
-        stored_ok = bool(observation.get("ok")) and not schema_failed
+        rate_limited = (
+            isinstance(observation.get("output"), dict)
+            and observation["output"].get("error") == "tool_rate_limited"
+        )
+        stored_ok = bool(observation.get("ok")) and not schema_failed and not rate_limited
         if schema_failed:
             ran = False
             skip = "schema_validation_failed"
             extra = "The gated tool failed schema validation and was not executed."
+        elif rate_limited:
+            ran = False
+            skip = "tool_rate_limited"
+            extra = (
+                "The gated tool was rate limited and was not executed. "
+                "This resume reused the stored observation and did not invoke it again."
+            )
         elif stored_ok:
             ran = True
             skip = ""
@@ -781,7 +792,11 @@ class Orchestrator:
         already = any(
             ev.get("phase") == LoopPhase.TOOL.value
             and ev.get("id") == tool_call_id
-            and ev.get("hitl_executed") is True
+            and (
+                ev.get("hitl_executed") is True
+                or ev.get("tool_rate_limited") is True
+                or ev.get("schema_validation_failed") is True
+            )
             for ev in trace
         )
         if not already:
@@ -799,6 +814,7 @@ class Orchestrator:
                     hitl_receipt="reused",
                     hitl_receipt_id=receipt_id,
                     schema_validation_failed=schema_failed,
+                    tool_rate_limited=rate_limited,
                     output_preview=(
                         _args_summary({"output": observation.get("output")}, limit=400)
                         if observation.get("ok")
@@ -863,9 +879,11 @@ class Orchestrator:
         ``succeeded`` or ``failed`` receipt is reused and not invoked again.
         A ``tool_timeout`` leaves the receipt ``started`` and raises
         ``HitlExecuteBlocked``: the side effect is indeterminate. A
-        ``started`` receipt raises ``HitlExecuteBlocked`` unless
-        ``reexecute`` is true. ``proposed`` is never executed. Reject does
-        not call this method.
+        ``tool_rate_limited`` result means ``tool.run`` never started, so
+        the receipt is stored as ``failed`` with that observation and a
+        later resume reuses it without invoking again. A ``started``
+        receipt raises ``HitlExecuteBlocked`` unless ``reexecute`` is true.
+        ``proposed`` is never executed. Reject does not call this method.
         """
         parsed = parse_gated_tool_call(pending)
         if isinstance(pending.get("proposed"), dict):
@@ -1094,7 +1112,11 @@ class Orchestrator:
             return any(
                 ev.get("phase") == LoopPhase.TOOL.value
                 and ev.get("id") == tool_call_id
-                and ev.get("hitl_executed") is True
+                and (
+                    ev.get("hitl_executed") is True
+                    or ev.get("tool_rate_limited") is True
+                    or ev.get("schema_validation_failed") is True
+                )
                 for ev in trace
             )
 
@@ -1106,12 +1128,24 @@ class Orchestrator:
                 isinstance(observation.get("output"), dict)
                 and observation["output"].get("error") == "schema_validation_failed"
             )
-            stored_ok = bool(observation.get("ok")) and not schema_failed
-            # A failed receipt means invoke already happened (unless schema failed).
+            rate_limited = (
+                isinstance(observation.get("output"), dict)
+                and observation["output"].get("error") == "tool_rate_limited"
+            )
+            stored_ok = bool(observation.get("ok")) and not schema_failed and not rate_limited
+            # A failed receipt means invoke already happened (unless schema
+            # failed or the call was rate limited before tool.run).
             if schema_failed:
                 ran = False
                 skip = "schema_validation_failed"
                 extra = "The gated tool failed schema validation and was not executed."
+            elif rate_limited:
+                ran = False
+                skip = "tool_rate_limited"
+                extra = (
+                    "The gated tool was rate limited and was not executed. "
+                    "This resume reused the stored observation and did not invoke it again."
+                )
             elif stored_ok:
                 ran = True
                 skip = ""
@@ -1141,6 +1175,7 @@ class Orchestrator:
                         hitl_receipt="reused",
                         hitl_receipt_id=receipt_id,
                         schema_validation_failed=schema_failed,
+                        tool_rate_limited=rate_limited,
                         output_preview=(
                             _args_summary({"output": observation.get("output")}, limit=400)
                             if observation.get("ok")
@@ -1173,6 +1208,9 @@ class Orchestrator:
             isinstance(result.output, dict) and result.output.get("error") == "schema_validation_failed"
         )
         timed_out = isinstance(result.output, dict) and result.output.get("error") == "tool_timeout"
+        rate_limited = (
+            isinstance(result.output, dict) and result.output.get("error") == "tool_rate_limited"
+        )
         observation = {"ok": result.ok, "output": result.output, "error": result.error}
         if timed_out:
             # The side effect is indeterminate: invoke cancelled the waiter,
@@ -1207,7 +1245,10 @@ class Orchestrator:
             observation=observation,
             error=result.error or "",
         )
-        ran = not schema_failed
+        # Rate limit is checked inside invoke after schema and before tool.run,
+        # so the side effect did not happen. Unlike tool_timeout, that is
+        # definite: store failed and continue with the observation.
+        ran = not schema_failed and not rate_limited
         if not _already_traced():
             trace.append(
                 event(
@@ -1223,12 +1264,18 @@ class Orchestrator:
                     hitl_receipt="recorded",
                     hitl_receipt_id=receipt_id,
                     schema_validation_failed=schema_failed,
+                    tool_rate_limited=rate_limited,
                     output_preview=_args_summary({"output": result.output}, limit=400) if result.ok else None,
                 )
             )
         if schema_failed:
             extra = "The gated tool failed schema validation and was not executed."
             skip = "schema_validation_failed"
+        elif rate_limited:
+            extra = (
+                f"The gated tool `{tool_name}` was rate limited and was not executed."
+            )
+            skip = "tool_rate_limited"
         elif result.ok:
             extra = f"The gated tool `{tool_name}` ran once through the tool registry."
             skip = ""
@@ -1529,6 +1576,9 @@ class Orchestrator:
                         error=error,
                         latency_ms=latency_ms,
                         schema_validation_failed=schema_failed,
+                        tool_rate_limited=(
+                            isinstance(output, dict) and output.get("error") == "tool_rate_limited"
+                        ),
                         output_preview=_args_summary({"output": output}, limit=400) if ok else None,
                     )
                 )

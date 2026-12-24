@@ -225,8 +225,12 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
     ``PROAGENT_TOOL_TIMEOUT_S`` (default 30) and optional
     ``PROAGENT_TOOL_TIMEOUTS`` are copied onto the registry. ``invoke``
     bounds ``tool.run`` with that policy. ``0`` disables the default.
+
+    ``PROAGENT_TOOL_RATE_LIMITS`` (default empty) is copied onto the
+    registry. Empty plus ``Tool.rate_limit is None`` leaves invoke unlimited.
     """
     from proagent_os.config import get_settings
+    from proagent_os.professional.tools.rate_limit import parse_tool_rate_limits
     from proagent_os.professional.tools.timeout import parse_tool_timeouts
 
     settings = get_settings()
@@ -236,6 +240,7 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
         strict_schema=strict_schema,
         default_timeout_s=settings.tool_timeout_s,
         timeout_overrides=parse_tool_timeouts(settings.tool_timeouts),
+        rate_limit_policy=parse_tool_rate_limits(settings.tool_rate_limits),
     )
     for tool in (
         HttpFetchTool(),

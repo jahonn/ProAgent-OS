@@ -9,6 +9,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger("proagent.tools")
 
+from proagent_os.professional.tools.rate_limit import (
+    Clock,
+    RateLimitRule,
+    SlidingWindowRateLimiter,
+    ToolRateLimitPolicy,
+    parse_tool_rate_limits,
+    rate_limit_error_message,
+    rate_limit_observation,
+    resolve_tool_rate_limit,
+)
 from proagent_os.professional.tools.timeout import (
     parse_tool_timeouts,
     resolve_tool_timeout_s,
@@ -46,6 +56,9 @@ class Tool(ABC):
     # default (PROAGENT_TOOL_TIMEOUT_S). 0 or <= 0 disables the timeout for
     # this tool unless PROAGENT_TOOL_TIMEOUTS names it. See docs/TOOLS.md.
     timeout_s: Optional[float] = None
+    # Optional per-tool sliding-window cap. None (default) is unlimited unless
+    # PROAGENT_TOOL_RATE_LIMITS names this tool. See docs/TOOLS.md.
+    rate_limit: Optional[RateLimitRule] = None
     parameters: Dict[str, Any] = {
         "type": "object",
         "properties": {},
@@ -81,6 +94,10 @@ class ToolRegistry:
         strict_schema: bool = True,
         default_timeout_s: Optional[float] = None,
         timeout_overrides: Optional[Dict[str, float]] = None,
+        rate_limit_policy: Optional[ToolRateLimitPolicy] = None,
+        rate_limiter: Optional[SlidingWindowRateLimiter] = None,
+        clock: Optional[Clock] = None,
+        max_tracked_keys: Optional[int] = None,
     ) -> None:
         self._tools: Dict[str, Tool] = {}
         # When True, invoke validates arguments against the tool's JSON schema
@@ -91,6 +108,18 @@ class ToolRegistry:
         # explicit 0 disables the registry default.
         self.default_timeout_s = default_timeout_s
         self.timeout_overrides = timeout_overrides
+        # None means read PROAGENT_TOOL_RATE_LIMITS on each invoke. Empty
+        # policy plus Tool.rate_limit=None leaves the call unlimited.
+        self.rate_limit_policy = rate_limit_policy
+        if rate_limiter is not None:
+            self.rate_limiter = rate_limiter
+        else:
+            limiter_kwargs: Dict[str, Any] = {}
+            if clock is not None:
+                limiter_kwargs["clock"] = clock
+            if max_tracked_keys is not None:
+                limiter_kwargs["max_tracked_keys"] = max_tracked_keys
+            self.rate_limiter = SlidingWindowRateLimiter(**limiter_kwargs)
         # Optional shutdown hooks (MCP sessions). Empty for builtins.
         self._closers: List[Callable[[], None]] = []
 
@@ -111,6 +140,19 @@ class ToolRegistry:
             tool_timeout_s=getattr(tool, "timeout_s", None),
             default_timeout_s=default_timeout_s,
             overrides=overrides,
+        )
+
+    def effective_rate_limit(self, tool: Tool) -> Optional[RateLimitRule]:
+        """Resolve the invoke cap. None means this call is unlimited."""
+        policy = self.rate_limit_policy
+        if policy is None:
+            from proagent_os.config import get_settings
+
+            policy = parse_tool_rate_limits(get_settings().tool_rate_limits)
+        return resolve_tool_rate_limit(
+            tool.name,
+            tool_rate_limit=getattr(tool, "rate_limit", None),
+            policy=policy,
         )
 
     def register(self, tool: Tool) -> None:
@@ -175,7 +217,26 @@ class ToolRegistry:
         check = self.validate(name, arguments if arguments is not None else {})
         if not check.ok:
             # Do not execute: no shell-out, no HTTP, no URL follow from bad args.
+            # Schema failures also do not consume rate-limit quota.
             return check
+        rule = self.effective_rate_limit(tool)
+        if rule is not None:
+            decision = self.rate_limiter.check(ctx.tenant_id, name, rule)
+            if not decision.allowed:
+                retry_after_s = float(decision.retry_after_s)
+                logger.warning(
+                    "tool_rate_limited name=%s tenant_id=%s limit=%s window_s=%s retry_after_s=%s",
+                    name,
+                    ctx.tenant_id,
+                    rule.max_calls,
+                    rule.window_s,
+                    round(retry_after_s, 3),
+                )
+                return ToolResult(
+                    ok=False,
+                    output=rate_limit_observation(name, rule, retry_after_s),
+                    error=rate_limit_error_message(name, rule, retry_after_s),
+                )
         timeout_s = self.effective_timeout_s(tool)
         if timeout_s is not None:
             # MCP and other thread-offloaded tools read this so a cancelled
