@@ -68,9 +68,11 @@ executing. `{"reexecute": true}` is the explicit second attempt and may
 duplicate a side effect. MCP `tools/call` takes a cancel flag and a
 monotonic deadline; after acquiring the session I/O lock it aborts before
 writing stdin if the call was cancelled or the deadline has passed, so a
-timed-out waiter cannot send a late JSON-RPC request. MCP stdio still has
-its own `PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the registry bound wraps
-the whole `invoke`, including that call.
+timed-out waiter cannot send a late JSON-RPC request. Streamable HTTP
+`tools/call` uses `httpx.AsyncClient` and the remaining
+`_invoke_deadline_monotonic` budget, so `wait_for` cancels the in-flight
+POST. MCP still has its own `PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the
+registry bound wraps the whole `invoke`, including that call.
 
 ## Approve, then execute the gated tool
 
@@ -153,36 +155,51 @@ cannot be selected by rewriting `pending_action`.
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline. Validation never calls a network.
 
-## MCP client (stdio, opt-in)
+## MCP client (stdio and Streamable HTTP, opt-in)
 
-A thin client for [Model Context Protocol](https://modelcontextprotocol.io) stdio servers. It is **off by default**. Mock demos and CI do not import the adapter and do not start a subprocess. This is not an MCP host, not a marketplace, and not a per-tenant sandbox.
+A thin client for [Model Context Protocol](https://modelcontextprotocol.io) servers. It is **off by default**. Mock demos and CI do not import the adapter, do not start a subprocess, and do not open an HTTP session. This is not an MCP host, not a marketplace, and not a per-tenant sandbox.
 
-When `PROAGENT_MCP_ENABLED=true`, `build_tool_registry` (used by `AppServices`) parses `PROAGENT_MCP_SERVERS` and, for each usable entry, spawns the process, sends `initialize` plus `notifications/initialized`, and calls `tools/list`. Each advertised tool becomes a normal `Tool` on the existing `ToolRegistry`. The specialist loop is unchanged: the model sees `openai_tools` for names the agent lists, and `ToolRegistry.invoke` validates arguments before `tools/call`.
+When `PROAGENT_MCP_ENABLED=true`, `build_tool_registry` (used by `AppServices`) parses `PROAGENT_MCP_SERVERS`. A stdio entry spawns the process. A Streamable HTTP entry POSTs to one MCP endpoint. Both send `initialize` plus `notifications/initialized`, then `tools/list`. Each advertised tool becomes a normal `Tool` on the existing `ToolRegistry`. The specialist loop is unchanged: the model sees `openai_tools` for names the agent lists, and `ToolRegistry.invoke` validates arguments before `tools/call`.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `PROAGENT_MCP_ENABLED` | `false` | `true` imports the adapter and starts configured stdio servers. `false` ignores `PROAGENT_MCP_SERVERS` |
+| `PROAGENT_MCP_ENABLED` | `false` | `true` imports the adapter and starts configured servers. `false` ignores `PROAGENT_MCP_SERVERS` |
 | `PROAGENT_MCP_SERVERS` | empty | JSON array of server objects. Ignored when the flag is off. At most 8 entries are used |
-| `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per JSON-RPC read timeout, in seconds (max 120). A timeout or a dead process skips that server at startup, or returns an observation on a later call |
+| `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per JSON-RPC timeout, in seconds (max 120). A timeout or a dead process skips that server at startup, or returns an observation on a later call |
 
-Server object (stdio only):
+Shared fields:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `name` | yes | Short label. The registry name is `mcp_{name}_{tool}` after non-alphanumeric characters become `_` |
+| `transport` | no | `stdio` (default when `command` is set), or `streamable_http` / `http`. Omitted `transport` with `url` and no `command` infers `streamable_http` |
+| `require_approval` | no | JSON boolean. `true` pauses every tool from this server for human approval. Omitted or `false` leaves those tools ungated unless `approval_tools` or `PROAGENT_TOOL_APPROVAL_REQUIRED` matches. A non-boolean skips the server |
+| `approval_tools` | no | Remote tool names that pause (`["search"]`). Omitted or `[]` adds no extra gates. Invalid shape skips the server |
+
+Stdio fields:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
 | `command` | yes | Executable path. Passed as argv, never through a shell |
 | `args` | no | String list. Not split on spaces |
 | `env` | no | String keys and values merged onto the child environment. A key that contains `=` skips that server (it does not stop the process). Values may contain `=`. Not logged. Not a secret store |
 | `cwd` | no | Working directory for the child |
-| `transport` | no | Only `stdio` (the default). `http` or anything else is skipped and does not open a socket |
-| `require_approval` | no | JSON boolean. `true` pauses every tool from this server for human approval. Omitted or `false` leaves those tools ungated unless `approval_tools` or `PROAGENT_TOOL_APPROVAL_REQUIRED` matches. A non-boolean skips the server |
-| `approval_tools` | no | Remote tool names that pause (`["search"]`). Omitted or `[]` adds no extra gates. Invalid shape skips the server |
+
+Streamable HTTP fields:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `url` | yes | Single MCP endpoint. Scheme must be `http` or `https` |
+| `headers` | no | Static request headers such as `Authorization`. Values are forwarded and never logged |
+| `allow_private_url` | no | Default `false`. When false, loopback, private, link-local, multicast, unspecified, and reserved addresses are rejected for both literal IPs and DNS results. Redirects are not followed. Set `true` only for local MCP servers in development |
 
 Example (local process, no network):
 
 ```bash
 export PROAGENT_MCP_ENABLED=true
 export PROAGENT_MCP_SERVERS='[{"name":"notes","command":"python","args":["server.py"],"approval_tools":["search"]}]'
+# Streamable HTTP (public URL). Private or loopback URLs need "allow_private_url": true
+# export PROAGENT_MCP_SERVERS='[{"name":"notes","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer …"}}]'
 # Or gate by registry name after tools are registered:
 # export PROAGENT_TOOL_APPROVAL_REQUIRED=mcp_notes_search
 ```
@@ -191,15 +208,17 @@ A specialist only sees the tool when its agent `tools:` list includes the regist
 
 `tools/call` observations are `{text, content}` from MCP text blocks, capped. Non-text blocks are omitted (`omitted: true`). `isError: true` is `ok: false`. Remote tools stay ungated unless `require_approval`, `approval_tools`, or `PROAGENT_TOOL_APPROVAL_REQUIRED` marks them. A gated MCP tool uses the same pause → approve → one `invoke` path as `request_run_approval`. Schema-invalid arguments are an observation and do not pause.
 
-Sessions are process-wide. Every tenant whose agent lists the tool shares that subprocess. The child inherits the API process environment. Shut down stops the processes (`registry.close()` from the API lifespan, the worker, and `reset_services`). There is no reconnect and no `tools/listChanged` refresh.
+Sessions are process-wide. Every tenant whose agent lists the tool shares that subprocess or HTTP session. The child inherits the API process environment. Shut down stops the processes and sends a best-effort HTTP `DELETE` when a session id was negotiated (`registry.close()` from the API lifespan, the worker, and `reset_services`). There is no `tools/listChanged` refresh. An HTTP `404` on a sessioned call is treated as session expiry and re-initialized once.
 
-Wire protocol is newline-delimited JSON-RPC, `initialize` protocol version `2024-11-05`. Server stderr is discarded.
+Stdio wire protocol is newline-delimited JSON-RPC, `initialize` protocol version `2024-11-05`. Server stderr is discarded.
+
+Streamable HTTP follows MCP `2025-11-25` (and `2026-07-28` request headers). Each JSON-RPC message is an HTTP POST with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. After `initialize`, requests send `MCP-Protocol-Version` with the negotiated version, `Mcp-Method`, and `Mcp-Name` on `tools/call`. A `2025-11-25` server may return `MCP-Session-Id`; later requests echo it. The POST response may be `application/json` or `text/event-stream`. SSE parsing joins multi-line `data:` fields, ignores comments, and waits for the JSON-RPC response whose `id` matches. Legacy HTTP+SSE (`GET` stream plus a separate POST endpoint) is not implemented.
 
 | Shipped | Not in this cut |
 | --- | --- |
-| Stdio client, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config or `PROAGENT_TOOL_APPROVAL_REQUIRED` | Streamable HTTP, SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes, per-tenant approval store |
+| Stdio and Streamable HTTP clients, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config or `PROAGENT_TOOL_APPROVAL_REQUIRED`, HTTP SSRF defaults | Legacy HTTP+SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes, per-tenant approval store |
 
-`tests/fixtures/mcp_fake_server.py` is a local stub for pytest. It is not a product server.
+`tests/fixtures/mcp_fake_server.py` is a local stdio stub for pytest. Streamable HTTP tests use `httpx.MockTransport`. Neither is a product server.
 
 ## Related
 

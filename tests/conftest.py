@@ -41,7 +41,7 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_RATE_LIMIT_ENABLED", "true")
     monkeypatch.setenv("PROAGENT_RATE_LIMIT_REQUESTS", "10000")
     monkeypatch.setenv("PROAGENT_RATE_LIMIT_WINDOW_SECONDS", "60")
-    # MCP stdio adapter stays off so pytest does not import it or spawn a server.
+    # MCP adapter stays off so pytest does not import it, spawn a server, or open HTTP.
     monkeypatch.setenv("PROAGENT_MCP_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_MCP_SERVERS", "")
     monkeypatch.setenv("PROAGENT_MCP_CALL_TIMEOUT_S", "15")
