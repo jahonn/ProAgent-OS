@@ -9,6 +9,12 @@ The child inherits the process environment. ``env`` on a server entry adds or
 overrides keys. This is not a sandbox and not a secret store. The command is
 an argv list (never a shell). Sessions are process-wide: every tenant that is
 allowed to call the tool shares that subprocess.
+
+Remote tools stay ungated unless the server entry sets ``require_approval``
+or lists the remote name in ``approval_tools``, or the process-wide
+``PROAGENT_TOOL_APPROVAL_REQUIRED`` policy matches the registry name. A gated
+tool reuses the existing task-run HITL pause and execute-once receipt. Invalid
+approval fields skip that server and do not stop startup.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ PROTOCOL_VERSION = "2024-11-05"
 _MAX_SERVERS = 8
 _MAX_ARGS = 32
 _MAX_ENV = 32
+_MAX_APPROVAL_TOOLS = 64
 _MAX_TEXT = 8000
 _MAX_LINE = 1_000_000
 _SERVER_PART = 24
@@ -54,6 +61,16 @@ class McpServerSpec:
     args: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
     cwd: Optional[str] = None
+    # When True, every tool from this server pauses for human approval.
+    require_approval: bool = False
+    # Remote tool names (as advertised by tools/list) that pause. Unioned
+    # with require_approval. Empty and require_approval false: no extra gate.
+    approval_tools: frozenset[str] = field(default_factory=frozenset)
+
+    def tool_requires_approval(self, remote_name: str) -> bool:
+        if self.require_approval:
+            return True
+        return remote_name in self.approval_tools
 
 
 def registry_tool_name(server: str, remote: str) -> Optional[str]:
@@ -135,7 +152,53 @@ def _parse_one(index: int, item: Any) -> Optional[McpServerSpec]:
     if registry_tool_name(name, "tool") is None:
         logger.warning("MCP server %s name cannot be used in a tool prefix; skipping", name)
         return None
-    return McpServerSpec(name=name, command=command.strip(), args=args, env=env, cwd=cwd)
+    approval = _parse_approval(name, item)
+    if approval is None:
+        return None
+    require_approval, approval_tools = approval
+    return McpServerSpec(
+        name=name,
+        command=command.strip(),
+        args=args,
+        env=env,
+        cwd=cwd,
+        require_approval=require_approval,
+        approval_tools=approval_tools,
+    )
+
+
+def _parse_approval(name: str, item: Dict[str, Any]) -> Optional[tuple[bool, frozenset[str]]]:
+    """Read require_approval / approval_tools. Invalid values skip the server."""
+    require_approval = False
+    if "require_approval" in item:
+        flag = item.get("require_approval")
+        if not isinstance(flag, bool):
+            logger.warning(
+                "MCP server %s require_approval must be a boolean; skipping",
+                name,
+            )
+            return None
+        require_approval = flag
+    if "approval_tools" not in item:
+        return require_approval, frozenset()
+    raw_tools = item.get("approval_tools")
+    if not isinstance(raw_tools, list) or len(raw_tools) > _MAX_APPROVAL_TOOLS:
+        logger.warning(
+            "MCP server %s approval_tools must be a list of at most %s strings; skipping",
+            name,
+            _MAX_APPROVAL_TOOLS,
+        )
+        return None
+    names: set[str] = set()
+    for remote in raw_tools:
+        if not isinstance(remote, str) or not remote.strip() or "\x00" in remote:
+            logger.warning(
+                "MCP server %s approval_tools has a non-string or empty name; skipping",
+                name,
+            )
+            return None
+        names.add(remote.strip())
+    return require_approval, frozenset(names)
 
 
 def _parse_env(name: str, raw: Any) -> Optional[Dict[str, str]]:
@@ -358,12 +421,16 @@ class McpProxyTool(Tool):
         parameters: Dict[str, Any],
         session: McpStdioSession,
         remote_name: str,
+        requires_human_approval: bool = False,
     ) -> None:
         self.name = registry_name
         self.description = description
         self.parameters = parameters
         self._session = session
         self._remote_name = remote_name
+        # Instance flag: per-server require_approval / approval_tools. The
+        # global PROAGENT_TOOL_APPROVAL_REQUIRED policy may set this later.
+        self.requires_human_approval = bool(requires_human_approval)
 
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         del ctx  # process-wide session; tenant id is not forwarded
@@ -503,6 +570,7 @@ def _register_remote_tools(
             parameters=_parameters(item.get("inputSchema")),
             session=session,
             remote_name=remote,
+            requires_human_approval=session.spec.tool_requires_approval(remote),
         )
         registry.register(tool)
         added += 1

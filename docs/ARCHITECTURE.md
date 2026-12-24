@@ -97,7 +97,7 @@ flowchart LR
 | Piece | Behavior now | Still planned |
 | --- | --- | --- |
 | Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Dedicated task audit table |
-| Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, or any registered tool that sets the flag) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
+| Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, or a registered tool marked by `PROAGENT_TOOL_APPROVAL_REQUIRED` / MCP `require_approval` / `approval_tools`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch; per-tenant approval store |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution. | Typed action schemas + dry-run previews |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, and `gated_arguments` copied from the snapshot | Full message-history / tool-call replay |
 | Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Cross-process fence while the original continue is still alive |
@@ -108,8 +108,12 @@ Toggles: `PROAGENT_HITL_RESUME_CONTINUE` (default `true`) and
 `PROAGENT_HITL_EXECUTE_ON_APPROVE` (default `true`). Execute applies only on
 the continue path. The exactly-once receipt is always on for that path; there
 is no third flag. A tool name in the snapshot cannot select `http_fetch` or
-any other tool that does not set `requires_human_approval`. Reject/cancel
-never runs the gated tool.
+any other tool that does not set `requires_human_approval`. Operators may
+opt in extra tools with `PROAGENT_TOOL_APPROVAL_REQUIRED` (default empty) or
+MCP server `require_approval` / `approval_tools`. Those tools then carry the
+same flag, so resume can invoke them once. Default empty leaves builtin and
+MCP tools ungated except `request_run_approval`. The policy is process-wide.
+Reject/cancel never runs the gated tool.
 
 ### Exactly-once execute receipt
 
@@ -263,7 +267,10 @@ registered on the same `ToolRegistry` as `mcp_{server}_{tool}`. The specialist
 loop calls them through `ToolRegistry.invoke` (schema check, then `tools/call`).
 A specialist sees a remote tool only if its YAML `tools:` list names it.
 Sessions are process-wide, not per tenant. Streamable HTTP is not implemented.
-Details: [TOOLS.md](TOOLS.md).
+Remote tools stay ungated unless the server entry sets `require_approval` or
+`approval_tools`, or `PROAGENT_TOOL_APPROVAL_REQUIRED` matches the registry
+name. A gated MCP tool pauses on the same HITL path as `request_run_approval`.
+Invalid approval fields skip that server. Details: [TOOLS.md](TOOLS.md).
 
 ## Golden-task judge (optional)
 
@@ -288,8 +295,8 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), and a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` | Full tool-call replay; dedicated `task.decide` permission; approval that survives later calls; cross-process fence while the original continue is still alive |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
-| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`) | Pydantic models / OpenAI strict mode / per-tool timeout+approval |
-| Opt-in MCP stdio client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` | Streamable HTTP, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant or per-tool approval |
+| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) | Pydantic models / OpenAI strict mode / per-tool timeout; per-tenant approval store |
+| Opt-in MCP stdio client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry`; optional per-server `require_approval` / `approval_tools` | Streamable HTTP, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant processes |
 | Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
 
@@ -301,7 +308,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
-- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in MCP stdio client in `mcp_client.py`
+- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in MCP stdio client in `mcp_client.py`; approval policy in `approval.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
 - `proagent_os/proactive/` — monitors, recommendations, executors

@@ -184,12 +184,29 @@ class RequestRunApprovalTool(Tool):
         )
 
 
+def _apply_global_approval_policy(registry: ToolRegistry) -> None:
+    """Mark tools named by ``PROAGENT_TOOL_APPROVAL_REQUIRED``. Empty is a no-op."""
+    from proagent_os.config import get_settings
+    from proagent_os.professional.tools.approval import (
+        apply_tool_approval_policy,
+        parse_tool_approval_required,
+        registry_tools,
+    )
+
+    policy = parse_tool_approval_required(get_settings().tool_approval_required)
+    apply_tool_approval_policy(registry_tools(registry), policy)
+
+
 def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry:
     """Register built-in tools.
 
     ``strict_schema`` defaults to ``Settings.tool_schema_strict`` (env
     ``PROAGENT_TOOL_SCHEMA_STRICT``, default True). Pass an explicit bool in
     tests to avoid reading settings.
+
+    ``PROAGENT_TOOL_APPROVAL_REQUIRED`` (default empty) may mark matching
+    builtins as ``requires_human_approval``. ``request_run_approval`` stays
+    gated either way.
     """
     if strict_schema is None:
         from proagent_os.config import get_settings
@@ -205,6 +222,7 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
         RequestRunApprovalTool(),
     ):
         registry.register(tool)
+    _apply_global_approval_policy(registry)
     return registry
 
 
@@ -213,14 +231,16 @@ def build_tool_registry(*, strict_schema: bool | None = None) -> ToolRegistry:
 
     The MCP adapter is imported only when the flag is on. Default off does not
     start a subprocess. Call ``registry.close()`` on shutdown to stop sessions.
+    After MCP tools are registered, the global approval policy is applied again
+    so names such as ``mcp_notes_search`` or ``mcp_*`` can gate remote tools.
     """
     registry = build_builtin_registry(strict_schema=strict_schema)
     from proagent_os.config import get_settings
 
     settings = get_settings()
-    if not settings.mcp_enabled:
-        return registry
-    from proagent_os.professional.tools.mcp_client import attach_mcp_servers
+    if settings.mcp_enabled:
+        from proagent_os.professional.tools.mcp_client import attach_mcp_servers
 
-    attach_mcp_servers(registry, settings)
+        attach_mcp_servers(registry, settings)
+    _apply_global_approval_policy(registry)
     return registry

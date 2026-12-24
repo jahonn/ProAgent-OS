@@ -45,6 +45,8 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_MCP_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_MCP_SERVERS", "")
     monkeypatch.setenv("PROAGENT_MCP_CALL_TIMEOUT_S", "15")
+    # Extra HITL gates stay off so mock demos and existing tool calls are unchanged.
+    monkeypatch.setenv("PROAGENT_TOOL_APPROVAL_REQUIRED", "")
     # Tracing stays off so pytest does not import opentelemetry.
     monkeypatch.setenv("PROAGENT_OTEL_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_OTEL_EXPORTER", "none")

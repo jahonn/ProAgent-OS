@@ -38,7 +38,7 @@ it. The orchestrator stores a snapshot and pauses the task at `awaiting_human`:
 
 1. Parses that snapshot. Opaque JSON, URLs, and shell-like names are not calls.
 2. Requires the checkpoint `tool_name` and `gated_arguments` to match.
-3. Refuses tools that are missing, not allowed for the specialist, or not marked `requires_human_approval` (so a pending payload cannot select `http_fetch`).
+3. Refuses tools that are missing, not allowed for the specialist, or not marked `requires_human_approval` (so a pending payload cannot select an ungated `http_fetch`).
 4. Calls `ToolRegistry.invoke` **once** when `PROAGENT_HITL_EXECUTE_ON_APPROVE` is true (default). Schema is checked again before the call; a failure does not `run` and does not write a receipt.
 5. Before `invoke`, inserts an `hitl_execute_receipts` row (`started`) keyed by a fingerprint of task id, tool name, and args hash. After `invoke`, that row becomes `succeeded` or `failed` and stores an observation snippet. A later resume reuses a finished receipt and does not call `invoke` again. A `started` row while the task is still `awaiting_human` is fail-closed: HTTP 409, no automatic re-run. `{"reexecute": true}` is the explicit re-approve for that in-flight row only and may duplicate the side effect. A `succeeded` or `failed` row is never run again. If the task is already `running` and the receipt for the open checkpoint is finished, the same `POST .../resume` re-injects the stored observation and finishes the plan without a second `invoke`. A `running` task with a `started` receipt is HTTP 409 even with `reexecute`. See [ARCHITECTURE.md](ARCHITECTURE.md).
 6. Appends the observation and finishes remaining plan steps.
@@ -53,11 +53,38 @@ and echoes `action` as data. It does not perform HTTP or shell. A vertical
 tool that sets `requires_human_approval` uses the same pause → approve → one
 `invoke` path; its own `run` is the side effect, and only after both checks.
 
+## Operator approval policy (opt-in)
+
+Default is off. Builtin `request_run_approval` still pauses. Other registered
+tools, including MCP tools, run as soon as the specialist is allowed to call
+them. Operators can mark extra tools so they reuse the same HITL path
+(OpenAI Agents `needsApproval` / Anthropic tool confirmation): schema check,
+pause at `awaiting_human` without `run`, approve, execute once with a receipt,
+or reject with no invoke.
+
+The policy is process-wide. It is not a per-tenant store.
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `PROAGENT_TOOL_APPROVAL_REQUIRED` | empty | Comma-separated **registered** tool names. Empty changes nothing. `*` gates every registered tool. A token ending in `*` is a prefix (`mcp_*` matches `mcp_notes_search`). Invalid tokens are skipped and logged. Unknown names are kept and match nothing until that tool is registered. Matching tools get `requires_human_approval`; the flag is never cleared, so `request_run_approval` stays gated. |
+| MCP `require_approval` | omitted / false | JSON boolean on a `PROAGENT_MCP_SERVERS` entry. `true` gates every tool from that server. Any other type skips that server and does not stop startup. |
+| MCP `approval_tools` | omitted / empty | JSON array of **remote** tool names from that server (`ping`, not `mcp_fake_ping`). Listed tools pause. Combined with `require_approval` as a union. A non-list, a non-string, or an empty name skips that server. |
+
+A specialist still sees an MCP tool only when its YAML `tools:` list names the
+registry name. Gating does not add the tool to the always-allowed set.
+
+On resume, the orchestrator still refuses a snapshot whose tool is missing,
+not allowed for that specialist, or not marked `requires_human_approval`.
+That check uses the flag after policy is applied, so a gated `http_fetch` or
+`mcp_fake_ping` can run once after approve, and an ungated `http_fetch` still
+cannot be selected by rewriting `pending_action`.
+
 ## Settings
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate before execute. Set `false` only for deliberate legacy / fixture looseness |
+| `PROAGENT_TOOL_APPROVAL_REQUIRED` | empty | Opt-in HITL gate for registered tools. Empty leaves default behavior unchanged. See above |
 | `PROAGENT_HITL_EXECUTE_ON_APPROVE` | `true` | On resume, run the paused gated tool once after a second schema check, with an execute receipt so a retry does not run it again. `false` continues without `run`. The receipt guard is always on when this is true; there is no separate switch. See [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ## Stub vs planned
@@ -65,7 +92,7 @@ tool that sets `requires_human_approval` uses the same pause → approve → one
 | Stub now | Planned |
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
-| Global strict flag | Per-tool timeout, approval policy, and rate limits |
+| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`) | Per-tool timeout, per-tenant approval store, and rate limits |
 | OpenAI function wire format as today | OpenAI **strict** structured-outputs mode (`strict: true` on function tools) end-to-end |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt | Approval that covers later calls in the same run; multi-process fencing beyond the SQLite unique fingerprint |
@@ -95,17 +122,21 @@ Server object (stdio only):
 | `env` | no | String keys and values merged onto the child environment. A key that contains `=` skips that server (it does not stop the process). Values may contain `=`. Not logged. Not a secret store |
 | `cwd` | no | Working directory for the child |
 | `transport` | no | Only `stdio` (the default). `http` or anything else is skipped and does not open a socket |
+| `require_approval` | no | JSON boolean. `true` pauses every tool from this server for human approval. Omitted or `false` leaves those tools ungated unless `approval_tools` or `PROAGENT_TOOL_APPROVAL_REQUIRED` matches. A non-boolean skips the server |
+| `approval_tools` | no | Remote tool names that pause (`["search"]`). Omitted or `[]` adds no extra gates. Invalid shape skips the server |
 
 Example (local process, no network):
 
 ```bash
 export PROAGENT_MCP_ENABLED=true
-export PROAGENT_MCP_SERVERS='[{"name":"notes","command":"python","args":["server.py"]}]'
+export PROAGENT_MCP_SERVERS='[{"name":"notes","command":"python","args":["server.py"],"approval_tools":["search"]}]'
+# Or gate by registry name after tools are registered:
+# export PROAGENT_TOOL_APPROVAL_REQUIRED=mcp_notes_search
 ```
 
 A specialist only sees the tool when its agent `tools:` list includes the registry name (for example `mcp_notes_search`). MCP tools are not added to the always-allowed set (`kb_search`, `clock`, `emit_recommendation`, `request_run_approval`). Names that collide with a tool already on the registry are skipped. Names longer than 64 characters are skipped.
 
-`tools/call` observations are `{text, content}` from MCP text blocks, capped. Non-text blocks are omitted (`omitted: true`). `isError: true` is `ok: false`. Remote tools do not set `requires_human_approval`.
+`tools/call` observations are `{text, content}` from MCP text blocks, capped. Non-text blocks are omitted (`omitted: true`). `isError: true` is `ok: false`. Remote tools stay ungated unless `require_approval`, `approval_tools`, or `PROAGENT_TOOL_APPROVAL_REQUIRED` marks them. A gated MCP tool uses the same pause → approve → one `invoke` path as `request_run_approval`. Schema-invalid arguments are an observation and do not pause.
 
 Sessions are process-wide. Every tenant whose agent lists the tool shares that subprocess. The child inherits the API process environment. Shut down stops the processes (`registry.close()` from the API lifespan, the worker, and `reset_services`). There is no reconnect and no `tools/listChanged` refresh.
 
@@ -113,12 +144,12 @@ Wire protocol is newline-delimited JSON-RPC, `initialize` protocol version `2024
 
 | Shipped | Not in this cut |
 | --- | --- |
-| Stdio client, `tools/list`, `tools/call`, registry prefix, schema check before the call | Streamable HTTP, SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tool approval, per-tenant processes |
+| Stdio client, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config or `PROAGENT_TOOL_APPROVAL_REQUIRED` | Streamable HTTP, SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes, per-tenant approval store |
 
 `tests/fixtures/mcp_fake_server.py` is a local stub for pytest. It is not a product server.
 
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client}.py`
+- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)
