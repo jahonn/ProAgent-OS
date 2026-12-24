@@ -259,8 +259,20 @@ class McpStdioSession:
             cursor = nxt
         return tools
 
-    def call_tool(self, name: str, arguments: Dict[str, Any]) -> Any:
-        return self._request("tools/call", {"name": name, "arguments": arguments})
+    def call_tool(
+        self,
+        name: str,
+        arguments: Dict[str, Any],
+        *,
+        cancel: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> Any:
+        return self._request(
+            "tools/call",
+            {"name": name, "arguments": arguments},
+            cancel=cancel,
+            deadline=deadline,
+        )
 
     def close(self) -> None:
         with self._state_lock:
@@ -328,8 +340,33 @@ class McpStdioSession:
         with self._io_lock:
             self._write({"jsonrpc": "2.0", "method": method})
 
-    def _request(self, method: str, params: Optional[Dict[str, Any]]) -> Any:
+    def _aborted_before_send(
+        self,
+        *,
+        cancel: Optional[threading.Event],
+        deadline: Optional[float],
+    ) -> Optional[str]:
+        if cancel is not None and cancel.is_set():
+            return f"MCP server {self.spec.name!r} call cancelled before send"
+        if deadline is not None and time.monotonic() >= deadline:
+            return f"MCP server {self.spec.name!r} call deadline expired before send"
+        return None
+
+    def _request(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]],
+        *,
+        cancel: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> Any:
         with self._io_lock:
+            # A waiter cancelled by ToolRegistry.invoke may still be queued on
+            # this lock. Check after acquire and before stdin so a timed-out
+            # call never writes a late JSON-RPC request.
+            aborted = self._aborted_before_send(cancel=cancel, deadline=deadline)
+            if aborted:
+                raise McpClientError(aborted)
             msg_id = self._next_id
             self._next_id += 1
             body: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "method": method}
@@ -433,13 +470,25 @@ class McpProxyTool(Tool):
         self.requires_human_approval = bool(requires_human_approval)
 
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
-        del ctx  # process-wide session; tenant id is not forwarded
+        # process-wide session; tenant id is not forwarded
+        cancel = threading.Event()
+        deadline = ctx.extras.get("_invoke_deadline_monotonic")
+        if not isinstance(deadline, (int, float)):
+            deadline = time.monotonic() + float(self._session.timeout_s)
         try:
             payload = await asyncio.to_thread(
                 self._session.call_tool,
                 self._remote_name,
                 dict(arguments or {}),
+                cancel=cancel,
+                deadline=float(deadline),
             )
+        except asyncio.CancelledError:
+            # wait_for / outer cancel stops awaiting the worker, not the
+            # thread. Set the flag so a call still queued on _io_lock does
+            # not write after invoke has already returned.
+            cancel.set()
+            raise
         except McpClientError as exc:
             return ToolResult(ok=False, output=None, error=str(exc))
         return _tool_result(payload)

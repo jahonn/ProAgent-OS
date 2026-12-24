@@ -54,10 +54,12 @@ in `Orchestrator._run_specialist`; the phase constants make it inspectable.
 
 Each `ToolRegistry.invoke` is bounded by a per-tool timeout (default 30s,
 `PROAGENT_TOOL_TIMEOUT_S`). A stall returns a structured `tool_timeout`
-observation instead of hanging the round. That is the same resilience idea as
-LangGraph 1.2 `TimeoutPolicy` (a kill switch around a node), applied here to
-one tool call. It is not a LangGraph runtime. Per-tool rate limits and
-Pydantic strict mode are still planned. See [TOOLS.md](TOOLS.md).
+observation instead of hanging the round. Blocking builtin I/O is offloaded
+with `asyncio.to_thread` so the deadline can fire. That is the same
+resilience idea as LangGraph 1.2 `TimeoutPolicy` (a kill switch around a
+node), applied here to one tool call. It is not a LangGraph runtime.
+Per-tool rate limits and Pydantic strict mode are still planned. See
+[TOOLS.md](TOOLS.md).
 
 ## Proactive HITL loop (separate from task runs)
 
@@ -134,7 +136,7 @@ the task to `running`:
 1. Schema-check the stored arguments. A failure does not `run` and does not write a receipt.
 2. Insert `hitl_execute_receipts` with status `started` (unique fingerprint). The fingerprint is the SHA-256 of canonical `{task_id, tool, args_hash}`. `args_hash` is the SHA-256 of the arguments. The raw argument object is not a column. `tool_call_id` is stored beside the fingerprint. A later pause in the same task with the same tool and the same arguments is the same fingerprint and does not run again. Different arguments are a different fingerprint.
 3. `ToolRegistry.invoke` once.
-4. Update that same row to `succeeded` (ok result) or `failed` (tool error, including a `tool_timeout` observation) and store an observation snippet (capped, opaque JSON). That update is the durable "this call is done" write. The task trace is filled in when the run finishes; the receipt is what a retry reads. A timeout is a finished `failed` receipt, not a leftover `started` row.
+4. Update that same row to `succeeded` (ok result) or `failed` (tool error) and store an observation snippet (capped, opaque JSON). That update is the durable "this call is done" write. The task trace is filled in when the run finishes; the receipt is what a retry reads. A `tool_timeout` is indeterminate: the receipt stays `started`, the task stays `awaiting_human`, and resume returns HTTP 409. A plain retry does not invoke again. `reexecute: true` is the explicit second attempt.
 
 A second resume for the same fingerprint:
 

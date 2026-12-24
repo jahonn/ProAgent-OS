@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
 
 from proagent_os.config import get_settings
-from proagent_os.db import get_db, loads, new_id, utcnow
-from proagent_os.harness.hitl import STATUS_AWAITING_HUMAN, STATUS_COMPLETED, TaskHitlService
+from proagent_os.db import get_db, new_id, utcnow
+from proagent_os.harness.hitl import (
+    STATUS_AWAITING_HUMAN,
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    HitlExecuteBlocked,
+    TaskHitlService,
+)
 from proagent_os.llm.base import LLMMessage, LLMResponse, ToolCall
 from proagent_os.professional.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
-from proagent_os.professional.tools.builtins import build_builtin_registry
+from proagent_os.professional.tools.builtins import FileReadTool, build_builtin_registry
 from proagent_os.professional.tools.timeout import parse_tool_timeouts, resolve_tool_timeout_s
 from proagent_os.services import get_services, reset_services
 
@@ -330,7 +338,7 @@ async def test_specialist_loop_sees_timeout_observation_and_finishes(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_hitl_resume_timeout_records_failed_receipt_and_retry_reuses(monkeypatch):
+async def test_hitl_resume_timeout_leaves_started_receipt_and_fail_closed(monkeypatch):
     monkeypatch.setenv("PROAGENT_TOOL_TIMEOUT_S", "0.05")
     get_settings.cache_clear()
     reset_services()
@@ -346,55 +354,33 @@ async def test_hitl_resume_timeout_records_failed_receipt_and_retry_reuses(monke
     assert paused["status"] == STATUS_AWAITING_HUMAN
     assert tool.runs == 0
 
-    real_resume = TaskHitlService.resume_task
-
-    def crash_after_timeout(self, tenant_id, task_id, *, actor="", note="", reopen=False):
-        if reopen:
-            raise RuntimeError("synthetic crash after timed-out gated tool")
-        return real_resume(self, tenant_id, task_id, actor=actor, note=note, reopen=reopen)
-
-    monkeypatch.setattr(TaskHitlService, "resume_task", crash_after_timeout)
-    with pytest.raises(RuntimeError, match="timed-out gated tool"):
+    with pytest.raises(HitlExecuteBlocked, match="timed out"):
         await svc.orchestrator.resume_after_hitl(tid, paused["task_id"], actor="ops")
 
     assert tool.runs == 1
-    crashed = svc.hitl.get_task(tid, paused["task_id"])
-    assert crashed["status"] == STATUS_AWAITING_HUMAN
+    stuck = svc.hitl.get_task(tid, paused["task_id"])
+    assert stuck["status"] == STATUS_AWAITING_HUMAN
     receipts = TaskHitlService().list_execute_receipts(tid, paused["task_id"])
     assert len(receipts) == 1
-    assert receipts[0]["status"] == "failed"
-    assert receipts[0]["status"] != "started"
-    observed = loads(receipts[0]["observation_json"], {})
-    assert observed["ok"] is False
-    assert observed["output"]["error"] == "tool_timeout"
-    assert observed["output"]["tool"] == "gated_slow"
-    assert "timed out" in str(observed.get("error") or receipts[0].get("error") or "")
+    assert receipts[0]["status"] == "started"
+    assert receipts[0]["observation_json"] == "{}"
 
-    monkeypatch.setattr(TaskHitlService, "resume_task", real_resume)
-    resumed = await svc.orchestrator.resume_after_hitl(
-        tid, paused["task_id"], actor="ops", note="retry"
-    )
-    assert resumed["status"] == STATUS_COMPLETED
+    with pytest.raises(HitlExecuteBlocked, match="reexecute"):
+        await svc.orchestrator.resume_after_hitl(tid, paused["task_id"], actor="ops")
     assert tool.runs == 1
-    reused = [
-        event
-        for event in resumed["trace"]
-        if event.get("phase") == "tool" and event.get("hitl_receipt") == "reused"
-    ]
-    assert len(reused) == 1
-    assert reused[0]["name"] == "gated_slow"
-    again = TaskHitlService().list_execute_receipts(tid, paused["task_id"])
-    assert len(again) == 1
-    assert again[0]["id"] == receipts[0]["id"]
-    assert again[0]["status"] == "failed"
+    assert svc.hitl.get_task(tid, paused["task_id"])["status"] == STATUS_AWAITING_HUMAN
+
+    rejected = svc.hitl.reject_task(tid, paused["task_id"], actor="ops", note="stop")
+    assert rejected["status"] == STATUS_CANCELLED
+    assert tool.runs == 1
 
 
 @pytest.mark.asyncio
-async def test_hitl_resume_timeout_finishes_receipt_and_completes(monkeypatch):
+async def test_hitl_resume_timeout_reexecute_reattempts(monkeypatch):
     monkeypatch.setenv("PROAGENT_TOOL_TIMEOUT_S", "0.05")
     get_settings.cache_clear()
     reset_services()
-    tid = _tenant("pk_timeout_hitl_ok")
+    tid = _tenant("pk_timeout_hitl_reexec")
     svc = get_services()
     tool = GatedSlowTool(delay_s=0.4)
     svc.tools.register(tool)
@@ -403,14 +389,88 @@ async def test_hitl_resume_timeout_finishes_receipt_and_completes(monkeypatch):
     monkeypatch.setattr(svc.orchestrator, "llm", llm)
 
     paused = await svc.orchestrator.run_task(tid, "Approve the slow gated tool")
-    assert paused["status"] == STATUS_AWAITING_HUMAN
-    resumed = await svc.orchestrator.resume_after_hitl(
-        tid, paused["task_id"], actor="ops", note="go"
-    )
-    assert resumed["status"] == STATUS_COMPLETED
+    with pytest.raises(HitlExecuteBlocked, match="timed out"):
+        await svc.orchestrator.resume_after_hitl(tid, paused["task_id"], actor="ops")
     assert tool.runs == 1
     receipts = TaskHitlService().list_execute_receipts(tid, paused["task_id"])
-    assert len(receipts) == 1
-    assert receipts[0]["status"] == "failed"
-    observed = loads(receipts[0]["observation_json"], {})
-    assert observed["output"]["error"] == "tool_timeout"
+    assert receipts[0]["status"] == "started"
+
+    tool.delay_s = 0
+    resumed = await svc.orchestrator.resume_after_hitl(
+        tid, paused["task_id"], actor="ops", note="retry", reexecute=True
+    )
+    assert resumed["status"] == STATUS_COMPLETED
+    assert tool.runs == 2
+    finished = TaskHitlService().list_execute_receipts(tid, paused["task_id"])
+    assert len(finished) == 1
+    assert finished[0]["id"] == receipts[0]["id"]
+    assert finished[0]["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_blocking_file_read_respects_registry_timeout(monkeypatch):
+    original = Path.read_text
+
+    def slow_read(self, *args, **kwargs):
+        time.sleep(0.2)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", slow_read)
+    registry = ToolRegistry(strict_schema=True, default_timeout_s=0.05, timeout_overrides={})
+    registry.register(FileReadTool())
+    started = time.perf_counter()
+    result = await registry.invoke(
+        "file_read",
+        {"path": "fixtures/sample_notes.md"},
+        ToolContext(tenant_id="t1"),
+    )
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.15
+    assert result.ok is False
+    assert result.output == {"tool": "file_read", "error": "tool_timeout", "timeout_s": 0.05}
+
+
+def test_mcp_call_tool_waiting_on_lock_aborts_before_stdin_write():
+    from proagent_os.professional.tools.mcp_client import (
+        McpClientError,
+        McpServerSpec,
+        McpStdioSession,
+    )
+
+    session = McpStdioSession(McpServerSpec(name="fake", command="true"), timeout_s=5)
+    writes: List[Dict[str, Any]] = []
+    session._write = lambda msg: writes.append(msg)  # type: ignore[method-assign]
+    session._io_lock.acquire()
+    cancel = threading.Event()
+    errors: List[str] = []
+    started = threading.Event()
+
+    def worker() -> None:
+        started.set()
+        try:
+            session.call_tool(
+                "ping",
+                {},
+                cancel=cancel,
+                deadline=time.monotonic() + 5,
+            )
+        except McpClientError as exc:
+            errors.append(str(exc))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert started.wait(timeout=1)
+    time.sleep(0.05)
+    cancel.set()
+    session._io_lock.release()
+    thread.join(timeout=2)
+    assert thread.is_alive() is False
+    assert writes == []
+    assert errors
+    assert "cancelled before send" in errors[0]
+
+    expired_writes: List[Dict[str, Any]] = []
+    session._write = lambda msg: expired_writes.append(msg)  # type: ignore[method-assign]
+    with pytest.raises(McpClientError, match="deadline expired before send"):
+        session.call_tool("ping", {}, deadline=time.monotonic() - 0.01)
+    assert expired_writes == []

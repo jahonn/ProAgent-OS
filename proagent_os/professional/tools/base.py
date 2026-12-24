@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -176,6 +177,10 @@ class ToolRegistry:
             # Do not execute: no shell-out, no HTTP, no URL follow from bad args.
             return check
         timeout_s = self.effective_timeout_s(tool)
+        if timeout_s is not None:
+            # MCP and other thread-offloaded tools read this so a cancelled
+            # waiter can refuse to send after the registry deadline.
+            ctx.extras["_invoke_deadline_monotonic"] = time.monotonic() + timeout_s
         try:
             if timeout_s is not None:
                 try:

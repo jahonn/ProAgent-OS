@@ -21,7 +21,7 @@ run. This is not a new tool DSL; it hardens the existing registry and builtins.
 | Trace | Tool phase may set `schema_validation_failed: true` |
 | HITL | `requires_human_approval` tools validate **before** pause; bad args become an observation, not `awaiting_human`. On approve, the same snapshot is validated **again** inside `ToolRegistry.invoke` before `run` |
 | Knob | `PROAGENT_TOOL_SCHEMA_STRICT` (default `true`) |
-| Timeout | `ToolRegistry.invoke` wraps `tool.run` in `asyncio.wait_for` when the effective timeout is `> 0`. A timeout returns `{ok:false, output:{tool, error:tool_timeout, timeout_s}, error}` and does not crash the specialist loop. Outer `CancelledError` is re-raised |
+| Timeout | `ToolRegistry.invoke` wraps `tool.run` in `asyncio.wait_for` when the effective timeout is `> 0`. A timeout returns `{ok:false, output:{tool, error:tool_timeout, timeout_s}, error}` and does not crash the specialist loop. Outer `CancelledError` is re-raised. Custom `Tool.run` implementations should be non-blocking (`async` I/O or `asyncio.to_thread`) so the deadline can fire |
 
 ## Per-tool execution timeout
 
@@ -52,12 +52,25 @@ default applies.
 
 On timeout, `invoke` returns
 `ToolResult(ok=False, output={"tool": name, "error": "tool_timeout", "timeout_s": <effective>}, error="Tool '<name>' timed out after <effective>s")`.
-The specialist sees that observation and can continue or finish. On HITL
-execute-on-approve, a timed-out gated tool finishes `hitl_execute_receipts`
-as `failed` with that observation. A later resume reuses the `failed` receipt
-and does not invoke again. MCP stdio still has its own
-`PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the registry bound wraps the
-whole `invoke`, including that call.
+The specialist sees that observation and can continue or finish. Builtin
+`file_read`, `kb_search`, `http_fetch` fixture reads, and
+`emit_recommendation` run their blocking disk/SQLite work in
+`asyncio.to_thread` so the event loop stays free and the deadline can fire.
+Custom tools should do the same: a synchronous `run` that never yields can
+overrun the bound.
+
+On HITL execute-on-approve, a timed-out gated tool is **indeterminate**:
+the waiter was cancelled, but a worker may still finish. The orchestrator
+leaves `hitl_execute_receipts` at `started`, leaves the task
+`awaiting_human`, and raises the existing in-flight conflict (HTTP 409).
+A plain retry does not invoke again. `POST .../reject` cancels without
+executing. `{"reexecute": true}` is the explicit second attempt and may
+duplicate a side effect. MCP `tools/call` takes a cancel flag and a
+monotonic deadline; after acquiring the session I/O lock it aborts before
+writing stdin if the call was cancelled or the deadline has passed, so a
+timed-out waiter cannot send a late JSON-RPC request. MCP stdio still has
+its own `PROAGENT_MCP_CALL_TIMEOUT_S` read timeout; the registry bound wraps
+the whole `invoke`, including that call.
 
 ## Approve, then execute the gated tool
 
@@ -78,7 +91,7 @@ it. The orchestrator stores a snapshot and pauses the task at `awaiting_human`:
 2. Requires the checkpoint `tool_name` and `gated_arguments` to match.
 3. Refuses tools that are missing, not allowed for the specialist, or not marked `requires_human_approval` (so a pending payload cannot select an ungated `http_fetch`).
 4. Calls `ToolRegistry.invoke` **once** when `PROAGENT_HITL_EXECUTE_ON_APPROVE` is true (default). Schema is checked again before the call; a failure does not `run` and does not write a receipt.
-5. Before `invoke`, inserts an `hitl_execute_receipts` row (`started`) keyed by a fingerprint of task id, tool name, and args hash. After `invoke`, that row becomes `succeeded` or `failed` and stores an observation snippet. A later resume reuses a finished receipt and does not call `invoke` again. A `started` row while the task is still `awaiting_human` is fail-closed: HTTP 409, no automatic re-run. `{"reexecute": true}` is the explicit re-approve for that in-flight row only and may duplicate the side effect. A `succeeded` or `failed` row is never run again. If the task is already `running` and the receipt for the open checkpoint is finished, the same `POST .../resume` re-injects the stored observation and finishes the plan without a second `invoke`. A `running` task with a `started` receipt is HTTP 409 even with `reexecute`. See [ARCHITECTURE.md](ARCHITECTURE.md).
+5. Before `invoke`, inserts an `hitl_execute_receipts` row (`started`) keyed by a fingerprint of task id, tool name, and args hash. After `invoke`, that row becomes `succeeded` or `failed` and stores an observation snippet. A `tool_timeout` is not treated as a finished failure: the receipt stays `started`, the task stays `awaiting_human`, and resume returns HTTP 409. A later resume reuses a finished receipt and does not call `invoke` again. A `started` row while the task is still `awaiting_human` is fail-closed: HTTP 409, no automatic re-run. `{"reexecute": true}` is the explicit re-approve for that in-flight row only and may duplicate the side effect. A `succeeded` or `failed` row is never run again. If the task is already `running` and the receipt for the open checkpoint is finished, the same `POST .../resume` re-injects the stored observation and finishes the plan without a second `invoke`. A `running` task with a `started` receipt is HTTP 409 even with `reexecute`. See [ARCHITECTURE.md](ARCHITECTURE.md).
 6. Appends the observation and finishes remaining plan steps.
 
 `POST .../reject` cancels the task and does not call `invoke`. It also cancels a `running` task that still has an open HITL checkpoint, still without calling `invoke`.

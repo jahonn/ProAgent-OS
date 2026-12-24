@@ -861,7 +861,9 @@ class Orchestrator:
         enabled, a receipt is claimed before ``ToolRegistry.invoke`` and the
         observation is stored on that row before this method returns. A
         ``succeeded`` or ``failed`` receipt is reused and not invoked again.
-        A ``started`` receipt raises ``HitlExecuteBlocked`` unless
+        A ``tool_timeout`` leaves the receipt ``started`` and raises
+        ``HitlExecuteBlocked``: the side effect is indeterminate. A
+        ``started`` receipt raises ``HitlExecuteBlocked`` unless
         ``reexecute`` is true. ``proposed`` is never executed. Reject does
         not call this method.
         """
@@ -1170,7 +1172,29 @@ class Orchestrator:
         schema_failed = (
             isinstance(result.output, dict) and result.output.get("error") == "schema_validation_failed"
         )
+        timed_out = isinstance(result.output, dict) and result.output.get("error") == "tool_timeout"
         observation = {"ok": result.ok, "output": result.output, "error": result.error}
+        if timed_out:
+            # The side effect is indeterminate: invoke cancelled the waiter,
+            # but a worker may still finish or may not have sent. Leave the
+            # receipt started and the task awaiting_human. A plain retry is
+            # 409. reexecute is the explicit second attempt.
+            logger.warning(
+                "hitl_execute_timeout task_id=%s tool=%s receipt_id=%s latency_ms=%s",
+                ctx.task_id or "",
+                tool_name,
+                receipt_id,
+                latency_ms,
+            )
+            raise HitlExecuteBlocked(
+                f"Gated tool {tool_name!r} timed out ({receipt_id}). The side effect "
+                "is indeterminate, so the execute receipt stays 'started' and the "
+                "task stays awaiting_human. The tool is not marked failed. "
+                'POST /resume with {"reexecute": true} to explicitly re-approve '
+                "another attempt; that may duplicate the side effect. "
+                "POST /reject cancels this run and does not execute.",
+                receipt_id=receipt_id,
+            )
         # Finish the receipt before returning. A crash after invoke and before
         # this update leaves status=started, which a later resume will not re-run.
         if schema_failed or not result.ok:
