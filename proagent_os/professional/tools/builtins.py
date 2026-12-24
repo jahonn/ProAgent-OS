@@ -251,10 +251,11 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
 
 
 def build_tool_registry(*, strict_schema: bool | None = None) -> ToolRegistry:
-    """Built-in tools, plus MCP stdio tools when ``PROAGENT_MCP_ENABLED`` is set.
+    """Built-in tools, plus MCP tools when ``PROAGENT_MCP_ENABLED`` is set.
 
     The MCP adapter is imported only when the flag is on. Default off does not
-    start a subprocess. Call ``registry.close()`` on shutdown to stop sessions.
+    start a subprocess or open an HTTP session. Call ``registry.close()`` on
+    shutdown to stop sessions.
     After MCP tools are registered, the global approval policy is applied again
     so names such as ``mcp_notes_search`` or ``mcp_*`` can gate remote tools.
     """

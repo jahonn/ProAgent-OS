@@ -53,11 +53,11 @@ class Settings(BaseSettings):
     # <= 0 disables the timeout for that tool. See docs/TOOLS.md.
     tool_timeouts: str = ""
 
-    # Opt-in MCP stdio client. Default off: the adapter module is not imported,
-    # no subprocess is started, and mock CI is unchanged. When enabled,
-    # PROAGENT_MCP_SERVERS is a JSON array of local stdio servers. Discovered
-    # tools are registered on ToolRegistry as mcp_{server}_{tool}. Streamable
-    # HTTP is not implemented. See docs/TOOLS.md.
+    # Opt-in MCP client. Default off: the adapter module is not imported,
+    # no subprocess is started, no HTTP session is opened, and mock CI is
+    # unchanged. When enabled, PROAGENT_MCP_SERVERS is a JSON array of stdio
+    # and/or Streamable HTTP servers. Discovered tools are registered on
+    # ToolRegistry as mcp_{server}_{tool}. See docs/TOOLS.md.
     mcp_enabled: bool = False
     mcp_servers: str = ""
     mcp_call_timeout_s: float = Field(default=15.0, gt=0, le=120)

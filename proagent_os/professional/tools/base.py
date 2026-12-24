@@ -91,7 +91,7 @@ class ToolRegistry:
         # explicit 0 disables the registry default.
         self.default_timeout_s = default_timeout_s
         self.timeout_overrides = timeout_overrides
-        # Optional shutdown hooks (MCP stdio sessions). Empty for builtins.
+        # Optional shutdown hooks (MCP sessions). Empty for builtins.
         self._closers: List[Callable[[], None]] = []
 
     def effective_timeout_s(self, tool: Tool) -> Optional[float]:
@@ -117,7 +117,7 @@ class ToolRegistry:
         self._tools[tool.name] = tool
 
     def add_closer(self, fn: Callable[[], None]) -> None:
-        """Register a shutdown hook. Used by the opt-in MCP stdio adapter."""
+        """Register a shutdown hook. Used by the opt-in MCP adapter."""
         self._closers.append(fn)
 
     def close(self) -> None:
