@@ -415,6 +415,25 @@ def test_export_formats_and_filters() -> None:
     assert dpo_rows[0]["chosen"] == "Your refund is on the way."
     assert dpo_rows[0]["rejected"] == "Refund issued."
 
+    # Rating-only rows created first must not consume the DPO export window.
+    crowded = _insert_tenant("DPO Limit Co")
+    older = _insert_task(crowded, input_text="Old rating only", result="No golden.")
+    newer = _insert_task(
+        crowded, input_text="Write a refund reply", result="Refund issued."
+    )
+    record_feedback(crowded, older, rating=3, label="helpful")
+    record_feedback(
+        crowded,
+        newer,
+        rating=5,
+        expected_output="Your refund is on the way.",
+    )
+    limited = export_feedback_dataset(crowded, format="dpo", limit=1)
+    assert len(limited) == 1
+    assert limited[0]["prompt"] == "Write a refund reply"
+    assert limited[0]["chosen"] == "Your refund is on the way."
+    assert limited[0]["rejected"] == "Refund issued."
+
     only_golden = export_feedback_dataset(
         tenant_id, format="eval_jsonl", only_with_expected_output=True
     )

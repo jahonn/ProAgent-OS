@@ -393,6 +393,7 @@ def export_feedback_dataset(
     store = db if db is not None else get_db()
     owner = str(tenant_id or "").strip()
     export_format = _validate_export_format(format)
+    table = "task_feedback" if export_format == "dpo" else ""
     where, params = _filter_clause(
         owner,
         label=label,
@@ -400,15 +401,29 @@ def export_feedback_dataset(
         max_rating=max_rating,
         thumbs=thumbs,
         since=since,
+        table=table,
     )
-    if only_with_expected_output:
-        where += " AND expected_output IS NOT NULL AND TRIM(expected_output) != ''"
+    expected_col = "task_feedback.expected_output" if table else "expected_output"
+    if only_with_expected_output or export_format == "dpo":
+        where += f" AND {expected_col} IS NOT NULL AND TRIM({expected_col}) != ''"
     capped = clamp_export_limit(limit)
-    rows = store.fetchall(
-        f"SELECT * FROM task_feedback WHERE {where} "
-        "ORDER BY created_at ASC, id ASC LIMIT ?",
-        tuple(params + [capped]),
-    )
+    if export_format == "dpo":
+        # Apply preference-pair eligibility before LIMIT so rating-only rows
+        # cannot crowd newer chosen/rejected pairs out of the export window.
+        rows = store.fetchall(
+            "SELECT task_feedback.* FROM task_feedback "
+            "INNER JOIN tasks ON tasks.id = task_feedback.task_id "
+            "AND tasks.tenant_id = task_feedback.tenant_id "
+            f"WHERE {where} AND TRIM(COALESCE(tasks.result, '')) != '' "
+            "ORDER BY task_feedback.created_at ASC, task_feedback.id ASC LIMIT ?",
+            tuple(params + [capped]),
+        )
+    else:
+        rows = store.fetchall(
+            f"SELECT * FROM task_feedback WHERE {where} "
+            "ORDER BY created_at ASC, id ASC LIMIT ?",
+            tuple(params + [capped]),
+        )
     records: List[Dict[str, Any]] = []
     for row in rows:
         task = store.fetchone(
@@ -586,30 +601,32 @@ def _filter_clause(
     thumbs: Optional[int] = None,
     since: Optional[str] = None,
     until: Optional[str] = None,
+    table: str = "",
 ) -> Tuple[str, List[Any]]:
-    clauses = ["tenant_id=?"]
+    prefix = f"{table}." if table else ""
+    clauses = [f"{prefix}tenant_id=?"]
     params: List[Any] = [tenant_id]
     if label is not None and str(label).strip():
-        clauses.append("label=?")
+        clauses.append(f"{prefix}label=?")
         params.append(str(label).strip())
     if source is not None and str(source).strip():
         parsed = _validate_source(source)
-        clauses.append("source=?")
+        clauses.append(f"{prefix}source=?")
         params.append(parsed)
     if min_rating is not None:
-        clauses.append("rating IS NOT NULL AND rating>=?")
+        clauses.append(f"{prefix}rating IS NOT NULL AND {prefix}rating>=?")
         params.append(_validate_rating(min_rating))
     if max_rating is not None:
-        clauses.append("rating IS NOT NULL AND rating<=?")
+        clauses.append(f"{prefix}rating IS NOT NULL AND {prefix}rating<=?")
         params.append(_validate_rating(max_rating))
     if thumbs is not None:
-        clauses.append("thumbs=?")
+        clauses.append(f"{prefix}thumbs=?")
         params.append(_validate_thumbs(thumbs))
     if since is not None and str(since).strip():
-        clauses.append("created_at>=?")
+        clauses.append(f"{prefix}created_at>=?")
         params.append(str(since).strip())
     if until is not None and str(until).strip():
-        clauses.append("created_at<=?")
+        clauses.append(f"{prefix}created_at<=?")
         params.append(str(until).strip())
     return " AND ".join(clauses), params
 
