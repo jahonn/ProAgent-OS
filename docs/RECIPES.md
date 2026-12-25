@@ -910,6 +910,54 @@ Cursor / Claude Desktop `mcp.json` (replace `TENANT_KEY`):
 
 The same endpoint accepts `X-API-Key`. `tools/list` hides tools the key cannot call. A `task.read`-only scoped key can fetch tasks, search the KB, list skills, and recall memories; `proagent_run_task` and `proagent_save_memory` stay unavailable. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
 
+## 27. Python SDK and `proagent` CLI
+
+Use the typed client or the stdlib CLI against a running server. No extra dependency: both sit on `httpx`. Set `PROAGENT_BASE_URL` and `PROAGENT_API_KEY`, or pass `--base-url` / `--api-key`. The API key is sent as `Authorization: Bearer …` and is omitted from client `repr()` and error text.
+
+```python
+from proagent_os import AsyncProAgentClient, ProAgentClient
+
+with ProAgentClient(base_url="http://localhost:8080", api_key=TENANT_KEY) as client:
+    client.health()
+    task = client.tasks.create(
+        "Summarize conversion",
+        session_id="sess_acme_1",
+        idempotency_key="retry-1",
+        bypass_cache=False,
+    )
+    client.tasks.get(task["task_id"])
+    for event in client.tasks.stream("Summarize conversion"):
+        print(event.event, event.data)
+
+async with AsyncProAgentClient(api_key=TENANT_KEY) as client:
+    await client.evals.run_suite(SUITE_ID, baseline_run_id=BASELINE_RUN_ID)
+```
+
+```bash
+export PROAGENT_BASE_URL=http://localhost:8080
+export PROAGENT_API_KEY="${TENANT_KEY}"
+
+proagent version
+proagent health --json
+proagent tasks run "Summarize conversion" --session sess_acme_1 --json
+proagent tasks decide "$TASK_ID" --approve --reason "ok"
+proagent kb search "refund policy" --mode hybrid --top-k 5
+proagent cache stats
+proagent usage
+```
+
+CI eval regression gate (exit `1` when the gate fails):
+
+```bash
+proagent evals suites create "planner regression"
+# add cases with the SDK or POST /api/v1/evals/suites/{id}/cases
+BASELINE=$(proagent --json evals run "$SUITE_ID" | python -c "import json,sys; print(json.load(sys.stdin)['id'])")
+proagent evals run "$SUITE_ID" --prompt-version 2 --baseline-run-id "$BASELINE" --fail-on-regression
+proagent evals compare "$RUN_ID" "$BASELINE" --fail-on-regression
+```
+
+`--fail-on-regression` exits `1` when `regression_gate_passed` is false. With no baseline, a run whose pass rate is below the suite threshold also exits `1`. Missing `PROAGENT_API_KEY` exits `2`. API and network errors exit `1`.
+
 
 
 
