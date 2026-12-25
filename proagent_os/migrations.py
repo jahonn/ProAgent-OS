@@ -395,6 +395,44 @@ def _migration_0013_tenant_mcp_servers(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_MCP_SERVERS_SQL)
 
 
+# Session-wide HITL tool grants. One active row per (tenant, session, tool).
+# ``expires_at`` / ``revoked_at`` are ISO-8601 UTC. A grant never matches
+# another tenant, another session, or a task with an empty ``session_id``.
+_SESSION_TOOL_GRANTS_SQL = """
+CREATE TABLE IF NOT EXISTS session_tool_grants (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    granted_by TEXT NOT NULL DEFAULT '',
+    source_task_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    UNIQUE (tenant_id, session_id, tool_name),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_tool_grants_tenant_session
+    ON session_tool_grants(tenant_id, session_id);
+"""
+
+
+def _migration_0014_session_tool_grants(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if "session_id" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"
+        )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_tasks_tenant_session
+            ON tasks(tenant_id, session_id)
+        """
+    )
+    _exec_script(conn, _SESSION_TOOL_GRANTS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -409,6 +447,7 @@ MIGRATIONS: List[Migration] = [
     Migration(11, "0011_task_audit_log", _migration_0011_task_audit_log),
     Migration(12, "0012_tenant_context_policies", _migration_0012_tenant_context_policies),
     Migration(13, "0013_tenant_mcp_servers", _migration_0013_tenant_mcp_servers),
+    Migration(14, "0014_session_tool_grants", _migration_0014_session_tool_grants),
 ]
 
 

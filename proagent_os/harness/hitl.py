@@ -67,9 +67,12 @@ See :mod:`proagent_os.harness.hitl_leases`.
 
 Resume ``scope`` defaults to ``once`` (this invocation only). ``run`` stores
 the paused gated tool name on ``hitl_checkpoint_json`` as ``approved_tools``
-so later calls to that same tool in this task skip a second pause. Grants
-are task-scoped. ``request_run_approval`` is never granted. Manual pauses
-ignore ``run``.
+so later calls to that same tool in this task skip a second pause. ``session``
+also records that tool on the current run and writes a TTL-bounded grant on
+``session_tool_grants`` for the task's ``(tenant_id, session_id)``. Grants
+are task-scoped for ``run`` and session-scoped for ``session``.
+``request_run_approval`` is never granted. Manual pauses ignore ``run`` and
+``session``.
 """
 
 from __future__ import annotations
@@ -129,7 +132,10 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 REQUEST_RUN_APPROVAL_TOOL = "request_run_approval"
 APPROVAL_SCOPE_ONCE = "once"
 APPROVAL_SCOPE_RUN = "run"
-APPROVAL_SCOPES = frozenset({APPROVAL_SCOPE_ONCE, APPROVAL_SCOPE_RUN})
+APPROVAL_SCOPE_SESSION = "session"
+APPROVAL_SCOPES = frozenset(
+    {APPROVAL_SCOPE_ONCE, APPROVAL_SCOPE_RUN, APPROVAL_SCOPE_SESSION}
+)
 _MAX_APPROVED_TOOLS = 64
 
 _MAX_REASON_LEN = 2000
@@ -792,7 +798,7 @@ def sanitize_checkpoint(raw: Any) -> Dict[str, Any]:
 
 
 def normalize_approval_scope(raw: Any) -> str:
-    """Return ``once`` or ``run``. Unknown values fall back to ``once``."""
+    """Return ``once``, ``run``, or ``session``. Unknown values fall back to ``once``."""
     if isinstance(raw, str) and raw in APPROVAL_SCOPES:
         return raw
     return APPROVAL_SCOPE_ONCE
@@ -844,14 +850,17 @@ def grant_run_approval(
     checkpoint: Any,
     scope: str,
 ) -> List[str]:
-    """Add this pause's gated tool when the reviewer chose ``scope="run"``.
+    """Add this pause's gated tool when the reviewer chose ``scope="run"`` or ``session``.
 
-    Manual pauses (no gated snapshot) ignore ``scope="run"``. The grant is
-    the exact ``pending_action.tool`` name, and only when it matches the
-    checkpoint. ``request_run_approval`` is never added.
+    Manual pauses (no gated snapshot) ignore ``scope="run"`` and ``session``.
+    The grant is the exact ``pending_action.tool`` name, and only when it
+    matches the checkpoint. ``request_run_approval`` is never added.
+    ``session`` also records the tool on this run so later calls in the
+    current task skip a second pause.
     """
     approved = normalize_approved_tools(existing)
-    if normalize_approval_scope(scope) != APPROVAL_SCOPE_RUN:
+    chosen = normalize_approval_scope(scope)
+    if chosen not in {APPROVAL_SCOPE_RUN, APPROVAL_SCOPE_SESSION}:
         return approved
     parsed = parse_gated_tool_call(pending)
     if parsed is None:

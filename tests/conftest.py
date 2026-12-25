@@ -97,6 +97,9 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_HITL_EXECUTE_ON_APPROVE", "true")
     # Cross-process HITL lease TTL. Default 60s. Dedicated lease tests may lower it.
     monkeypatch.setenv("PROAGENT_HITL_LEASE_TTL_S", "60")
+    # Session-wide HITL grants. Default 3600s. Dedicated tests may expire or revoke.
+    monkeypatch.setenv("PROAGENT_HITL_SESSION_GRANT_TTL_S", "3600")
+    monkeypatch.setenv("PROAGENT_HITL_SESSION_GRANT_MAX_TTL_S", "86400")
     monkeypatch.setenv("PROAGENT_AGENTS_CONFIG", str(Path("config/agents.yaml").resolve()))
     monkeypatch.setenv(
         "PROAGENT_SKILLS_DIRS",

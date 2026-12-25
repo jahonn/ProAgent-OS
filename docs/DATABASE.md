@@ -38,6 +38,8 @@ Versions are the ordered steps in `proagent_os/migrations.py`. Each step is SQL,
 
 `0013_tenant_mcp_servers` adds `tenant_mcp_servers` (`tenant_id`, `name`, `url`, `enabled` default 1, `tool_prefix` default `''`, `require_approval` default 0, `approval_tools_json` default `'[]'`, `timeout_s` default 15.0, `auth_env_var` default `''`, `headers_json` default `'{}'`, `updated_at`, `updated_by`, primary key `(tenant_id, name)`). An empty table means a tenant has no extra MCP tools. Rows are Streamable HTTP only. `auth_env_var` stores an environment variable name, not a bearer token. PUT/DELETE write `tenant.mcp_server.updated` / `tenant.mcp_server.deleted` to `task_audit_events` with secret-like header values redacted. See [TOOLS.md](TOOLS.md).
 
+`0014_session_tool_grants` adds `tasks.session_id` (default `''`) and `session_tool_grants` (`id`, `tenant_id`, `session_id`, `tool_name`, `granted_by`, `source_task_id`, `created_at`, `expires_at`, `revoked_at`, unique `(tenant_id, session_id, tool_name)`). Index `idx_session_tool_grants_tenant_session` covers active-grant lookup. A grant matches only the same tenant and non-empty session. `expires_at` and `revoked_at` are ISO-8601 UTC. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
 A partial file (for example a `tenants` table from before `key_status` existed, without the rest of the baseline tables) is not stamped. Version 1 creates the missing tables and adds `key_status` when that column is absent.
 
 sqlite-vec virtual tables (`kb_vec_index`, `kb_vec_d*`) are not part of these migrations. The vector store creates them when `PROAGENT_KB_VECTOR_STORE=sqlite_vec` and the `vec` extra is installed. Migrating does not import `sqlite_vec`.

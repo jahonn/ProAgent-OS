@@ -14,6 +14,7 @@ from proagent_os.harness.audit import (
     record_audit_event,
 )
 from proagent_os.harness.hitl import (
+    APPROVAL_SCOPE_SESSION,
     CHECKPOINT_VERSION,
     RECEIPT_FAILED,
     RECEIPT_STARTED,
@@ -38,6 +39,13 @@ from proagent_os.harness.hitl import (
     deserialize_specialist_messages,
     serialize_specialist_messages,
     specialist_messages_from_checkpoint,
+)
+from proagent_os.harness.session_grants import (
+    grant_session_tool,
+    has_active_session_grant,
+    normalize_session_id,
+    session_grants_enabled,
+    task_session_id,
 )
 from proagent_os.harness.context_compaction import (
     compact_llm_messages,
@@ -401,6 +409,7 @@ class Orchestrator:
         input_text: str,
         *,
         conversation_id: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``."""
         token = bind_tenant(tenant_id)
@@ -410,6 +419,7 @@ class Orchestrator:
                     tenant_id,
                     input_text,
                     conversation_id=conversation_id,
+                    session_id=session_id,
                 )
         finally:
             unbind_tenant(token)
@@ -420,10 +430,12 @@ class Orchestrator:
         input_text: str,
         *,
         conversation_id: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
         self.memory.add_message(conversation_id, "user", input_text)
+        stored_session_id = normalize_session_id(session_id)
 
         # Session compaction stub: fold older turns when over thresholds.
         # Originals stay in messages; summary row + tenant_memory are auditable.
@@ -440,6 +452,7 @@ class Orchestrator:
                 "id": task_id,
                 "tenant_id": tenant_id,
                 "conversation_id": conversation_id,
+                "session_id": stored_session_id,
                 "status": "running",
                 "input": input_text,
                 "plan_json": "[]",
@@ -481,6 +494,7 @@ class Orchestrator:
                 tenant_id=tenant_id,
                 task_id=task_id,
                 conversation_id=conversation_id,
+                session_id=stored_session_id,
                 input_text=input_text,
                 brand_block=brand_block,
                 prior_block=prior_block,
@@ -498,6 +512,7 @@ class Orchestrator:
         tenant_id: str,
         task_id: str,
         conversation_id: str,
+        session_id: str = "",
         input_text: str,
         brand_block: str,
         prior_block: str,
@@ -515,7 +530,11 @@ class Orchestrator:
         )
 
         step_results: List[Dict[str, Any]] = []
-        ctx = ToolContext(tenant_id=tenant_id, task_id=task_id)
+        ctx = ToolContext(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            extras={"session_id": normalize_session_id(session_id)},
+        )
         hitl = TaskHitlService()
         replan_attempt = 0
         prior_plan: Optional[Dict[str, Any]] = None
@@ -779,6 +798,8 @@ class Orchestrator:
         note: str = "",
         reexecute: bool = False,
         scope: str = "once",
+        grant_ttl_s: Optional[int] = None,
+        granted_by: str = "",
     ) -> Dict[str, Any]:
         """Approve a paused task; continue mid-loop when checkpoint + flag allow.
 
@@ -812,6 +833,8 @@ class Orchestrator:
                         note=note,
                         reexecute=reexecute,
                         scope=scope,
+                        grant_ttl_s=grant_ttl_s,
+                        granted_by=granted_by,
                         lease=lease,
                     )
         finally:
@@ -827,6 +850,8 @@ class Orchestrator:
         note: str = "",
         reexecute: bool = False,
         scope: str = "once",
+        grant_ttl_s: Optional[int] = None,
+        granted_by: str = "",
         lease: Optional[HitlLease] = None,
     ) -> Dict[str, Any]:
         hitl = TaskHitlService()
@@ -875,7 +900,19 @@ class Orchestrator:
             pending = {}
         approval_scope = normalize_approval_scope(scope)
         approved_tools = approved_tools_from_checkpoint(checkpoint)
+        session_id = normalize_session_id(row.get("session_id"))
+        grant_expires_at = ""
         if not recovering:
+            if approval_scope == APPROVAL_SCOPE_SESSION:
+                if not session_id:
+                    raise ValueError(
+                        "scope=session requires a non-empty session_id on the task"
+                    )
+                if not session_grants_enabled():
+                    raise ValueError(
+                        "session grants are disabled "
+                        "(PROAGENT_HITL_SESSION_GRANT_TTL_S=0)"
+                    )
             # Persist grants before invoke so a crash mid-continue still
             # carries them, and a later pause on a different tool keeps them.
             approved_tools = grant_run_approval(
@@ -890,11 +927,28 @@ class Orchestrator:
                 approved_tools,
                 checkpoint=checkpoint,
             )
+            if approval_scope == APPROVAL_SCOPE_SESSION:
+                parsed = parse_gated_tool_call(pending)
+                tool_name = parsed["tool"] if parsed else ""
+                stored_grant = grant_session_tool(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    granted_by=granted_by or actor,
+                    source_task_id=task_id,
+                    ttl_s=grant_ttl_s,
+                )
+                if stored_grant:
+                    grant_expires_at = str(stored_grant.get("expires_at") or "")
         trace = list(row.get("trace") or [])
         decision_note = (note or "").strip() or "approved"
         paused_idx = int(checkpoint.get("paused_step_index") or 0)
         paused_agent = str(checkpoint.get("paused_agent") or "researcher")
-        ctx = ToolContext(tenant_id=tenant_id, task_id=task_id)
+        ctx = ToolContext(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            extras={"session_id": session_id},
+        )
         base_len = len(trace)
         if lease is not None:
             require_hitl_lease(lease)
@@ -940,6 +994,11 @@ class Orchestrator:
             trace.extend(spawned)
         conversation_id = str(checkpoint["conversation_id"])
         input_text = str(checkpoint["input_text"])
+        ctx = ToolContext(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            extras={"session_id": session_id},
+        )
         plan = checkpoint.get("plan") if isinstance(checkpoint.get("plan"), dict) else (row.get("plan") or {})
         if not isinstance(plan, dict):
             plan = {"steps": [], "summary": ""}
@@ -1079,6 +1138,8 @@ class Orchestrator:
             "pending_action": pending,
             "gated_tool_executed": bool(gated.get("executed")),
             "gated_tool": gated.get("tool_name") or "",
+            "approval_scope": approval_scope,
+            "grant_expires_at": grant_expires_at,
         }
 
     def _guard_running_receipt_recovery(
@@ -2363,6 +2424,12 @@ class Orchestrator:
             t0 = time.perf_counter()
             tool_obj = registry.get(tc.name)
             granted = approved_tools or []
+            session_id = ""
+            extras = getattr(ctx, "extras", None)
+            if isinstance(extras, dict):
+                session_id = normalize_session_id(extras.get("session_id"))
+            if not session_id and ctx.task_id:
+                session_id = task_session_id(ctx.tenant_id, str(ctx.task_id))
             args = tc.arguments if isinstance(tc.arguments, dict) else {}
             pre_decision = None
             guardrail_needs_approval = False
@@ -2421,7 +2488,20 @@ class Orchestrator:
                 and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
                 and run_grant_covers(tool_obj.name, granted)
             )
-            if needs_approval and not bypass_run_grant:
+            bypass_session_grant = (
+                needs_approval
+                and not bypass_run_grant
+                and tool_obj is not None
+                and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
+                and bool(session_id)
+                and has_active_session_grant(
+                    tenant_id=ctx.tenant_id,
+                    session_id=session_id,
+                    tool_name=tool_obj.name,
+                )
+            )
+            bypass_grant = bypass_run_grant or bypass_session_grant
+            if needs_approval and not bypass_grant:
                 # Schema-harden before pause so bad args never become pending_action.
                 schema_check = registry.validate(tc.name, args)
                 if not schema_check.ok:
@@ -2573,6 +2653,15 @@ class Orchestrator:
                     task_id=str(ctx.task_id or ""),
                     actor="orchestrator",
                     details={"tool": tc.name, "grant_scope": "run"},
+                )
+            elif bypass_session_grant:
+                tool_event["approval_bypassed"] = "session_grant"
+                record_audit_event(
+                    ctx.tenant_id,
+                    EVENT_TASK_APPROVAL_BYPASSED,
+                    task_id=str(ctx.task_id or ""),
+                    actor="orchestrator",
+                    details={"tool": tc.name, "grant_scope": "session"},
                 )
             trace.append(tool_event)
 

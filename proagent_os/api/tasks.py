@@ -16,6 +16,7 @@ from proagent_os.harness.audit import (
     resolve_audit_actor,
 )
 from proagent_os.harness.hitl import (
+    APPROVAL_SCOPE_SESSION,
     HitlExecuteBlocked,
     HitlLeaseConflict,
     HitlLeaseLost,
@@ -24,6 +25,10 @@ from proagent_os.harness.hitl import (
     public_approved_tools,
     public_execute_receipts,
     public_hitl_action_preview,
+)
+from proagent_os.harness.session_grants import (
+    normalize_session_id,
+    session_grants_enabled,
 )
 from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
 from proagent_os.models.schemas import (
@@ -117,10 +122,14 @@ async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
         raise HTTPException(400, "Use a tenant API key to run tasks")
     enforce(tenant, Permission.TASK_WRITE)
     svc = get_services()
+    session_id = normalize_session_id(body.session_id) if body.session_id else ""
+    if body.session_id and not session_id:
+        raise HTTPException(422, "session_id is invalid")
     result = await svc.orchestrator.run_task(
         tenant["id"],
         body.input,
         conversation_id=body.conversation_id,
+        session_id=session_id or None,
     )
     return result
 
@@ -276,6 +285,9 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     ``scope`` defaults to ``once`` (this invocation only). ``scope="run"``
     grants the paused gated tool for later calls in this same task, except
     builtin ``request_run_approval``, which always pauses again.
+    ``scope="session"`` also records a TTL-bounded grant for later tasks that
+    share this task's non-empty ``session_id``. A task with no ``session_id``
+    cannot use ``scope="session"`` (HTTP 422).
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
@@ -286,6 +298,19 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     note = (body.note if body else "") or ""
     reexecute = bool(body.reexecute) if body else False
     scope = body.scope if body else "once"
+    grant_ttl_s = body.grant_ttl_s if body else None
+    if scope == APPROVAL_SCOPE_SESSION:
+        session_id = normalize_session_id(row.get("session_id"))
+        if not session_id:
+            raise HTTPException(
+                422,
+                "scope=session requires a non-empty session_id on the task",
+            )
+        if not session_grants_enabled():
+            raise HTTPException(
+                422,
+                "session grants are disabled (PROAGENT_HITL_SESSION_GRANT_TTL_S=0)",
+            )
     _audit_task_decide("resume", tenant, task_id, approval_scope=scope)
     try:
         resumed = await get_services().orchestrator.resume_after_hitl(
@@ -295,6 +320,8 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
             note=note,
             reexecute=reexecute,
             scope=scope,
+            grant_ttl_s=grant_ttl_s,
+            granted_by=resolve_audit_actor(tenant),
         )
     except HitlLeaseConflict as exc:
         raise HTTPException(409, str(exc)) from None
@@ -303,19 +330,28 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     except HitlExecuteBlocked as exc:
         raise HTTPException(409, str(exc)) from None
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
+        message = str(exc)
+        if "scope=session" in message or "session grants are disabled" in message:
+            raise HTTPException(422, message) from None
+        raise HTTPException(400, message) from None
     except KeyError:
         raise HTTPException(404, "task not found") from None
+    resume_details = {
+        "approval_scope": scope,
+        "reexecute": reexecute,
+        "has_note": bool(note),
+    }
+    grant_expires_at = ""
+    if isinstance(resumed, dict):
+        grant_expires_at = str(resumed.get("grant_expires_at") or "")
+    if scope == APPROVAL_SCOPE_SESSION and grant_expires_at:
+        resume_details["grant_expires_at"] = grant_expires_at
     record_principal_audit_event(
         tenant,
         EVENT_TASK_RESUMED,
         tenant_id=str(tenant["id"]),
         task_id=task_id,
-        details={
-            "approval_scope": scope,
-            "reexecute": reexecute,
-            "has_note": bool(note),
-        },
+        details=resume_details,
     )
     return resumed
 

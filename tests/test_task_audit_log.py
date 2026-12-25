@@ -192,7 +192,7 @@ def test_migration_creates_audit_table_and_is_idempotent():
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 13
+    assert versions[-1] == 14
     with db.connect() as conn:
         again = apply_migrations(conn)
     assert again == []

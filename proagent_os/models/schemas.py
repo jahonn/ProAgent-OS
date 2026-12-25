@@ -99,6 +99,7 @@ class ApiKeyRevokeOut(BaseModel):
 class TaskCreate(BaseModel):
     input: str
     conversation_id: Optional[str] = None
+    session_id: Optional[str] = None
 
 
 class KbIngestUrl(BaseModel):
@@ -161,13 +162,18 @@ class TaskHitlNote(BaseModel):
 
     ``scope`` applies only to resume. Default ``once`` approves this single
     gated invocation. ``run`` also grants that exact tool name for later
-    calls in the same task. Builtin ``request_run_approval`` is never granted
-    for the run. Manual pauses ignore ``run``. Invalid values return HTTP 422.
+    calls in the same task. ``session`` grants that tool for later tasks that
+    share this task's non-empty ``session_id``, with a bounded TTL, and also
+    covers the rest of the current run. Builtin ``request_run_approval`` is
+    never granted. Manual pauses ignore ``run`` and ``session``. Invalid
+    values return HTTP 422. ``grant_ttl_s`` applies only to ``scope="session"``
+    and is clamped to ``[60, PROAGENT_HITL_SESSION_GRANT_MAX_TTL_S]``.
     """
 
     note: str = ""
     reexecute: bool = False
-    scope: Literal["once", "run"] = "once"
+    scope: Literal["once", "run", "session"] = "once"
+    grant_ttl_s: Optional[int] = None
 
 
 class HitlExecuteReceiptSummary(BaseModel):
@@ -241,6 +247,7 @@ class TaskRead(BaseModel):
     id: str
     tenant_id: str
     conversation_id: Optional[str] = None
+    session_id: str = ""
     status: str
     input: str = ""
     result: str = ""

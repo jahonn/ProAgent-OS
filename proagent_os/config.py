@@ -155,6 +155,11 @@ class Settings(BaseSettings):
     # Invalid values fall back to 60. Values below 1 second are raised to 1.
     # See docs/ARCHITECTURE.md.
     hitl_lease_ttl_s: float = 60.0
+    # Session-wide HITL tool grants. Default 3600s. 0 disables new session
+    # grants. Positive values are clamped to
+    # [60, hitl_session_grant_max_ttl_s]. See docs/ARCHITECTURE.md.
+    hitl_session_grant_ttl_s: int = 3600
+    hitl_session_grant_max_ttl_s: int = 86400
 
     # Session / conversation compaction (stub). Summarize older turns; keep a
     # recent raw window. Default summarizer is extractive (no live LLM).
@@ -361,6 +366,55 @@ class Settings(BaseSettings):
         if parsed != parsed:
             return 60.0
         return parsed if parsed >= 1.0 else 1.0
+
+    @field_validator("hitl_session_grant_ttl_s", mode="before")
+    @classmethod
+    def _coerce_hitl_session_grant_ttl_s(cls, value: object) -> object:
+        # 0 disables session grants. Invalid values fall back to 3600.
+        if value is None or value == "":
+            return 3600
+        if isinstance(value, bool):
+            return 3600
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 3600
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 3600
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 3600
+        return parsed if parsed >= 0 else 3600
+
+    @field_validator("hitl_session_grant_max_ttl_s", mode="before")
+    @classmethod
+    def _coerce_hitl_session_grant_max_ttl_s(cls, value: object) -> object:
+        if value is None or value == "":
+            return 86400
+        if isinstance(value, bool):
+            return 86400
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 86400
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 86400
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 86400
+        return parsed if parsed >= 60 else 60
 
     @field_validator("replan_judge", mode="before")
     @classmethod
