@@ -81,6 +81,16 @@ MOCK_JUDGE_FAIL_RATIONALE = (
 )
 _JUDGE_SYSTEM_MARKER = "you are an evaluation judge"
 
+# Stable verdicts for eval-suite llm_judge under the mock provider.
+# The system-prompt marker must stay aligned with harness/evals.py EVAL_JUDGE_SYSTEM.
+MOCK_EVAL_SUITE_JUDGE_PASS_REASON = (
+    "Mock eval judge: the output is present and addresses the rubric."
+)
+MOCK_EVAL_SUITE_JUDGE_FAIL_REASON = (
+    "Mock eval judge: the output is empty or the rubric asked to fail."
+)
+_EVAL_SUITE_JUDGE_MARKER = "you are an eval suite judge"
+
 # Stable verdicts for PROAGENT_REPLAN_JUDGE=llm under the mock provider.
 # The system-prompt marker must stay aligned with harness/replan.py REPLAN_JUDGE_SYSTEM.
 MOCK_REPLAN_SUFFICIENT_REASON = (
@@ -114,6 +124,48 @@ def _is_eval_judge_request(messages: List[LLMMessage]) -> bool:
         if message.role == "system" and _JUDGE_SYSTEM_MARKER in (message.content or "").lower():
             return True
     return False
+
+
+def _is_eval_suite_judge_request(messages: List[LLMMessage]) -> bool:
+    """True when the call is the eval-suite llm_judge grader."""
+    for message in messages:
+        if message.role == "system" and _EVAL_SUITE_JUDGE_MARKER in (
+            message.content or ""
+        ).lower():
+            return True
+    return False
+
+
+def _mock_eval_suite_judge_content(messages: List[LLMMessage]) -> str:
+    user_text = ""
+    for message in messages:
+        if message.role == "user" and message.content:
+            user_text = message.content
+    output = ""
+    rubric = ""
+    try:
+        data = json.loads(user_text)
+        if isinstance(data, dict):
+            output = str(data.get("output") or "")
+            rubric = str(data.get("rubric") or "")
+    except json.JSONDecodeError:
+        output = user_text
+    fail = (not output.strip()) or (
+        "fail" in rubric.lower() and "must fail" in rubric.lower()
+    )
+    if fail:
+        payload = {
+            "score": 0.0,
+            "passed": False,
+            "reason": MOCK_EVAL_SUITE_JUDGE_FAIL_REASON,
+        }
+    else:
+        payload = {
+            "score": 1.0,
+            "passed": True,
+            "reason": MOCK_EVAL_SUITE_JUDGE_PASS_REASON,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _is_replan_judge_request(messages: List[LLMMessage]) -> bool:
@@ -262,6 +314,11 @@ class MockLLMProvider(LLMProvider):
     ) -> LLMResponse:
         # Before planner/tool heuristics: a long thread can contain those phrases.
         # Judge and compaction calls must stay short deterministic completions.
+        if _is_eval_suite_judge_request(messages):
+            return LLMResponse(
+                content=_mock_eval_suite_judge_content(messages),
+                model="mock-eval-suite-judge",
+            )
         if _is_eval_judge_request(messages):
             return LLMResponse(content=_mock_judge_content(messages), model="mock-eval-judge")
         if _is_replan_judge_request(messages):

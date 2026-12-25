@@ -60,6 +60,13 @@ EVENT_PROMPT_DELETED = "prompt.deleted"
 EVENT_PROMPT_RESOLVED = "prompt.resolved"
 EVENT_TASK_FEEDBACK_RECORDED = "task.feedback.recorded"
 EVENT_TASK_FEEDBACK_DELETED = "task.feedback.deleted"
+EVENT_EVAL_SUITE_CREATED = "eval.suite.created"
+EVENT_EVAL_SUITE_DELETED = "eval.suite.deleted"
+EVENT_EVAL_CASE_CREATED = "eval.case.created"
+EVENT_EVAL_CASE_DELETED = "eval.case.deleted"
+EVENT_EVAL_CASES_IMPORTED = "eval.cases.imported"
+EVENT_EVAL_RUN_STARTED = "eval.run.started"
+EVENT_EVAL_RUN_COMPLETED = "eval.run.completed"
 EVENT_MCP_SERVER_RPC = "mcp_server.rpc"
 
 # Argument objects must never land in the audit table, even if a caller

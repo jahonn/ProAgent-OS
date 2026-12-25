@@ -5,6 +5,7 @@ from proagent_os.api import (
     agents,
     dashboard,
     dlp,
+    evals,
     feedback,
     kb,
     mcp_server,
@@ -32,6 +33,7 @@ api_router.include_router(schedules.router, prefix="/schedules", tags=["schedule
 api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])
 api_router.include_router(dlp.router, prefix="/dlp", tags=["dlp"])
 api_router.include_router(feedback.router, prefix="/feedback", tags=["feedback"])
+api_router.include_router(evals.router, prefix="/evals", tags=["evals"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
 api_router.include_router(kb.router, prefix="/kb", tags=["kb"])
 api_router.include_router(memories.router, prefix="/memories", tags=["memories"])

@@ -899,6 +899,105 @@ def _migration_0028_task_feedback(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TASK_FEEDBACK_SQL)
 
 
+# Automated eval suites, cases, runs, and per-case grader results.
+# Suites pin an optional prompt_key. Runs may override prompt_version
+# without mutating live canary weights. Thresholds drive the regression gate.
+_EVAL_SUITES_SQL = """
+CREATE TABLE IF NOT EXISTS eval_suites (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    prompt_key TEXT NOT NULL DEFAULT '',
+    graders_json TEXT NOT NULL DEFAULT '[]',
+    thresholds_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_suites_tenant_created
+    ON eval_suites(tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+    id TEXT PRIMARY KEY,
+    suite_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    expected_output TEXT,
+    expected_tools_json TEXT NOT NULL DEFAULT '[]',
+    assertions_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    source_task_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (suite_id) REFERENCES eval_suites(id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_cases_suite_created
+    ON eval_cases(suite_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_eval_cases_tenant_source
+    ON eval_cases(tenant_id, source_task_id);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    suite_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    prompt_key TEXT NOT NULL DEFAULT '',
+    prompt_version INTEGER,
+    baseline_run_id TEXT,
+    total_cases INTEGER NOT NULL DEFAULT 0,
+    passed_cases INTEGER NOT NULL DEFAULT 0,
+    failed_cases INTEGER NOT NULL DEFAULT 0,
+    pass_rate REAL NOT NULL DEFAULT 0,
+    avg_score REAL NOT NULL DEFAULT 0,
+    avg_latency_ms REAL NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_usd REAL NOT NULL DEFAULT 0,
+    regression_gate_passed INTEGER,
+    regression_summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    FOREIGN KEY (suite_id) REFERENCES eval_suites(id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_suite_created
+    ON eval_runs(suite_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_tenant_created
+    ON eval_runs(tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS eval_case_results (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    task_id TEXT,
+    passed INTEGER NOT NULL DEFAULT 0,
+    score REAL NOT NULL DEFAULT 0,
+    grader_results_json TEXT NOT NULL DEFAULT '[]',
+    output_preview TEXT NOT NULL DEFAULT '',
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES eval_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY (case_id) REFERENCES eval_cases(id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_case_results_run
+    ON eval_case_results(run_id, created_at);
+"""
+
+
+def _migration_0029_eval_suites(conn: sqlite3.Connection) -> None:
+    """Automated eval suites, cases, runs, and prompt-regression gate results."""
+    _exec_script(conn, _EVAL_SUITES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -928,6 +1027,7 @@ MIGRATIONS: List[Migration] = [
     Migration(26, "0026_prompt_registry", _migration_0026_prompt_registry),
     Migration(27, "0027_dlp_policies", _migration_0027_dlp_policies),
     Migration(28, "0028_task_feedback", _migration_0028_task_feedback),
+    Migration(29, "0029_eval_suites", _migration_0029_eval_suites),
 ]
 
 
