@@ -67,6 +67,23 @@ class TenantContextPolicyUpdate(BaseModel):
     tokenizer: Literal["auto", "heuristic", "tiktoken"] = "auto"
 
 
+class TenantQuotaUpdate(BaseModel):
+    """PUT body for ``/api/v1/tenants/me/quota``.
+
+    ``None`` on a field stores SQL NULL, which means that limit is unlimited.
+    A non-null limit must be greater than zero.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    daily_max_tokens: Optional[int] = Field(default=None, gt=0)
+    monthly_max_tokens: Optional[int] = Field(default=None, gt=0)
+    daily_max_cost_usd: Optional[float] = Field(default=None, gt=0)
+    monthly_max_cost_usd: Optional[float] = Field(default=None, gt=0)
+    daily_max_tasks: Optional[int] = Field(default=None, gt=0)
+    monthly_max_tasks: Optional[int] = Field(default=None, gt=0)
+
+
 class TenantWebhookCreate(BaseModel):
     """POST body for ``/api/v1/tenants/{tenant_id}/webhooks``.
 

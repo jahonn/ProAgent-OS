@@ -80,6 +80,7 @@ from proagent_os.harness.budget import (
     record_run_usage,
     unbind_run_budget,
 )
+from proagent_os.harness.quotas import record_run_usage_safe
 from proagent_os.harness.dag import (
     apply_plan_order,
     group_plan_waves,
@@ -661,6 +662,26 @@ class Orchestrator:
             return budget_from_settings(get_settings()).snapshot()
         return budget.snapshot()
 
+    def _meter_finished_run(self, tenant_id: str, task_id: str, status: str) -> None:
+        """Record this execution's token/cost delta. Never fails the task."""
+        budget = current_run_budget()
+        prompt = completion = total = 0
+        cost = 0.0
+        if budget is not None:
+            prompt = int(budget.prompt_tokens or 0)
+            completion = int(budget.completion_tokens or 0)
+            total = int(budget.total_tokens or 0)
+            cost = float(budget.cost_usd or 0.0)
+        record_run_usage_safe(
+            tenant_id,
+            task_id,
+            status=status,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=total,
+            cost_usd=cost,
+        )
+
     def _note_budget_exceeded(
         self,
         trace: List[Dict[str, Any]],
@@ -949,7 +970,7 @@ class Orchestrator:
                         if stored_schema_name:
                             setter("proagent.output_schema.name", stored_schema_name)
                 try:
-                    return await self._run_task_loop(
+                    result = await self._run_task_loop(
                         tenant_id=tenant_id,
                         task_id=task_id,
                         conversation_id=conversation_id,
@@ -964,14 +985,25 @@ class Orchestrator:
                         output_schema=stored_schema,
                         output_schema_name=stored_schema_name or None,
                     )
+                    self._meter_finished_run(
+                        tenant_id,
+                        task_id,
+                        str((result or {}).get("status") or "completed"),
+                    )
+                    return result
                 except TaskCanceledError as exc:
-                    return await self._finalize_canceled_run(
+                    result = await self._finalize_canceled_run(
                         tenant_id,
                         task_id,
                         exc,
                         conversation_id=conversation_id,
                         trace=trace,
                     )
+                    self._meter_finished_run(tenant_id, task_id, "canceled")
+                    return result
+                except Exception:
+                    self._meter_finished_run(tenant_id, task_id, "failed")
+                    raise
         finally:
             unbind_run_budget(budget_token)
 
@@ -1463,7 +1495,7 @@ class Orchestrator:
                     ):
                         token_task = _webhook_task_id.set(task_id)
                         try:
-                            return await self._resume_after_hitl(
+                            result = await self._resume_after_hitl(
                                 tenant_id,
                                 task_id,
                                 actor=actor,
@@ -1474,17 +1506,26 @@ class Orchestrator:
                                 granted_by=granted_by,
                                 lease=lease,
                             )
+                            self._meter_finished_run(
+                                tenant_id,
+                                task_id,
+                                str((result or {}).get("status") or "completed"),
+                            )
+                            return result
                         except TaskCanceledError as exc:
-                            return await self._finalize_canceled_run(
+                            result = await self._finalize_canceled_run(
                                 tenant_id,
                                 task_id,
                                 exc,
                             )
+                            self._meter_finished_run(tenant_id, task_id, "canceled")
+                            return result
                         except Exception as exc:
                             if not isinstance(
                                 exc,
                                 (HitlExecuteBlocked, HitlLeaseLost, ValueError, KeyError),
                             ):
+                                self._meter_finished_run(tenant_id, task_id, "failed")
                                 _dispatch_webhook_task_failed(tenant_id, task_id, exc)
                             raise
                         finally:

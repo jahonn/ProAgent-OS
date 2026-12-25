@@ -859,6 +859,52 @@ canceled and drained.
 webhooks, and cooperative cancel work on the polled task the same way
 as a synchronous run. No new dependency.
 
+## Per-tenant spend quotas and usage metering (opt-in)
+
+A tenant with no `tenant_quotas` row, or a row whose limit columns are all
+`NULL`, stays unlimited. `check_tenant_quota` returns immediately in that
+case and does not aggregate `tenant_usage_ledger`. Defaults therefore keep
+mock demos and CI unchanged.
+
+Migration `0019_tenant_quotas` adds `tenant_quotas` (`tenant_id` primary
+key, nullable `daily_max_tokens`, `monthly_max_tokens`,
+`daily_max_cost_usd`, `monthly_max_cost_usd`, `daily_max_tasks`,
+`monthly_max_tasks`, `updated_at`) and `tenant_usage_ledger` (`id`,
+`tenant_id`, `task_id`, `prompt_tokens`, `completion_tokens`,
+`total_tokens`, `cost_usd`, `status`, `created_at`) with indexes
+`idx_tenant_usage_ledger_tenant_created` and
+`idx_tenant_usage_ledger_task`. Timestamps use the same UTC ISO-8601 form
+as the rest of the database so day and month window comparisons stay
+exact.
+
+`POST /api/v1/tasks` (synchronous and `"background": true`) and
+`POST /api/v1/tasks/stream` call `check_tenant_quota` before the
+orchestrator or background queue. When a configured limit is reached
+(`used >= limit`), the API returns HTTP 429 with `Retry-After` (seconds
+until the next UTC day or month boundary, at least 1) and a structured
+detail (`window`, `metric`, `limit`, `used`). An `Idempotency-Key` claimed
+for that create is released so a retry after the window rolls over, or
+after the quota is raised or deleted, can succeed. The audit log records
+`quota.exceeded` with the non-sensitive window, metric, limit, and used
+values.
+
+The orchestrator writes one ledger row when a run finishes as
+`completed`, `awaiting_human`, `canceled`, or `failed`, including a HITL
+resume that finishes again. Each `run_task` / resume binds a fresh
+`RunBudget`, so the row is that execution's token and cost delta and
+prior tokens are not counted twice. Daily and monthly task counts use
+`COUNT(DISTINCT task_id)`. Metering errors are logged and never fail the
+task.
+
+`GET /api/v1/tenants/me/usage` returns the UTC day and month totals,
+the active quota, and remaining headroom (`null` for unlimited fields,
+floored at 0 otherwise). `GET` / `PUT` / `DELETE /api/v1/tenants/me/quota`
+read or replace the opt-in limits. GET reuses `tenant.policy.read`. PUT
+and DELETE require `tenant.policy.write` (`tenant_operator` or admin) and
+write `quota.updated` / `quota.deleted`. A non-null limit must be `> 0`
+(HTTP 422 otherwise). Code: `proagent_os/harness/quotas.py`. No new
+dependency.
+
 ## Structured run replay and offline tool-stub eval
 
 A persisted task already has the plan, phase trace, HITL checkpoint /
@@ -944,6 +990,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
 | Cooperative task cancellation (`POST /api/v1/tasks/{id}/cancel`, `task_cancellations`, SSE / webhook / audit `task.canceled`) | Hard-kill of an in-flight LLM or tool call before the next safe boundary |
 | Opt-in background task execution (`"background": true` on `POST /api/v1/tasks` → HTTP 202, bounded queue, `PROAGENT_BG_MAX_CONCURRENCY` / `PROAGENT_BG_MAX_QUEUE`) | Distributed worker pools / multi-process background execution |
+| Opt-in per-tenant daily/monthly token, USD, and task quotas (`tenant_quotas`, `tenant_usage_ledger`, `GET /api/v1/tenants/me/usage`, `GET`/`PUT`/`DELETE /api/v1/tenants/me/quota`) with HTTP 429 + `Retry-After` on create/stream | Shared multi-process quota service / payment-provider billing |
 | Opt-in LLM fallback chain (`PROAGENT_LLM_FALLBACKS_JSON`) with a per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`). Empty JSON leaves the primary client unwrapped | Cross-process / Redis shared breaker state |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
@@ -972,6 +1019,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
 - `proagent_os/harness/dag.py` — DAG step ordering, wave decomposition, fingerprints, and selective replan reuse
 - `proagent_os/harness/budget.py` — per-run token and cost budget helper
+- `proagent_os/harness/quotas.py` — opt-in per-tenant daily/monthly token, cost, and task quotas plus the usage ledger
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
