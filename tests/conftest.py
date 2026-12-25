@@ -149,6 +149,11 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_DEFAULT_TIMEOUT_SECONDS", "15")
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_RESPONSE_BYTES", "65536")
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_PER_TENANT", "50")
+    # Prometheus /metrics and admin SQLite ops stay off so default routes 404.
+    monkeypatch.setenv("PROAGENT_PROMETHEUS_METRICS_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_PROMETHEUS_METRICS_TOKEN", "")
+    monkeypatch.setenv("PROAGENT_ADMIN_OPS_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_BACKUP_DIR", "")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")
@@ -185,6 +190,14 @@ def _isolate_db(tmp_path, monkeypatch):
     get_settings.cache_clear()
     reset_token_verifier()
     reset_observability()
+    try:
+        from proagent_os.observability.prometheus import reset_metrics
+        from proagent_os.observability.probes import set_draining
+
+        reset_metrics()
+        set_draining(False)
+    except Exception:
+        pass
     reset_llm_cache()
     reset_db(db_path)
     reset_services()

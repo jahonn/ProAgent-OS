@@ -622,6 +622,15 @@ def _note_status(status: str, *, cost_saved: float = 0.0) -> None:
     _record_run(status, cost_saved=cost_saved)
 
 
+def _record_cache_metric(result: str) -> None:
+    try:
+        from proagent_os.observability.prometheus import record_cache_event
+
+        record_cache_event(result)
+    except Exception:
+        pass
+
+
 def _prune_expired(conn: Any, tenant_id: str, *, namespace: str = "") -> int:
     now = utcnow()
     if namespace:
@@ -1040,6 +1049,7 @@ async def lookup_entry(
             _bump_stats, tenant_id, namespace, hits=1, cost_saved=cost
         )
         _note_status(CACHE_HIT, cost_saved=cost)
+        _record_cache_metric("hit")
         return CacheLookup(
             status=CACHE_HIT,
             payload=_payload_from_row(exact),
@@ -1069,6 +1079,7 @@ async def lookup_entry(
                 _bump_stats, tenant_id, namespace, semantic_hits=1, cost_saved=cost
             )
             _note_status(CACHE_SEMANTIC_HIT, cost_saved=cost)
+            _record_cache_metric("hit")
             return CacheLookup(
                 status=CACHE_SEMANTIC_HIT,
                 payload=_payload_from_row(row),
@@ -1080,6 +1091,7 @@ async def lookup_entry(
             )
     await asyncio.to_thread(_bump_stats, tenant_id, namespace, misses=1)
     _note_status(CACHE_MISS)
+    _record_cache_metric("miss")
     return CacheLookup(status=CACHE_MISS, namespace=namespace, scope_key=scope_key)
 
 

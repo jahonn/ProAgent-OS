@@ -14,6 +14,7 @@ from proagent_os.api import (
     memories,
     metrics,
     monitors,
+    ops,
     prompts,
     recommendations,
     schedules,
@@ -49,3 +50,4 @@ api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboar
 api_router.include_router(a2a.rpc_router, prefix="/a2a", tags=["a2a"])
 api_router.include_router(mcp_server.router, prefix="/mcp", tags=["mcp"])
 api_router.include_router(http_tools.router, prefix="/tools/http", tags=["http-tools"])
+api_router.include_router(ops.router, prefix="/admin/ops", tags=["ops"])

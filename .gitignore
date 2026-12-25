@@ -15,6 +15,7 @@ build/
 htmlcov/
 data/*.db
 data/*.sqlite*
+data/backups/
 *.log
 .DS_Store
 .idea/
