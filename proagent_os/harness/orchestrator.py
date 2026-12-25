@@ -14,11 +14,14 @@ from proagent_os.harness.hitl import (
     RECEIPT_STARTED,
     RECEIPT_SUCCEEDED,
     HitlExecuteBlocked,
+    HitlLease,
     RunPaused,
     TaskHitlService,
     build_gated_pending_action,
     checkpoint_is_resumable,
+    hold_hitl_lease_async,
     parse_gated_tool_call,
+    require_hitl_lease,
 )
 from proagent_os.harness.context_compaction import (
     compact_llm_messages,
@@ -438,13 +441,19 @@ class Orchestrator:
         """
         token = bind_tenant(tenant_id)
         try:
-            return await self._resume_after_hitl(
-                tenant_id,
-                task_id,
-                actor=actor,
-                note=note,
-                reexecute=reexecute,
-            )
+            hitl = TaskHitlService()
+            row = hitl.get_task(tenant_id, task_id)
+            if not row:
+                raise KeyError("task not found")
+            async with hold_hitl_lease_async(task_id) as lease:
+                return await self._resume_after_hitl(
+                    tenant_id,
+                    task_id,
+                    actor=actor,
+                    note=note,
+                    reexecute=reexecute,
+                    lease=lease,
+                )
         finally:
             unbind_tenant(token)
 
@@ -456,11 +465,14 @@ class Orchestrator:
         actor: str = "",
         note: str = "",
         reexecute: bool = False,
+        lease: Optional[HitlLease] = None,
     ) -> Dict[str, Any]:
         hitl = TaskHitlService()
         row = hitl.get_task(tenant_id, task_id)
         if not row:
             raise KeyError("task not found")
+        if lease is not None:
+            require_hitl_lease(lease)
         recovering = False
         if row["status"] == "running":
             # Crash after the receipt was stored and resume re-opened the task,
@@ -486,6 +498,8 @@ class Orchestrator:
                     "run and does not execute."
                 )
             # Legacy stub: mark completed with decision recorded. Tool is not run.
+            if lease is not None:
+                require_hitl_lease(lease)
             return hitl.resume_task(tenant_id, task_id, actor=actor, note=note, reopen=False)
 
         # Run (or reuse) the gated tool while the task is still awaiting_human.
@@ -503,6 +517,8 @@ class Orchestrator:
         paused_agent = str(checkpoint.get("paused_agent") or "researcher")
         ctx = ToolContext(tenant_id=tenant_id, task_id=task_id)
         base_len = len(trace)
+        if lease is not None:
+            require_hitl_lease(lease)
         if recovering:
             # Receipt is already finished. Pack the stored observation.
             # ``_execute_approved_gated_tool`` would claim a new row if the
@@ -538,6 +554,8 @@ class Orchestrator:
         else:
             spawned = list(trace[base_len:])
             # Re-open to running and continue remaining plan steps.
+            if lease is not None:
+                require_hitl_lease(lease)
             row = hitl.resume_task(tenant_id, task_id, actor=actor, note=note, reopen=True)
             trace = list(row.get("trace") or [])
             trace.extend(spawned)
@@ -572,6 +590,8 @@ class Orchestrator:
         )
 
         try:
+            if lease is not None:
+                require_hitl_lease(lease)
             # Finish the paused specialist with the human decision injected.
             result = await self._run_specialist(
                 paused_agent,
@@ -601,6 +621,8 @@ class Orchestrator:
             for step_index, step in enumerate(steps):
                 if step_index <= paused_idx:
                     continue
+                if lease is not None:
+                    require_hitl_lease(lease)
                 agent_id = step.get("agent", "researcher")
                 goal = step.get("goal", input_text)
                 step_out = await self._run_specialist(
@@ -616,6 +638,8 @@ class Orchestrator:
                 step_results.append({"agent": agent_id, "goal": goal, "result": step_out})
         except RunPaused as paused:
             # Nested HITL during continue — pause again with a fresh checkpoint.
+            if lease is not None:
+                require_hitl_lease(lease)
             return self._pause_for_hitl(
                 hitl=hitl,
                 tenant_id=tenant_id,
@@ -629,6 +653,8 @@ class Orchestrator:
             )
 
         final = await self._aggregate(input_text, step_results, brand_block, trace)
+        if lease is not None:
+            require_hitl_lease(lease)
         now = utcnow()
         self.db.update(
             "tasks",

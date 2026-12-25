@@ -82,6 +82,8 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_EXECUTE_ON_APPROVE", "true")
+    # Cross-process HITL lease TTL. Default 60s. Dedicated lease tests may lower it.
+    monkeypatch.setenv("PROAGENT_HITL_LEASE_TTL_S", "60")
     monkeypatch.setenv("PROAGENT_AGENTS_CONFIG", str(Path("config/agents.yaml").resolve()))
     monkeypatch.setenv(
         "PROAGENT_SKILLS_DIRS",

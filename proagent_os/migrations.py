@@ -280,6 +280,26 @@ def _migration_0009_tenant_approval_policies(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_APPROVAL_POLICIES_SQL)
 
 
+# Cross-process HITL run lease. One row per task while a worker is continuing
+# or deciding a pause. ``fence_token`` increments on every successful acquire
+# or takeover so a stalled worker cannot renew, release, or finalize after
+# another worker has taken the lease. ``expires_at`` is ISO-8601 UTC.
+_HITL_RUN_LEASES_SQL = """
+CREATE TABLE IF NOT EXISTS hitl_run_leases (
+    task_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    fence_token INTEGER NOT NULL DEFAULT 1,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES tasks(id)
+);
+"""
+
+
+def _migration_0010_hitl_run_leases(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _HITL_RUN_LEASES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -290,6 +310,7 @@ MIGRATIONS: List[Migration] = [
     Migration(7, "0007_hitl_execute_receipts", _migration_0007_hitl_execute_receipts),
     Migration(8, "0008_tenant_hitl_roles", _migration_0008_tenant_hitl_roles),
     Migration(9, "0009_tenant_approval_policies", _migration_0009_tenant_approval_policies),
+    Migration(10, "0010_hitl_run_leases", _migration_0010_hitl_run_leases),
 ]
 
 

@@ -170,6 +170,7 @@ class TaskListItem(BaseModel):
     created_at: str
     updated_at: str
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
+    hitl_lease_active: bool = False
 
 
 class TaskRead(BaseModel):
@@ -197,4 +198,5 @@ class TaskRead(BaseModel):
     created_at: str = ""
     updated_at: str = ""
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
+    hitl_lease_active: bool = False
 

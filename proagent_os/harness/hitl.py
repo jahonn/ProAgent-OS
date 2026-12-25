@@ -50,6 +50,13 @@ still has an open checkpoint. It never executes the gated tool.
 :func:`public_execute_receipt` summaries so an operator can see
 ``started`` / ``succeeded`` / ``failed`` without opening SQLite. That read
 does not claim a receipt, call ``invoke``, or change this path.
+
+Cross-process continue is fenced by ``hitl_run_leases`` (migration ``0010``).
+Resume and reject acquire a lease before mutating the task. A live lease
+returns HTTP 409. After ``expires_at``, another worker may take over with
+``fence_token + 1``. Renew, release, and final task writes match
+``(owner_id, fence_token)`` so a stalled worker cannot clobber the newer one.
+See :mod:`proagent_os.harness.hitl_leases`.
 """
 
 from __future__ import annotations
@@ -62,6 +69,21 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 
 from proagent_os.db import dumps, get_db, loads, new_id, utcnow
+from proagent_os.harness.hitl_leases import (
+    HitlLease,
+    HitlLeaseConflict,
+    HitlLeaseLost,
+    acquire_hitl_lease,
+    get_hitl_lease,
+    hitl_lease_is_active,
+    hold_hitl_lease,
+    hold_hitl_lease_async,
+    is_lease_valid,
+    release_hitl_lease,
+    renew_hitl_lease,
+    require_hitl_lease,
+    resolve_hitl_lease_ttl_s,
+)
 from proagent_os.harness.loop import LoopPhase, event
 
 logger = logging.getLogger("proagent.hitl")
@@ -877,56 +899,61 @@ class TaskHitlService:
         A ``running`` task with no checkpoint is unchanged and rejected with
         ``ValueError``. This method never calls a tool.
         """
-        row = self._require(tenant_id, task_id)
-        stuck_continue = row["status"] == STATUS_RUNNING and checkpoint_is_resumable(
-            row.get("hitl_checkpoint")
-        )
-        if row["status"] != STATUS_AWAITING_HUMAN and not stuck_continue:
-            raise ValueError(
-                f"cannot reject task in status {row['status']!r}; "
-                f"expected {STATUS_AWAITING_HUMAN!r}"
+        self._require(tenant_id, task_id)
+        with hold_hitl_lease(task_id) as lease:
+            row = self._require(tenant_id, task_id)
+            stuck_continue = row["status"] == STATUS_RUNNING and checkpoint_is_resumable(
+                row.get("hitl_checkpoint")
             )
-        trace = list(row.get("trace") or [])
-        decision_note = (note or "").strip() or "rejected; run cancelled"
-        trace.append(
-            event(
-                LoopPhase.HITL,
-                action="reject",
-                decision=DECISION_REJECTED,
-                actor=actor or "",
-                note=decision_note,
-                stub=True,
-                stuck_running=stuck_continue,
+            if row["status"] != STATUS_AWAITING_HUMAN and not stuck_continue:
+                raise ValueError(
+                    f"cannot reject task in status {row['status']!r}; "
+                    f"expected {STATUS_AWAITING_HUMAN!r}"
+                )
+            require_hitl_lease(lease)
+            trace = list(row.get("trace") or [])
+            decision_note = (note or "").strip() or "rejected; run cancelled"
+            trace.append(
+                event(
+                    LoopPhase.HITL,
+                    action="reject",
+                    decision=DECISION_REJECTED,
+                    actor=actor or "",
+                    note=decision_note,
+                    stub=True,
+                    stuck_running=stuck_continue,
+                )
             )
-        )
-        prior = (row.get("result") or "").strip()
-        result_text = (
-            f"{prior}\n\n[HITL] {decision_note}".strip()
-            if prior
-            else f"[HITL] {decision_note}"
-        )
-        now = utcnow()
-        self.db.update(
-            "tasks",
-            {
-                "status": STATUS_CANCELLED,
-                "hitl_decision": DECISION_REJECTED,
-                "hitl_decided_at": now,
-                "result": result_text,
-                "trace_json": dumps(trace),
-                "hitl_checkpoint_json": dumps({}),
-                "updated_at": now,
-            },
-            "id=? AND tenant_id=?",
-            (task_id, tenant_id),
-        )
-        logger.info(
-            "task_hitl_reject task_id=%s tenant_id=%s actor=%s permission=task.decide",
-            task_id,
-            tenant_id,
-            actor or "",
-        )
-        return self._require(tenant_id, task_id)
+            prior = (row.get("result") or "").strip()
+            result_text = (
+                f"{prior}\n\n[HITL] {decision_note}".strip()
+                if prior
+                else f"[HITL] {decision_note}"
+            )
+            now = utcnow()
+            self.db.update(
+                "tasks",
+                {
+                    "status": STATUS_CANCELLED,
+                    "hitl_decision": DECISION_REJECTED,
+                    "hitl_decided_at": now,
+                    "result": result_text,
+                    "trace_json": dumps(trace),
+                    "hitl_checkpoint_json": dumps({}),
+                    "updated_at": now,
+                },
+                "id=? AND tenant_id=?",
+                (task_id, tenant_id),
+            )
+            logger.info(
+                "task_hitl_reject task_id=%s tenant_id=%s actor=%s permission=task.decide "
+                "fence_token=%s",
+                task_id,
+                tenant_id,
+                actor or "",
+                lease.fence_token,
+            )
+            return self._require(tenant_id, task_id)
 
     def _require(self, tenant_id: str, task_id: str) -> Dict[str, Any]:
         row = self.get_task(tenant_id, task_id)
