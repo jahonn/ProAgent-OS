@@ -265,6 +265,7 @@ async def _submit_background_task(
     session_id: Optional[str],
     output_schema: Optional[dict],
     output_schema_name: Optional[str],
+    bypass_cache: bool = False,
 ) -> dict:
     try:
         return await svc.background.submit(
@@ -274,6 +275,7 @@ async def _submit_background_task(
             session_id=session_id,
             output_schema=output_schema,
             output_schema_name=output_schema_name,
+            bypass_cache=bypass_cache,
         )
     except BackgroundQueueFull as exc:
         raise HTTPException(429, exc.detail) from None
@@ -281,10 +283,32 @@ async def _submit_background_task(
         raise HTTPException(503, exc.detail) from None
 
 
+def _wants_bypass_cache(body: TaskCreate, request: Request) -> bool:
+    if bool(getattr(body, "bypass_cache", False)):
+        return True
+    header = str(request.headers.get("X-Bypass-Cache") or "").strip().lower()
+    return header in {"1", "true", "yes", "on"}
+
+
+def _task_response_with_cache_header(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    try:
+        from proagent_os.harness.cache import cache_header_for_result
+
+        status = cache_header_for_result(result)
+    except Exception:
+        status = None
+    if not status:
+        return result
+    return JSONResponse(content=result, status_code=200, headers={"X-Cache": status})
+
+
 @router.post("")
 async def create_task(
     body: TaskCreate,
     tenant: TenantDep,
+    request: Request,
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
     _require_task_writer(tenant)
@@ -292,6 +316,7 @@ async def create_task(
     session_id = _normalized_create_session_id(body)
     output_schema, output_schema_name = _normalized_output_schema(body)
     stored_session_id = session_id or None
+    bypass_cache = _wants_bypass_cache(body, request)
     # Header omitted: historical path, zero extra idempotency DB I/O.
     if idempotency_key is None:
         _enforce_tenant_quota(tenant)
@@ -303,16 +328,19 @@ async def create_task(
                 session_id=stored_session_id,
                 output_schema=output_schema,
                 output_schema_name=output_schema_name,
+                bypass_cache=bypass_cache,
             )
             return JSONResponse(content=accepted, status_code=202)
-        return await svc.orchestrator.run_task(
+        result = await svc.orchestrator.run_task(
             tenant["id"],
             body.input,
             conversation_id=body.conversation_id,
             session_id=stored_session_id,
             output_schema=output_schema,
             output_schema_name=output_schema_name,
+            bypass_cache=bypass_cache,
         )
+        return _task_response_with_cache_header(result)
 
     try:
         key = validate_idempotency_key(idempotency_key)
@@ -355,6 +383,7 @@ async def create_task(
                 session_id=stored_session_id,
                 output_schema=output_schema,
                 output_schema_name=output_schema_name,
+                bypass_cache=bypass_cache,
             )
         except Exception:
             release_idempotency_key(tenant_id, key)
@@ -381,6 +410,7 @@ async def create_task(
             session_id=stored_session_id,
             output_schema=output_schema,
             output_schema_name=output_schema_name,
+            bypass_cache=bypass_cache,
         )
     except Exception:
         release_idempotency_key(tenant_id, key)
@@ -394,10 +424,20 @@ async def create_task(
         response=public,
         http_status=200,
     )
+    headers = _idempotency_headers(key, replayed=False)
+    try:
+        from proagent_os.harness.cache import cache_header_for_result
+
+        cache_status = cache_header_for_result(result if isinstance(result, dict) else {})
+        if cache_status:
+            headers = dict(headers)
+            headers["X-Cache"] = cache_status
+    except Exception:
+        pass
     return JSONResponse(
         content=public,
         status_code=200,
-        headers=_idempotency_headers(key, replayed=False),
+        headers=headers,
     )
 
 
@@ -423,6 +463,7 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
     conversation_id = body.conversation_id
     input_text = body.input
     stored_session_id = session_id or None
+    bypass_cache = _wants_bypass_cache(body, request)
 
     async def _run() -> None:
         try:
@@ -434,6 +475,7 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
                 event_sink=emitter,
                 output_schema=output_schema,
                 output_schema_name=output_schema_name,
+                bypass_cache=bypass_cache,
             )
         except asyncio.CancelledError:
             raise

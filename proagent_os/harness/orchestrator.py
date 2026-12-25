@@ -707,14 +707,120 @@ class Orchestrator:
                 session=current_dlp_session(),
                 task_id=_webhook_task_id.get(),
             )
+        temperature = kwargs.get("temperature", 0.2)
+        tools = kwargs.get("tools")
+        response_format = kwargs.get("response_format")
+        client = self._llm_for(role)
+        cached_lookup = None
+        if tenant_id:
+            try:
+                from proagent_os.harness.cache import (
+                    deserialize_llm_response,
+                    lookup_llm_response,
+                )
+
+                cached_lookup = await lookup_llm_response(
+                    tenant_id=tenant_id,
+                    client=client,
+                    role=role or "",
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    response_format=response_format,
+                )
+            except Exception:
+                logger.exception("response cache lookup failed tenant_id=%s", tenant_id)
+                cached_lookup = None
+        if cached_lookup is not None and cached_lookup.payload is not None and cached_lookup.status in {
+            "HIT",
+            "SEMANTIC_HIT",
+        }:
+            resp = deserialize_llm_response(cached_lookup.payload)
+            raise_if_current_canceled()
+            return resp
         token = bind_prompt_cache_role(role or "")
         try:
-            resp = await self._llm_for(role).chat(messages, **kwargs)
+            resp = await client.chat(messages, **kwargs)
         finally:
             unbind_prompt_cache_role(token)
         record_run_usage(resp, messages=messages)
+        if tenant_id:
+            try:
+                from proagent_os.harness.cache import store_llm_response
+
+                await store_llm_response(
+                    tenant_id=tenant_id,
+                    client=client,
+                    role=role or "",
+                    messages=messages,
+                    response=resp,
+                    tools=tools,
+                    temperature=temperature,
+                    response_format=response_format,
+                )
+            except Exception:
+                logger.exception("response cache store failed tenant_id=%s", tenant_id)
         raise_if_current_canceled()
         return resp
+
+    async def _invoke_tool_maybe_cached(
+        self,
+        registry: Any,
+        name: str,
+        arguments: Dict[str, Any],
+        ctx: ToolContext,
+    ) -> Any:
+        """Invoke a tool, serving a cached read-only result when policy allows."""
+        tenant_id = str(getattr(ctx, "tenant_id", "") or current_tenant_id() or "")
+        extras = ctx.extras if isinstance(getattr(ctx, "extras", None), dict) else {}
+        session_id = str(extras.get("session_id") or "")
+        tool = None
+        getter = getattr(registry, "get", None)
+        if callable(getter):
+            tool = getter(name)
+        if tenant_id:
+            try:
+                from proagent_os.harness.cache import (
+                    lookup_tool_result,
+                    store_tool_result,
+                    tool_result_from_payload,
+                )
+
+                cached = await lookup_tool_result(
+                    tenant_id=tenant_id,
+                    tool_name=name,
+                    arguments=arguments,
+                    tool=tool,
+                    session_id=session_id,
+                )
+                if (
+                    cached is not None
+                    and cached.payload is not None
+                    and cached.status in {"HIT", "SEMANTIC_HIT"}
+                ):
+                    return tool_result_from_payload(cached.payload)
+            except Exception:
+                logger.exception(
+                    "tool cache lookup failed tenant_id=%s tool=%s", tenant_id, name
+                )
+        result = await registry.invoke(name, arguments, ctx)
+        if tenant_id:
+            try:
+                from proagent_os.harness.cache import store_tool_result
+
+                await store_tool_result(
+                    tenant_id=tenant_id,
+                    tool_name=name,
+                    arguments=arguments,
+                    result=result,
+                    tool=tool,
+                    session_id=session_id,
+                )
+            except Exception:
+                logger.exception(
+                    "tool cache store failed tenant_id=%s tool=%s", tenant_id, name
+                )
+        return result
 
     def _persist_dlp_block(
         self, tenant_id: str, task_id: str, exc: DlpBlockedError
@@ -857,6 +963,7 @@ class Orchestrator:
         root_task_id: Optional[str] = None,
         delegation_depth: int = 0,
         run_budget: Optional[Any] = None,
+        bypass_cache: bool = False,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
@@ -877,6 +984,30 @@ class Orchestrator:
         sink_token = bind_event_sink(sink)
         task_token = _webhook_task_id.set("")
         dlp_token = bind_dlp_session(start_run_session(tenant_id))
+        cache_bypass_token = None
+        cache_stats_token = None
+        try:
+            from proagent_os.harness.cache import (
+                bind_bypass_response_cache,
+                bind_run_cache_stats,
+                load_policy as load_cache_policy,
+            )
+
+            inherited_bypass = False
+            try:
+                from proagent_os.harness.cache import bypass_response_cache
+
+                inherited_bypass = bool(bypass_response_cache())
+            except Exception:
+                inherited_bypass = False
+            cache_bypass_token = bind_bypass_response_cache(
+                bool(bypass_cache) or inherited_bypass
+            )
+            policy = load_cache_policy(tenant_id)
+            if policy.enabled:
+                cache_stats_token = bind_run_cache_stats()
+        except Exception:
+            logger.exception("response cache bind failed tenant_id=%s", tenant_id)
         try:
             with bind_tenant_mcp_tools(tenant_id, self.tools):
                 try:
@@ -937,6 +1068,20 @@ class Orchestrator:
                         )
                     raise
         finally:
+            if cache_stats_token is not None:
+                try:
+                    from proagent_os.harness.cache import unbind_run_cache_stats
+
+                    unbind_run_cache_stats(cache_stats_token)
+                except Exception:
+                    pass
+            if cache_bypass_token is not None:
+                try:
+                    from proagent_os.harness.cache import unbind_bypass_response_cache
+
+                    unbind_bypass_response_cache(cache_bypass_token)
+                except Exception:
+                    pass
             unbind_dlp_session(dlp_token)
             _webhook_task_id.reset(task_token)
             unbind_event_sink(sink_token)
@@ -1477,6 +1622,12 @@ class Orchestrator:
                 tenant_id,
                 task_id,
             )
+        try:
+            from proagent_os.harness.cache import attach_run_cache_metadata
+
+            attach_run_cache_metadata(payload)
+        except Exception:
+            logger.exception("response cache metadata failed tenant_id=%s", tenant_id)
         return payload
 
     def _pause_for_hitl(
@@ -1630,6 +1781,12 @@ class Orchestrator:
                 },
                 task_id=task_id,
             )
+        try:
+            from proagent_os.harness.cache import attach_run_cache_metadata
+
+            attach_run_cache_metadata(paused_payload)
+        except Exception:
+            logger.exception("response cache metadata failed tenant_id=%s", tenant_id)
         return paused_payload
 
     async def resume_after_hitl(
@@ -2132,6 +2289,12 @@ class Orchestrator:
                 tenant_id,
                 task_id,
             )
+        try:
+            from proagent_os.harness.cache import attach_run_cache_metadata
+
+            attach_run_cache_metadata(payload)
+        except Exception:
+            logger.exception("response cache metadata failed tenant_id=%s", tenant_id)
         return payload
 
     def _guard_running_receipt_recovery(
@@ -4121,7 +4284,9 @@ class Orchestrator:
                     ok, output, error = False, None, f"tool not allowed: {tc.name}"
                 else:
                     raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
-                    result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
+                    result = await self._invoke_tool_maybe_cached(
+                        registry, tc.name, tc.arguments or {}, ctx
+                    )
                     ok, output, error = result.ok, result.output, result.error
                     ok, output, error, post_decision = await self._apply_post_tool_guardrail(
                         ctx=ctx,

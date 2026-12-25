@@ -968,7 +968,11 @@ async def _run_one_case(
     error = None
     status = ""
     try:
-        result = await get_services().orchestrator.run_task(tenant_id, str(case.get("goal") or ""))
+        result = await get_services().orchestrator.run_task(
+            tenant_id,
+            str(case.get("goal") or ""),
+            bypass_cache=True,
+        )
         task_id = str(result.get("task_id") or "") or None
         raw_result = result.get("result")
         output = raw_result if isinstance(raw_result, str) else str(raw_result or "")

@@ -65,6 +65,8 @@ class Permission(str, Enum):
     FEEDBACK_WRITE = "feedback.write"
     EVAL_READ = "eval.read"
     EVAL_WRITE = "eval.write"
+    CACHE_READ = "cache.read"
+    CACHE_WRITE = "cache.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -87,6 +89,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.DLP_READ,
             Permission.FEEDBACK_READ,
             Permission.EVAL_READ,
+            Permission.CACHE_READ,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(
@@ -113,6 +116,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.FEEDBACK_WRITE,
             Permission.EVAL_READ,
             Permission.EVAL_WRITE,
+            Permission.CACHE_READ,
+            Permission.CACHE_WRITE,
         }
     ),
     Role.TENANT_RUNNER: frozenset(
@@ -127,6 +132,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.DLP_READ,
             Permission.FEEDBACK_READ,
             Permission.EVAL_READ,
+            Permission.CACHE_READ,
         }
     ),
     Role.TENANT_APPROVER: frozenset(
@@ -140,6 +146,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.DLP_READ,
             Permission.FEEDBACK_READ,
             Permission.EVAL_READ,
+            Permission.CACHE_READ,
         }
     ),
     Role.TENANT_READONLY: frozenset(
@@ -152,6 +159,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.DLP_READ,
             Permission.FEEDBACK_READ,
             Permission.EVAL_READ,
+            Permission.CACHE_READ,
         }
     ),
 }

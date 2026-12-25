@@ -829,7 +829,43 @@ curl -s http://localhost:8080/api/v1/evals/runs/${RUN_ID}/compare/${BASELINE_RUN
 
 `prompt_version` pins `suite.prompt_key` for that run only and does not change live canary weights. Import applies outbound DLP scrubbing when the tenant policy is enabled. `regression_gate_passed` is false when pass rate, score, or cost miss the suite thresholds versus the baseline. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
-## 24. Opt-in A2A protocol server
+## 24. Opt-in exact and semantic response cache
+
+Leave the policy disabled (the default) for historical behavior. Enable exact caching, optionally turn on semantic matching, inspect stats, then invalidate. Reads require `cache.read`; writes require `cache.write`. Pass `X-Bypass-Cache: true` or `"bypass_cache": true` to skip lookup and store for one task.
+
+```bash
+curl -s http://localhost:8080/api/v1/cache/policy \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X PUT http://localhost:8080/api/v1/cache/policy \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"llm_cache_enabled":true,"tool_cache_enabled":true,"semantic_enabled":false,"similarity_threshold":0.92,"default_ttl_seconds":3600,"max_entries":1000}'
+
+curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion"}'
+
+curl -s http://localhost:8080/api/v1/cache/stats \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s "http://localhost:8080/api/v1/cache/entries?namespace=llm&limit=20" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "X-Bypass-Cache: true" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion"}'
+
+curl -s -X DELETE "http://localhost:8080/api/v1/cache/entries?namespace=llm" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+HITL-gated, mutating, excluded, and `clock` tools are never served from cache. When tenant DLP is enabled, stored query and payload text are redacted; `block` skips persistence. Enabled task responses include `cache` metadata and `X-Cache: HIT|MISS|SEMANTIC_HIT|BYPASS`. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
+## 25. Opt-in A2A protocol server
 
 Leave `PROAGENT_A2A_ENABLED=false` (default) to keep discovery and `/api/v1/a2a` at HTTP 404. When enabled, any A2A client can fetch the public Agent Card and send JSON-RPC with a tenant key.
 
@@ -850,7 +886,7 @@ curl -s -X POST http://localhost:8080/api/v1/a2a \
 
 `message/send` blocks until the task completes, pauses for HITL (`status.state` `input-required`), or fails. Set `"configuration":{"blocking":false}` to return immediately and poll with `tasks/get`. `message/stream` returns `text/event-stream` JSON-RPC events. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
 
-## 25. Opt-in MCP Streamable HTTP server
+## 26. Opt-in MCP Streamable HTTP server
 
 Leave `PROAGENT_MCP_SERVER_ENABLED=false` (default) to keep `POST /api/v1/mcp` at HTTP 404. When enabled, Cursor, Claude Desktop, Claude Code, Windsurf, or a custom orchestrator can attach with a tenant key.
 
