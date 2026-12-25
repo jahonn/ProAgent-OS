@@ -6,11 +6,11 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![GitHub issues](https://img.shields.io/github/issues/jahonn/ProAgent-OS)](https://github.com/jahonn/ProAgent-OS/issues)
 
-**Self-hosted harness for commercial agent products.** A planner–specialist loop, a private knowledge base, proactive human approval, and a small outcome loop, exposed as a multi-tenant FastAPI app.
+**Self-hosted, multi-tenant, commercial-ready Agent Harness** in Python, FastAPI, and SQLite. Planner–specialist execution, enterprise HITL, tool guardrails, MCP, and OpenTelemetry-shaped tracing ship in one service. There is no mandatory vendor lock-in: the default `PROAGENT_LLM_PROVIDER=mock` runs offline with no API key, then the same HTTP API talks to any OpenAI-compatible `/v1/chat/completions` endpoint.
 
-**Latest release: [v0.1.1](https://github.com/jahonn/ProAgent-OS/releases/tag/v0.1.1).** [Release notes](docs/RELEASE_NOTES_v0.1.1.md) · [GitHub Releases](https://github.com/jahonn/ProAgent-OS/releases) · [CHANGELOG](CHANGELOG.md) `[0.1.1]`.
+**Latest release: [v0.1.1](https://github.com/jahonn/ProAgent-OS/releases/tag/v0.1.1).** [Release notes](docs/RELEASE_NOTES_v0.1.1.md) · [GitHub Releases](https://github.com/jahonn/ProAgent-OS/releases) · [CHANGELOG](CHANGELOG.md) `[Unreleased]` on `main` · `[0.1.1]`.
 
-Ready-to-paste announcement: [docs/ANNOUNCE_v0.1.1.md](docs/ANNOUNCE_v0.1.1.md).
+Ready-to-paste announcement: [docs/ANNOUNCE_v0.1.1.md](docs/ANNOUNCE_v0.1.1.md). Production env/API snippets: [docs/RECIPES.md](docs/RECIPES.md).
 
 **Two offline demos** after the [quick start](#quick-start-mock-llm) install (mock LLM, no API key):
 
@@ -21,9 +21,9 @@ python scripts/demo_ops_incident.py  # on-call runbooks
 
 Product name: **ProAgent OS** (`proagent-os`). Original design and code. It is an independent project and is not affiliated with any third-party agent product.
 
-> Status: **MVP / early open source**. Suitable for demos, scaffolding vertical packs, and self-hosted experiments. Read the [roadmap (issue #2)](https://github.com/jahonn/ProAgent-OS/issues/2) before any production SaaS use.
+> Status: **early open source**, package `0.1.1`. `main` includes the production harness capabilities below. Remaining gaps (SQLite single-writer, OIDC sketch, no payment provider) are listed under [Roadmap](#roadmap). Read [issue #2](https://github.com/jahonn/ProAgent-OS/issues/2) before a multi-node SaaS deploy.
 
-**Scan:** [Who it is for](#who-it-is-for) · [Quick start](#quick-start-mock-llm) · [Positioning](#positioning) · [Architecture](#architecture) · [Retrieval](#retrieval-modes) · [Roadmap](#roadmap)
+**Scan:** [Who it is for](#who-it-is-for) · [Production capabilities](#production-harness-capabilities) · [Quick start](#quick-start-mock-llm) · [Recipes](#copy-pasteable-production-snippets) · [Positioning](#positioning) · [Architecture](#architecture) · [Retrieval](#retrieval-modes) · [Roadmap](#roadmap)
 
 ## Who it is for
 
@@ -31,6 +31,20 @@ Product name: **ProAgent OS** (`proagent-os`). Original design and code. It is a
 - Engineers who want an offline mock run first, then the same HTTP API against any OpenAI-compatible `/v1/chat/completions` endpoint.
 - Builders who will add a vertical pack (`verticals/<name>/` agents and skills) without editing the harness.
 - Early adopters who can live with one SQLite file, stub embeddings, and an executor that is off, a local noop, or one configured webhook.
+
+## Production Harness Capabilities
+
+These capabilities are on current `main`. Defaults stay conservative so mock demos and CI remain offline. Copy-pasteable env and API snippets: [docs/RECIPES.md](docs/RECIPES.md). Loop and module map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+| Pillar | Shipped on `main` |
+|--------|-------------------|
+| **1. Execution & Planning** | DAG topological execution in `proagent_os/harness/dag.py` (optional plan `id` / `depends_on`). Opt-in Kahn parallel waves: `PROAGENT_DAG_MAX_CONCURRENCY` (default `1` = sequential). Selective replan step reuse. Optional LLM sufficiency judge: `PROAGENT_REPLAN_JUDGE=llm` (default `heuristic`). Per-run token/cost budgets: `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` (default `0` / `0.0` = unlimited). Boundary-aware per-tenant context compaction: `PROAGENT_CONTEXT_COMPACT_*` and `PUT /api/v1/tenants/{id}/context-policy`. Optional `tiktoken` counting falls back to the character heuristic. |
+| **2. Enterprise HITL & Multi-Tenancy** | Per-tool and per-tenant approval policies: `PROAGENT_TOOL_APPROVAL_REQUIRED` and `tenant_approval_policies` via `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. Typed action dry-run previews (`ActionPreview`, `hitl_action_preview`). 3-tier approval grants on `POST /api/v1/tasks/{id}/resume`: `scope` `once` \| `run` \| `session`, with bounded TTL (`PROAGENT_HITL_SESSION_GRANT_TTL_S`) and revocation (`GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`). Full specialist message-history checkpoint/replay on resume (`specialist_messages` in `hitl_checkpoint_json`). Cross-process run leases and monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`). `task.decide` RBAC. Durable task and policy audit log (`task_audit_events`, `GET /api/v1/tasks/{id}/audit`, `GET /api/v1/tenants/{id}/audit`). |
+| **3. Tool Safety & Guardrails** | OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`) and pre-invocation argument validation (`PROAGENT_TOOL_VALIDATE_ARGS`, also on when strict tools are enabled). Per-tool execution timeouts (`PROAGENT_TOOL_TIMEOUT_S`, `PROAGENT_TOOL_TIMEOUTS`). Per-tool/per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`). Pluggable pre/post tool guardrail hooks (`GuardrailEngine` in `proagent_os/harness/guardrails.py`): `PROAGENT_TOOL_DENY_PATTERNS`, `PROAGENT_TOOL_ARG_DENY_REGEX`, `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS`, `PROAGENT_TOOL_REDACT_SECRETS`. Mid-batch `deny` / `require_approval` interrupts reuse the HITL pause path. |
+| **4. MCP Integration** | Opt-in stdio and Streamable HTTP MCP client (`PROAGENT_MCP_ENABLED`, `PROAGENT_MCP_SERVERS`) with SSRF / DNS-rebinding defense. Per-tenant isolated Streamable HTTP MCP servers (`tenant_mcp_servers`, `GET /api/v1/tenants/{id}/mcp-servers`, `PUT`/`DELETE /api/v1/tenants/{id}/mcp-servers/{server_name}`). Private hosts stay blocked unless `PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS=true`. |
+| **5. Observability & Evaluation** | Structured run replay bundle export (`GET /api/v1/tasks/{id}/replay`) and offline tool-stub eval (`python -m proagent_os.harness.replay`, `proagent_os/harness/replay.py`). Zero-dependency OpenTelemetry GenAI semantic-convention tracing (`invoke_agent`, `chat`, `execute_tool`, W3C `traceparent`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=otlp_http`, `PROAGENT_OTEL_ENDPOINT`) to collectors that accept JSON, including Jaeger, Grafana Tempo, and Langfuse. Phoenix's documented HTTP intake is protobuf; put an OpenTelemetry Collector in front. Optional SDK extra remains available. |
+
+CI on `main`: `pytest -q` with `PROAGENT_LLM_PROVIDER=mock` reports **451 passed, 2 skipped** on Python 3.11 and 3.12.
 
 ## Quick start (mock LLM)
 
@@ -82,6 +96,15 @@ curl -s -X POST http://localhost:8080/api/v1/tenants \
 
 Use the returned `api_key` as `Authorization: Bearer …` for tenant APIs.
 
+## Copy-pasteable Production Snippets
+
+Four operator recipes, verified against `proagent_os/config.py` and the FastAPI routes. Full copy-paste blocks: [docs/RECIPES.md](docs/RECIPES.md).
+
+1. **Guardrails + 3-tier HITL** — `PROAGENT_TOOL_REDACT_SECRETS=true`, `PROAGENT_TOOL_APPROVAL_REQUIRED=clock` (mock-verifiable), then `POST /api/v1/tasks/{id}/resume` with `scope` `once` \| `run` \| `session`. Builtin `request_run_approval` is never granted.
+2. **Parallel DAG waves + per-run cost budgets** — `PROAGENT_DAG_MAX_CONCURRENCY`, `PROAGENT_RUN_MAX_TOKENS`, `PROAGENT_RUN_MAX_COST_USD`, optional `PROAGENT_REPLAN_JUDGE=llm`. Parallel waves need plan `id` / `depends_on`.
+3. **OTLP/HTTP JSON collector** — `PROAGENT_OTEL_EXPORTER=otlp_http` and `PROAGENT_OTEL_ENDPOINT` (full traces URL). No `otel` extra required.
+4. **Replay bundle + offline tool-stub eval** — `GET /api/v1/tasks/{id}/replay` then `python -m proagent_os.harness.replay bundle.json`. Use a completed ungated run; offline replay does not inject the original HITL resume.
+
 ## Positioning
 
 ProAgent OS is a runnable product harness: private KB, proactive human-in-the-loop, an outcome log, and FastAPI tenants. LangChain-style libraries and CrewAI-style crews are toolkits for assembling agent behavior; you bring the product shell. Pick the toolkit when you want that composability.
@@ -92,17 +115,17 @@ ProAgent OS is a runnable product harness: private KB, proactive human-in-the-lo
 | Agent shape | Planner → specialists (native tool calls) → aggregator | The graph or chain you compose | The crew and tasks you define |
 | Knowledge | Per-tenant KB. BM25 by default; optional offline hybrid stub | Retrievers and stores you connect | Knowledge sources you attach |
 | Proactive HITL | Interval monitors file recommendations; approve can run a noop or one configured webhook | Human-input steps you add to your graph | Human-input steps you add to your crew or flow |
-| Task-run HITL | Pause to `awaiting_human`; approve runs the gated tool once, then continues mid-loop when checkpointed (OpenAI / LangGraph / Anthropic shaped); resume `scope` is `once` (default) or `run` for later calls to that same tool in this task; reject cancels without running it | Interrupt / human-in-the-loop nodes you wire | Human-input / approval steps you add |
-| Session compaction | Stub: summarize older turns, keep last N raw (`PROAGENT_COMPACTION_*`) | Session / thread memory you configure | Memory / context window tools you add |
-| Plan-and-replan | Optional outer replan after specialists (`PROAGENT_REPLAN_*`, default off); optional LLM sufficiency judge and per-run token/cost budgets | Plan-and-execute / replan nodes you wire | Crew replanning you add |
+| Task-run HITL | Pause to `awaiting_human`; approve runs the gated tool once, then continues mid-loop when checkpointed; resume `scope` is `once` (default), `run`, or `session` (TTL-bounded, revocable); reject cancels without running it | Interrupt / human-in-the-loop nodes you wire | Human-input / approval steps you add |
+| Session compaction | Stub: summarize older turns, keep last N raw (`PROAGENT_COMPACTION_*`). Specialist-loop compaction is a separate opt-in pass (`PROAGENT_CONTEXT_COMPACT_*`) | Session / thread memory you configure | Memory / context window tools you add |
+| Plan-and-replan | Optional outer replan after specialists (`PROAGENT_REPLAN_*`, default off); DAG `id` / `depends_on` execution; opt-in parallel waves; optional LLM sufficiency judge; per-run token/cost budgets | Plan-and-execute / replan nodes you wire | Crew replanning you add |
 | Outcome loop | `record_outcome` stores a metric and nudges a skill weight | Evaluation in the tools you place around the library | Evaluation in the tools you place around the library |
 | Run replay | `GET /api/v1/tasks/{id}/replay` exports a redacted bundle; `python -m proagent_os.harness.replay` re-runs it offline with recorded tool stubs | Trace export and fixture replay you add around the library | Trace export and fixture replay you add around the crew |
 | Tenancy | FastAPI `/api/v1` and one Bearer API key per tenant | Your service owns auth and tenancy | Your service owns auth and tenancy |
-| This release | v0.1.1 early MVP. Approve can run a noop or a configured webhook. It does not run action code | Large ecosystem; production shape is yours | Large ecosystem; production shape is yours |
+| This tree | Package `0.1.1`. `main` ships the harness capabilities above. Approve can run a noop or a configured webhook. It does not run action code. SQLite remains a single-writer file | Large ecosystem; production shape is yours | Large ecosystem; production shape is yours |
 
 ## Architecture
 
-Harness loop phases, industry mapping, task-run HITL mid-loop resume, session/context compaction stub, tool schema hardening, opt-in OpenAI `strict: true` tool schemas, plan-and-replan outer loop stub, structured run replay export, offline tool-stub eval, and stub vs planned eval hooks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (`LoopPhase` / `tool_trajectory` / `hitl` / `compaction` / `replan` / `replay` in `proagent_os/harness/`). Golden-task / ordered-subset trajectory CI stub: [docs/EVAL.md](docs/EVAL.md). Conversation compaction knobs: [docs/MEMORY.md](docs/MEMORY.md). Tool JSON-schema validation, opt-in strict tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default off), and the opt-in MCP client (`PROAGENT_MCP_ENABLED`, default off; stdio and Streamable HTTP): [docs/TOOLS.md](docs/TOOLS.md).
+Harness loop phases, industry mapping, DAG waves, task-run HITL mid-loop resume, session grants, guardrails, session/context compaction, tool schema hardening, opt-in OpenAI `strict: true` tool schemas, plan-and-replan, structured run replay export, offline tool-stub eval, and stub vs planned hooks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (`LoopPhase` / `tool_trajectory` / `hitl` / `compaction` / `replan` / `replay` / `dag` / `guardrails` in `proagent_os/harness/`). Golden-task / ordered-subset trajectory CI stub: [docs/EVAL.md](docs/EVAL.md). Conversation compaction knobs: [docs/MEMORY.md](docs/MEMORY.md). Tool JSON-schema validation, opt-in strict tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default off), and the opt-in MCP client (`PROAGENT_MCP_ENABLED`, default off; stdio and Streamable HTTP): [docs/TOOLS.md](docs/TOOLS.md). Operator snippets: [docs/RECIPES.md](docs/RECIPES.md).
 
 Planner and aggregator stay text-only. Specialists call tools natively, for up to `PROAGENT_MAX_TOOL_ROUNDS` rounds (JSON-in-content is still accepted). Opt-in boundary-aware context compaction (`PROAGENT_CONTEXT_COMPACT_MAX_CHARS`, default `0` = off) can prune old bulky tool results and fold older tool-call groups while keeping `assistant`/`tool` pairing intact. A tenant may override the budget with `PUT /api/v1/tenants/{id}/context-policy`. Optional `tiktoken` counting falls back to the character heuristic.
 
@@ -112,7 +135,7 @@ flowchart TB
 
   subgraph harness ["Agent harness"]
     planner["Planner"] --> specialists["Specialists: researcher, analyst, vertical"]
-    specialists -->|"optional REPLAN stub"| planner
+    specialists -->|"optional REPLAN"| planner
     specialists --> aggregator["Aggregator"]
   end
 
@@ -137,19 +160,20 @@ flowchart TB
 
 **Built-in tools:** `http_fetch` · `file_read` · `kb_search` · `clock` · `emit_recommendation` · `request_run_approval`
 
-MCP tools stay off unless `PROAGENT_MCP_ENABLED=true`. Discovered tools join the same registry as `mcp_{server}_{tool}` and run only when a specialist lists that name. The default mock path does not start a server or open an HTTP session. See [docs/TOOLS.md](docs/TOOLS.md).
+MCP tools stay off unless `PROAGENT_MCP_ENABLED=true`. Discovered tools join the same registry as `mcp_{server}_{tool}` and run only when a specialist lists that name. The default mock path does not start a server or open an HTTP session. Per-tenant Streamable HTTP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry. See [docs/TOOLS.md](docs/TOOLS.md).
 
 **Core agents:** `planner` · `researcher` · `analyst` · `aggregator` (plus agents merged from `verticals/*/agents/`)
 
 ## Features
 
-| Layer | In this MVP |
+| Layer | On `main` |
 |-------|-------------|
-| **Agent harness** | Planner → specialists → aggregator. YAML registry. Native OpenAI-style tool calls (multi-round). SQLite tasks and traces. Structured replay export and an offline tool-stub eval harness. |
-| **Professional** | Ingest URL/HTML and md/txt/html/pdf (PDF is best-effort). BM25, plus an optional offline hybrid stub. Brand context and skill packs. |
+| **Agent harness** | Planner → specialists → aggregator. YAML registry. Native OpenAI-style tool calls (multi-round). DAG execution and opt-in parallel waves. SQLite tasks and traces. Structured replay export and an offline tool-stub eval harness. |
+| **Professional** | Ingest URL/HTML and md/txt/html/pdf (PDF is best-effort). BM25, plus an optional offline hybrid stub. Brand context and skill packs. Opt-in MCP client and per-tenant Streamable HTTP MCP servers. |
 | **Proactive** | Interval monitors (`kb_change`, `metric_stub`, `data_source`). Recommendation inbox. Approve/reject API. APScheduler worker. Approve can run a noop or webhook executor and writes `recommendation_audit`. |
+| **HITL / safety** | 3-tier approval grants, action previews, specialist checkpoints, run leases, `task.decide` RBAC, durable audit log, tool timeouts, rate limits, and `GuardrailEngine` hooks. |
 | **Profitable** | `record_outcome`. Skill-weight nudges and tenant-memory feedback (a score nudge, not a trained policy). Dashboard API. |
-| **Commercial surface** | FastAPI `/api/v1`, one Bearer API key per tenant (rotate and revoke), in-process rate-limit stub, web console, Docker Compose. |
+| **Commercial surface** | FastAPI `/api/v1`, one Bearer API key per tenant (rotate and revoke), in-process rate-limit stub, web console, Docker Compose. Zero-dependency GenAI tracing is opt-in. |
 
 ## Real LLM (OpenAI-compatible)
 
@@ -211,15 +235,27 @@ docker compose up --build
 | `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `ToolRegistry.invoke` bound in seconds. `0` disables. Clamped to `300` ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-tool timeout overrides (JSON object or `name=seconds`) |
 | `PROAGENT_TOOL_RATE_LIMITS` | empty | Opt-in per-tool, per-tenant rate limits. JSON object or `pattern=max_calls/window_s`. Empty leaves invoke unlimited ([TOOLS.md](docs/TOOLS.md)) |
+| `PROAGENT_TOOL_APPROVAL_REQUIRED` | empty | Opt-in HITL gate for registered tools. Comma-separated names, `*`, or prefix `mcp_*` ([TOOLS.md](docs/TOOLS.md)) |
+| `PROAGENT_TOOL_DENY_PATTERNS` | empty | Opt-in pre-tool fnmatch deny list (`GuardrailEngine`) |
+| `PROAGENT_TOOL_ARG_DENY_REGEX` | empty | Opt-in argument regex, or JSON map of tool pattern → regex / `{regex, action}` |
+| `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` | empty | Opt-in post-tool output redaction regexes |
+| `PROAGENT_TOOL_REDACT_SECRETS` | `false` | Opt-in `SecretRedactionGuardrail` for common bearer / API-key shapes |
 | `PROAGENT_MCP_ENABLED` | `false` | Opt-in MCP client (stdio and Streamable HTTP). `false` does not import the adapter, start a process, or open an HTTP session ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MCP_SERVERS` | empty | JSON array of stdio and/or Streamable HTTP servers. Ignored when MCP is off |
 | `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per MCP JSON-RPC read timeout in seconds |
+| `PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS` | `false` | Operator gate for tenant MCP URLs. Default rejects loopback, private, and metadata addresses |
 | `PROAGENT_REPLAN_ENABLED` | `false` | Outer plan-and-replan loop; default off = zero behavior change ([ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
 | `PROAGENT_REPLAN_MAX` | `1` | Max replan cycles per task when enabled |
 | `PROAGENT_REPLAN_FORCE` | `false` | Fixture/demo only: force replan while under max |
 | `PROAGENT_REPLAN_JUDGE` | `heuristic` | `heuristic` (default, no extra LLM calls) or `llm` sufficiency judge. Invalid values fall back to `heuristic` |
 | `PROAGENT_RUN_MAX_TOKENS` | `0` | Per-run prompt+completion token cap. `0` is unlimited |
 | `PROAGENT_RUN_MAX_COST_USD` | `0.0` | Per-run estimated USD cap. `0.0` is unlimited |
+| `PROAGENT_DAG_MAX_CONCURRENCY` | `1` | Parallel DAG wave cap. `1` keeps steps sequential. Values `< 1` clamp to `1` |
+| `PROAGENT_HITL_RESUME_CONTINUE` | `true` | After approve, re-enter the specialist loop when a checkpoint exists |
+| `PROAGENT_HITL_EXECUTE_ON_APPROVE` | `true` | On that continue path, run the paused gated tool once |
+| `PROAGENT_HITL_LEASE_TTL_S` | `60` | Cross-process HITL run lease TTL in seconds (minimum 1) |
+| `PROAGENT_HITL_SESSION_GRANT_TTL_S` | `3600` | Default session-grant TTL. `0` disables new session grants |
+| `PROAGENT_HITL_SESSION_GRANT_MAX_TTL_S` | `86400` | Upper clamp for session-grant TTL and resume `grant_ttl_s` |
 | `PROAGENT_EXECUTOR_MODE` | `noop` | `off`, `noop`, or `webhook` |
 | `PROAGENT_EXECUTOR_ON_APPROVE` | `true` | Run the executor as part of approve when mode is not `off` |
 | `PROAGENT_EXECUTOR_WEBHOOK_URL` | empty | Absolute http(s) URL. Required for `webhook`. This is the only request target |
@@ -235,9 +271,13 @@ docker compose up --build
 | `PROAGENT_KB_VECTOR_STORE` | `blob` | `blob` (Python cosine) or `sqlite_vec` (optional `vec0` index) |
 | `PROAGENT_SKILLS_DIRS` | `./skills,./verticals/example/skills,./verticals/support_desk/skills,./verticals/ops_incident/skills` | Skill pack roots |
 | `PROAGENT_AGENTS_CONFIG` | `./config/agents.yaml` | Core agent registry |
-| `PROAGENT_OTEL_ENABLED` | `false` | OpenTelemetry spans. `false` does not import `opentelemetry` |
-| `PROAGENT_OTEL_EXPORTER` | `console` | `console`, `otlp`, or `none`. Used only when spans are enabled |
-| `PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | empty | OTLP HTTP trace URL, for example `http://localhost:4318/v1/traces` |
+| `PROAGENT_OTEL_ENABLED` | `false` | Optional OpenTelemetry SDK path. `false` does not import `opentelemetry` |
+| `PROAGENT_OTEL_EXPORTER` | `none` | `none` (default, no export). `memory` / `jsonl` / `otlp_http`: zero-dependency GenAI tracer. `console` / `otlp`: optional SDK extra |
+| `PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | empty | SDK OTLP HTTP trace URL, for example `http://localhost:4318/v1/traces`. Also the fallback for `otlp_http` when `PROAGENT_OTEL_ENDPOINT` is empty |
+| `PROAGENT_OTEL_ENDPOINT` | empty | Full OTLP/HTTP JSON traces URL for `PROAGENT_OTEL_EXPORTER=otlp_http` |
+| `PROAGENT_OTEL_HEADERS` | empty | Optional OTLP request headers as `Key=Value` pairs. Values are never logged |
+| `PROAGENT_OTEL_JSONL_PATH` | empty | JSONL destination when `PROAGENT_OTEL_EXPORTER=jsonl` |
+| `PROAGENT_OTEL_CAPTURE_CONTENT` | `false` | When false, prompts and tool payloads stay off span attributes |
 | `PROAGENT_OTEL_SERVICE_NAME` | `proagent-os` | `service.name` resource attribute |
 
 ## Database
@@ -254,7 +294,19 @@ Copy the database file while the API and worker are stopped. To take a snapshot 
 
 ## Observability and usage
 
-Spans and usage totals are optional hooks. The default install does not import OpenTelemetry and does not contact a payment provider.
+Spans and usage totals are optional hooks. The default install does not import the OpenTelemetry SDK and does not contact a payment provider.
+
+Zero-dependency GenAI tracing (no extra package):
+
+```bash
+export PROAGENT_OTEL_EXPORTER=otlp_http
+export PROAGENT_OTEL_ENDPOINT=http://localhost:4318/v1/traces
+export PROAGENT_OTEL_SERVICE_NAME=proagent-os
+```
+
+`PROAGENT_OTEL_EXPORTER=none` (the default) does no export I/O. `memory` keeps finished spans in process. `jsonl` writes `PROAGENT_OTEL_JSONL_PATH`. `otlp_http` POSTs OTLP/HTTP JSON to the full traces URL. Spans use `invoke_agent`, `chat`, and `execute_tool`, plus W3C `traceparent`. Prompt and tool payloads stay off attributes unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`. Collector recipes, including Jaeger, Tempo, Langfuse, and the Phoenix collector note: [docs/RECIPES.md](docs/RECIPES.md).
+
+Optional SDK path:
 
 ```bash
 pip install 'proagent-os[otel]'
@@ -263,9 +315,9 @@ export PROAGENT_OTEL_EXPORTER=console   # or otlp, or none
 # export PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318/v1/traces
 ```
 
-With the flag off, `span()` returns immediately and ProAgent does not import the OpenTelemetry SDK. With the flag on and the extra missing, a warning is logged and spans stay no-ops, so boot still succeeds. Current FastAPI releases import `opentelemetry-api` themselves; the SDK and the OTLP exporter stay in the `otel` extra. The traced calls are the HTTP request, KB search, recommendation approve and execute, and each LLM chat. Span attributes are the method, path, status code, tenant id, retrieval mode, model name, and token count. Prompt text, KB query text, and API keys are left off the span.
+With the SDK flag off, `span()` returns immediately and ProAgent does not import the OpenTelemetry SDK. With the flag on and the extra missing, a warning is logged and spans stay no-ops, so boot still succeeds. Current FastAPI releases import `opentelemetry-api` themselves; the SDK and the OTLP exporter stay in the `otel` extra. The SDK-traced calls are the HTTP request, KB search, recommendation approve and execute, and each LLM chat. Span attributes are the method, path, status code, tenant id, retrieval mode, model name, and token count. Prompt text, KB query text, and API keys are left off the span.
 
-`console` prints spans and is enough for a local demo. `otlp` uses the HTTP exporter. An empty `PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT` leaves endpoint selection to the standard `OTEL_EXPORTER_OTLP_*` variables. `none` builds spans and does not export them. The Compose file passes these variables through; the published image does not install the `otel` extra.
+`console` prints spans and is enough for a local SDK demo. `otlp` uses the HTTP exporter. An empty `PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT` leaves endpoint selection to the standard `OTEL_EXPORTER_OTLP_*` variables. The Compose file passes the SDK variables through and currently defaults Compose `PROAGENT_OTEL_EXPORTER` to `console`; the published image does not install the `otel` extra.
 
 Usage events are rows in `usage_events` (migration `0003_usage_events`): `tenant_id`, `kind` (`llm_tokens`, `kb_search`, `recommendation_execute`, `eval_run`), `quantity`, and `created_at`. KB search and a successful recommendation execute each store quantity `1`. A finished golden eval stores `eval_run` with `quantity` equal to the number of cases in that call (`run_golden_task` evaluates one case, so it stores `1`); the usage total is the sum of those quantities. LLM rows store `usage.total_tokens` when the provider sends it, otherwise `prompt_tokens` + `completion_tokens`. The mock provider sends no usage block, so the quantity is `len(text) // 4` (at least 1 when there is text or a tool call). That number is an offline stand-in, not a provider invoice. See [docs/EVAL.md](docs/EVAL.md).
 
@@ -330,13 +382,13 @@ proagent-os/
 ├── proagent_os/
 │   ├── main.py              # FastAPI app + web UI
 │   ├── worker.py            # Proactive scheduler process
-│   ├── harness/             # Orchestrator, registry, memory, replay
+│   ├── harness/             # Orchestrator, DAG, guardrails, HITL, replay
 │   ├── llm/                 # mock + OpenAI-compatible + tool_calls
-│   ├── professional/        # KB, skills, tools, brand
+│   ├── professional/        # KB, skills, tools, brand, MCP
 │   ├── proactive/           # Monitors, recommendations, scheduler
 │   ├── profitable/          # Metrics + learning stub
 │   ├── api/                 # REST /api/v1/*
-│   ├── observability.py     # optional OpenTelemetry facade (no-op by default)
+│   ├── observability/       # optional SDK facade + zero-dependency GenAI tracer
 │   ├── metering.py          # SQLite usage stub (no payment provider)
 │   └── web/                 # Console UI
 ├── config/agents.yaml
@@ -345,7 +397,7 @@ proagent-os/
 ├── verticals/support_desk/  # Support desk pack (policies, triage, demo)
 ├── verticals/ops_incident/  # On-call pack (runbooks, triage, demo)
 ├── scripts/demo.py · demo_live.py · demo_support_desk.py · demo_ops_incident.py · record_demo.py
-├── docs/DATABASE.md · DEMO.md · EVAL.md · MEMORY.md · TOOLS.md · VERTICAL_SKILL.md · demo.cast · demo.svg
+├── docs/ARCHITECTURE.md · RECIPES.md · DATABASE.md · DEMO.md · EVAL.md · MEMORY.md · TOOLS.md · VERTICAL_SKILL.md · demo.cast · demo.svg
 ├── tests/
 └── docker-compose.yml
 ```
@@ -378,11 +430,15 @@ The admin key is role `admin`. A new tenant key is role `tenant_operator`. An ad
 - `POST /api/v1/tenants` (admin) · `GET /api/v1/tenants/me` (includes `role`) · `GET /api/v1/tenants` (admin; includes `key_status` and `role`, not the secret)
 - `PUT /api/v1/tenants/{tenant_id}/role` (admin) sets `tenant_operator`, `tenant_runner`, `tenant_approver`, or `tenant_readonly` for that tenant API key. See [docs/AUTH.md](docs/AUTH.md).
 - `GET` / `PUT` / `DELETE /api/v1/tenants/{tenant_id}/approval-policy` reads or writes that tenant's HITL tool-approval override. `merge` unions patterns with `PROAGENT_TOOL_APPROVAL_REQUIRED`. `replace` (admin) uses the tenant list only. No override keeps the global policy. See [docs/TOOLS.md](docs/TOOLS.md).
+- `GET` / `PUT` / `DELETE /api/v1/tenants/{tenant_id}/context-policy` reads or writes that tenant's specialist-loop compaction override. `NULL` fields inherit `PROAGENT_CONTEXT_COMPACT_*`.
+- `GET` / `PUT` / `DELETE /api/v1/tenants/{tenant_id}/mcp-servers` lists or edits that tenant's Streamable HTTP MCP servers. PUT is `/mcp-servers/{server_name}`. Tenant rows cannot spawn stdio processes.
+- `GET /api/v1/tenants/{tenant_id}/audit` lists tenant policy audit events (`task.read`).
 - `POST /api/v1/tenants/me/api-key/rotate` and `POST /api/v1/tenants/me/api-key/revoke` (tenant bearer). Admin equivalents: `POST /api/v1/tenants/{tenant_id}/api-key/rotate` and `.../revoke`.
 - Rotate is a hard cutover. The response includes the new `api_key` once, and the previous bearer returns 401 on the next call. There is no grace window. Revoke returns 401 `Invalid API key` for that bearer (same error as an unknown key). The tenant cannot undo a revoke; an admin rotate on that tenant id mints a replacement. `tenant_api_key_audit` and process logs store a short prefix and a SHA-256, not the raw key.
 - `/api/v1/*` is rate limited in-process (default 120 requests / 60 seconds). Buckets are per tenant id, plus separate admin and unrecognized-bearer buckets. Over the limit the body is `{"detail":"Rate limit exceeded"}` with `Retry-After`. Counters reset when the process restarts and are not shared across workers. Redis is not used. `/health` is not limited.
 - `GET /api/v1/agents` · `GET /api/v1/agents/tools`
-- `POST /api/v1/tasks` · `GET /api/v1/tasks` · `GET /api/v1/tasks/{id}` · `GET /api/v1/tasks/{id}/replay` · `POST /api/v1/tasks/{id}/pause|resume|reject` — run-level HITL (`running`→`awaiting_human`→ continue/`completed`/`cancelled`). `GET .../replay` returns a redacted, versioned bundle (`schema_version` `1.0`) with timeline, tool stubs, and HITL receipts; replay it offline with `python -m proagent_os.harness.replay bundle.json`. A gated tool pause stores a snapshot (`tool` + validated `arguments`) in `pending_action` (never a URL or shell command) plus an orchestrator checkpoint. Default resume runs that tool once (`PROAGENT_HITL_EXECUTE_ON_APPROVE`) and continues the specialist loop when a checkpoint exists (`PROAGENT_HITL_RESUME_CONTINUE`). An execute receipt keeps a retry from running it again. An in-flight receipt while `awaiting_human` returns 409 unless the body sets `reexecute`. If the task is already `running` and that receipt is `succeeded` or `failed`, the same resume re-injects the stored observation and does not invoke again. A `running` task with a `started` receipt returns 409 even with `reexecute`. Reject cancels (`awaiting_human`, or `running` with an open checkpoint) and does not run the tool. Resume/reject require `task.decide` RBAC. Both routes acquire a cross-process HITL run lease (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`, default 60s) before mutating; a live lease on another worker returns HTTP 409. After expiry a later call takes over with `fence_token + 1`. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include `hitl_execute_receipts` (tool name, fingerprint prefix, status, timestamps, capped observation), `hitl_lease_active`, and `hitl_approved_tools` (sorted tool names granted for this run). Resume accepts `scope: "once" | "run"` (default `once`). `scope="run"` lets later calls to that same gated tool in this task skip a second pause, except builtin `request_run_approval`, which always pauses. The receipt summary omits raw arguments.
+- `POST /api/v1/tasks` · `GET /api/v1/tasks` · `GET /api/v1/tasks/{id}` · `GET /api/v1/tasks/{id}/replay` · `GET /api/v1/tasks/{id}/audit` · `POST /api/v1/tasks/{id}/pause|resume|reject` — run-level HITL (`running`→`awaiting_human`→ continue/`completed`/`cancelled`). `POST /api/v1/tasks` accepts optional `session_id`. `GET .../replay` returns a redacted, versioned bundle (`schema_version` `1.0`) with timeline, tool stubs, and HITL receipts; replay it offline with `python -m proagent_os.harness.replay bundle.json`. A gated tool pause stores a snapshot (`tool` + validated `arguments`) in `pending_action` (never a URL or shell command) plus an orchestrator checkpoint, including `specialist_messages` and a typed `ActionPreview`. Default resume runs that tool once (`PROAGENT_HITL_EXECUTE_ON_APPROVE`) and continues the specialist loop when a checkpoint exists (`PROAGENT_HITL_RESUME_CONTINUE`). An execute receipt keeps a retry from running it again. An in-flight receipt while `awaiting_human` returns 409 unless the body sets `reexecute`. If the task is already `running` and that receipt is `succeeded` or `failed`, the same resume re-injects the stored observation and does not invoke again. A `running` task with a `started` receipt returns 409 even with `reexecute`. Reject cancels (`awaiting_human`, or `running` with an open checkpoint) and does not run the tool. Resume/reject require `task.decide` RBAC. Both routes acquire a cross-process HITL run lease (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`, default 60s) before mutating; a live lease on another worker returns HTTP 409. After expiry a later call takes over with `fence_token + 1`. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include `hitl_execute_receipts` (tool name, fingerprint prefix, status, timestamps, capped observation), `hitl_lease_active`, `hitl_approved_tools` (sorted tool names granted for this run), and `hitl_action_preview`. Resume accepts `scope: "once" | "run" | "session"` (default `once`). `scope="run"` lets later calls to that same gated tool in this task skip a second pause. `scope="session"` also writes a TTL-bounded grant for later tasks that share the task's non-empty `session_id`; optional `grant_ttl_s` is clamped. Builtin `request_run_approval` always pauses. The receipt summary omits raw arguments.
+- `GET` / `DELETE /api/v1/sessions/{session_id}/approval-grants` lists or revokes session grants for the caller's tenant. DELETE accepts optional `?tool_name=`. Requires `task.decide`.
 - `POST /api/v1/kb/ingest/url|text|file` · `POST /api/v1/kb/search`
 - `GET /api/v1/skills` · `POST /api/v1/skills/{id}/invoke`
 - `POST /api/v1/monitors` · `POST /api/v1/monitors/{id}/run`
@@ -397,7 +453,7 @@ pip install -e .
 pytest -q
 ```
 
-CI runs `pytest -q` on Python 3.11 and 3.12 with `PROAGENT_LLM_PROVIDER=mock`. It does not install the `vec` or `otel` extras. The sqlite-vec extension test is marked `sqlite_vec` and skips when the package is missing or the extension cannot load. Blob-store and index-wiring tests still run. OpenTelemetry tests keep the SDK import off unless `PROAGENT_OTEL_ENABLED=true`.
+CI runs `pytest -q` on Python 3.11 and 3.12 with `PROAGENT_LLM_PROVIDER=mock`. On current `main` that suite reports **451 passed, 2 skipped**. It does not install the `vec` or `otel` extras. The sqlite-vec extension test is marked `sqlite_vec` and skips when the package is missing or the extension cannot load. Blob-store and index-wiring tests still run. OpenTelemetry tests keep the SDK import off unless `PROAGENT_OTEL_ENABLED=true`.
 
 ## Contributing
 
@@ -423,7 +479,7 @@ Known gaps in this tree:
 - Multi-node deploy. SQLite stays a single-writer file. Schema migrations run on startup; backup and restore are in [docs/DATABASE.md](docs/DATABASE.md).
 - Recommendation executors beyond noop and one operator-configured webhook (no per-action code, no URL taken from the action payload)
 - A real evaluation harness (the learning loop is score nudges)
-- A payment provider. `usage_events` and `GET /api/v1/usage` are a metering stub (`billing: stub`) and do not create charges. OpenTelemetry export is optional (`pip install 'proagent-os[otel]'`, `PROAGENT_OTEL_ENABLED=true`) and stays off in the default install.
+- A payment provider. `usage_events` and `GET /api/v1/usage` are a metering stub (`billing: stub`) and do not create charges. Zero-dependency GenAI tracing is opt-in (`PROAGENT_OTEL_EXPORTER=otlp_http`). The OpenTelemetry SDK extra stays off unless `PROAGENT_OTEL_ENABLED=true` and `pip install 'proagent-os[otel]'`.
 - A richer product UI and i18n
 
 ## Security
@@ -431,7 +487,7 @@ Known gaps in this tree:
 - Never commit `.env` or API keys
 - Rotate any key that was pasted into chat or logs. `POST /api/v1/tenants/me/api-key/rotate` invalidates the previous tenant key immediately. `POST /api/v1/tenants/me/api-key/revoke` disables it until an admin calls `POST /api/v1/tenants/{tenant_id}/api-key/rotate`. Logs and `tenant_api_key_audit` keep a prefix and SHA-256, not the raw key.
 - The rate limit is a per-process stub. It is not a billing quota and it does not survive a restart. `GET /api/v1/usage` is a separate SQLite counter, also not a quota and not a charge.
-- OpenTelemetry span attributes include the tenant id, model name, and token count. They omit prompt text, knowledge-base query text, and API keys. Leave `PROAGENT_OTEL_ENABLED` false unless you intend to export that metadata.
+- OpenTelemetry span attributes include the tenant id, model name, and token count. They omit prompt text, knowledge-base query text, and API keys. Leave `PROAGENT_OTEL_ENABLED` false and `PROAGENT_OTEL_EXPORTER=none` unless you intend to export that metadata. `PROAGENT_OTEL_CAPTURE_CONTENT` stays false by default.
 - Approve and execute are privileged. A tenant API key with role `tenant_operator` (the default) can trigger the configured executor and decide task-run HITL (`task.decide`). `tenant_runner` can create tasks and cannot resume or reject. `tenant_approver` can decide HITL without creating tasks. `tenant_readonly` cannot approve, reject, execute, or rotate that key. Other write routes are not role-gated yet. Treat an operator key like a write credential. See [docs/AUTH.md](docs/AUTH.md).
 - `webhook` mode POSTs only to `PROAGENT_EXECUTOR_WEBHOOK_URL`. The recommendation `action` JSON is body data. It is not a URL, a shell command, or code. Redirects and environment proxies are disabled for that call.
 - Webhook receivers should treat `recommendation_id` as an idempotency key. A crash after a successful POST can retry the same recommendation.

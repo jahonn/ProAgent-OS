@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Docs
+
+- README refresh for the production harness on `main`: value proposition, five-pillar capability table, copy-pasteable recipes in [docs/RECIPES.md](docs/RECIPES.md), and the current mock CI result (`451 passed, 2 skipped` on Python 3.11 and 3.12). Package version stays `0.1.1`.
+
 ### Added
 
 - Zero-dependency OpenTelemetry GenAI tracing and OTLP/HTTP JSON export. `proagent_os/observability/otel.py` records W3C 128-bit `trace_id` / 64-bit `span_id` values, parses and emits `traceparent`, and keeps nested `asyncio` spans (including parallel DAG waves) on a `ContextVar` parent stack. Spans use GenAI semantic conventions: root `invoke_agent` (`gen_ai.agent.name`, `proagent.tenant_id`, `proagent.task_id`, optional `proagent.session_id`), LLM `chat` (`gen_ai.system`, `gen_ai.request.model`, input/output tokens, `proagent.cost_usd`), and tool `execute_tool` (`gen_ai.tool.name`, `gen_ai.tool.call.id`, guardrail and HITL pause attributes). `PROAGENT_OTEL_EXPORTER` defaults to `none` (zero I/O). `memory`, `jsonl`, and `otlp_http` need no vendor SDK. OTLP export POSTs standard `resourceSpans` JSON with typed attributes and `service.name`, validates `http`/`https` endpoints, and never fails or delays a task run. Prompt and tool payloads stay off spans unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`. The optional `otel` SDK extra is unchanged. Package version stays `0.1.1`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

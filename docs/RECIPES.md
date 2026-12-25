@@ -1,0 +1,270 @@
+# Production recipes
+
+Copy-pasteable operator snippets for the harness capabilities on `main`.
+Every env var, route, and CLI flag below is read by `proagent_os/config.py`,
+`proagent_os/api/`, or `proagent_os/harness/`. Defaults stay conservative:
+mock LLM, sequential DAG steps, empty guardrails, and OpenTelemetry export
+`none`. Package version stays `0.1.1`.
+
+These snippets target a local `uvicorn` process. `docker-compose.yml`
+currently forwards a subset of environment variables (admin key, auth,
+SQLite path, LLM, executor, and the optional OpenTelemetry SDK knobs). If
+you run Compose, add the extra keys to the `api` and `worker` service
+`environment` blocks before you rely on them.
+
+`GuardrailEngine.from_env()` reads `os.environ`. Export the guardrail
+variables in the process environment. A `.env` file loaded only into
+Pydantic settings is not enough for those four knobs.
+
+Replace `TENANT_ID`, `TENANT_KEY`, and `TASK_ID` with values from your
+deployment. Create a tenant with the admin key:
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tenants \
+  -H "Authorization: Bearer ${PROAGENT_ADMIN_KEY:-dev-admin-key}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Acme","goals":"Grow conversion","tone":"concise"}'
+```
+
+The response includes `id` (`TENANT_ID`) and `api_key` (`TENANT_KEY`).
+Tenant routes need that tenant bearer. The admin key cannot create tasks.
+
+## 1. Guardrails and 3-tier HITL (`once` | `run` | `session`)
+
+Turn on secret redaction, gate selected tools, and keep session grants
+enabled (default TTL 3600s). Then approve a pause with one of the three
+scopes.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_TOOL_REDACT_SECRETS=true
+export PROAGENT_TOOL_DENY_PATTERNS=
+export PROAGENT_TOOL_ARG_DENY_REGEX=
+export PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS=
+# Mock researcher calls clock on its second tool round. Gate that name so
+# the offline path pauses without a live model. Builtin
+# request_run_approval always pauses and is never grantable.
+export PROAGENT_TOOL_APPROVAL_REQUIRED=clock
+export PROAGENT_HITL_SESSION_GRANT_TTL_S=3600
+export PROAGENT_HITL_SESSION_GRANT_MAX_TTL_S=86400
+export PROAGENT_HITL_RESUME_CONTINUE=true
+export PROAGENT_HITL_EXECUTE_ON_APPROVE=true
+
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+Optional tenant override (`merge` unions with `PROAGENT_TOOL_APPROVAL_REQUIRED`;
+`replace` is admin-only):
+
+```bash
+curl -s -X PUT "http://localhost:8080/api/v1/tenants/${TENANT_ID}/approval-policy" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"merge","patterns":["mcp_*"]}'
+```
+
+Start a task that can later receive a session grant. `session_id` must be
+non-empty for `scope=session`. With `PROAGENT_TOOL_APPROVAL_REQUIRED=clock`,
+the mock researcher pauses on `clock`:
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion risks from the private KB","session_id":"sess_acme_1"}'
+```
+
+`POST /api/v1/tasks` returns `task_id` and `status`. Read the pause with
+`GET /api/v1/tasks/{id}`: that body includes `session_id` and
+`hitl_action_preview` (`ActionPreview`: `summary`, `risk_level`,
+`reversible`, redacted `fields`, `source`) while the task is
+`awaiting_human`.
+
+```bash
+curl -s "http://localhost:8080/api/v1/tasks/${TASK_ID}" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+# Approve this invocation only (default).
+curl -s -X POST "http://localhost:8080/api/v1/tasks/${TASK_ID}/resume" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"scope":"once"}'
+
+# Grant the same gated tool for later calls in this task.
+curl -s -X POST "http://localhost:8080/api/v1/tasks/${TASK_ID}/resume" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"scope":"run"}'
+
+# Grant the tool for later tasks that share this tenant and session_id.
+# grant_ttl_s is clamped to [60, PROAGENT_HITL_SESSION_GRANT_MAX_TTL_S].
+# Builtin request_run_approval is never granted and always pauses again.
+curl -s -X POST "http://localhost:8080/api/v1/tasks/${TASK_ID}/resume" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"scope":"session","grant_ttl_s":3600}'
+```
+
+The console **Run mock approval** prompt (`proagent-hitl-demo`) still pauses
+on `request_run_approval`. Use `scope=once` for that builtin.
+
+List or revoke session grants (`task.decide`; a runner or readonly key gets 403):
+
+```bash
+curl -s "http://localhost:8080/api/v1/sessions/sess_acme_1/approval-grants" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X DELETE "http://localhost:8080/api/v1/sessions/sess_acme_1/approval-grants?tool_name=clock" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Resume and reject also take a cross-process lease (`hitl_run_leases`,
+`PROAGENT_HITL_LEASE_TTL_S`, default 60s). A live lease on another worker
+returns HTTP 409. Pause, resume, reject, grant bypass, and policy writes
+append redacted rows to `task_audit_events`:
+
+```bash
+curl -s "http://localhost:8080/api/v1/tasks/${TASK_ID}/audit" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md), [TOOLS.md](TOOLS.md), [AUTH.md](AUTH.md).
+
+## 2. Parallel DAG waves and per-run cost budgets
+
+`PROAGENT_DAG_MAX_CONCURRENCY` defaults to `1` (strictly sequential). A
+value `> 1` runs ready steps in the same valid Kahn wave concurrently,
+bounded by that cap. Flat plans without `depends_on`, and invalid DAGs
+(cycles, duplicate ids, unknown deps), stay sequential.
+
+The default planner prompt in `config/agents.yaml` emits `{agent, goal, tools}`.
+Parallel waves run only when plan steps also carry `id` and `depends_on`.
+Budgets apply to every run, DAG or sequential.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_DAG_MAX_CONCURRENCY=4
+export PROAGENT_REPLAN_ENABLED=true
+export PROAGENT_REPLAN_MAX=1
+export PROAGENT_REPLAN_JUDGE=llm
+export PROAGENT_RUN_MAX_TOKENS=50000
+export PROAGENT_RUN_MAX_COST_USD=1.00
+
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+- `PROAGENT_REPLAN_JUDGE=heuristic` (default) uses empty/failed-step triggers
+  and makes no extra LLM call. `llm` asks the configured chat client whether
+  observations are sufficient. Invalid output falls back to the heuristic.
+- `PROAGENT_RUN_MAX_TOKENS=0` and `PROAGENT_RUN_MAX_COST_USD=0.0` are
+  unlimited. A positive cap stops extra specialist tool rounds and outer
+  replans, writes a `budget` trace row, and still completes the task.
+- On replan, unchanged succeeded steps are reused (`reused: true`) so the
+  specialist LLM and tools are not called again.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion risks from the private KB"}'
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 3. OTLP/HTTP JSON collector (zero extra dependencies)
+
+Set `PROAGENT_OTEL_EXPORTER=otlp_http`. The stdlib tracer in
+`proagent_os/observability/otel.py` POSTs OTLP/HTTP JSON (`resourceSpans`,
+`Content-Type: application/json`) to the exact URL you set. It does not
+import the OpenTelemetry SDK and does not need `pip install 'proagent-os[otel]'`.
+Default `PROAGENT_OTEL_EXPORTER=none` does no export I/O.
+
+`PROAGENT_OTEL_ENDPOINT` must be the full traces URL, including the path.
+An empty value falls back to `PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT`. Only
+`http`/`https` URLs without embedded credentials are accepted. Export
+failures are logged and never fail a task run. Prompts and tool payloads
+stay off spans unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`.
+
+Jaeger all-in-one and Grafana Tempo accept OTLP/HTTP JSON at
+`http://localhost:4318/v1/traces`:
+
+```bash
+export PROAGENT_OTEL_EXPORTER=otlp_http
+export PROAGENT_OTEL_ENDPOINT=http://localhost:4318/v1/traces
+export PROAGENT_OTEL_SERVICE_NAME=proagent-os
+# export PROAGENT_OTEL_HEADERS=
+
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+Langfuse accepts OTLP/HTTP JSON at `/api/public/otel/v1/traces`. Use your
+region host and project credentials. Header values are never logged:
+
+```bash
+export PROAGENT_OTEL_EXPORTER=otlp_http
+export PROAGENT_OTEL_ENDPOINT=https://cloud.langfuse.com/api/public/otel/v1/traces
+export PROAGENT_OTEL_HEADERS='Authorization=Bearer sk-lf-...,langfuse-project-id=YOUR_PROJECT_ID,x-langfuse-ingestion-version=4'
+export PROAGENT_OTEL_SERVICE_NAME=proagent-os
+```
+
+Arize Phoenix documents `/v1/traces` as OTLP protobuf
+(`application/x-protobuf`). This exporter sends JSON, so point
+`PROAGENT_OTEL_ENDPOINT` at an OpenTelemetry Collector that accepts
+OTLP/HTTP JSON and forwards protobuf to Phoenix
+(`http://localhost:6006/v1/traces`). The same collector pattern works for
+Datadog or any other backend that does not accept JSON.
+
+Spans follow GenAI semantic conventions: `invoke_agent`, `chat`, and
+`execute_tool`, plus W3C `traceparent`. Incoming HTTP `traceparent` is
+parsed; responses echo the current header.
+
+The optional SDK path is separate: `PROAGENT_OTEL_ENABLED=true` plus
+`pip install 'proagent-os[otel]'`, with `PROAGENT_OTEL_EXPORTER=console` or
+`otlp`. Leave that flag false when you only want the zero-dependency
+`otlp_http` exporter.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 4. Export a replay bundle and run offline tool-stub eval
+
+`GET /api/v1/tasks/{id}/replay` returns a redacted bundle
+(`schema_version` `1.0`) under `task.read`. Readonly tenant keys may read
+it. The route does not invoke tools.
+
+Export a completed ungated run. Offline replay re-executes the recorded
+goal with `MockLLM` and tool stubs; it does not inject the original human
+resume. A task that reached `completed` only after HITL approve therefore
+pauses again at `awaiting_human` and the CLI exits `1`. Run this recipe
+with `PROAGENT_TOOL_APPROVAL_REQUIRED` empty (the default).
+
+```bash
+TASK_JSON=$(curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion risks from the private KB"}')
+TASK_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["task_id"])' "$TASK_JSON")
+
+curl -s "http://localhost:8080/api/v1/tasks/${TASK_ID}/replay" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -o bundle.json
+
+python -m proagent_os.harness.replay bundle.json
+```
+
+Exit `0` means the offline evaluation passed. Exit `1` means a check
+failed or the bundle could not be read. Replay uses `MockLLM` and
+`StubToolRegistry` (recorded outputs). Live tool handlers and network
+calls stay off.
+
+Useful flags:
+
+```bash
+python -m proagent_os.harness.replay bundle.json --no-match-tool-sequence
+python -m proagent_os.harness.replay bundle.json --no-strict
+```
+
+`--no-strict` lets an unstubbed call continue with a placeholder
+observation. Default matching requires the replay tool sequence to match
+the bundle.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md), [EVAL.md](EVAL.md).
