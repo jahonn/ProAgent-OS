@@ -24,6 +24,7 @@ from proagent_os.harness.hitl import (
     RunPaused,
     TaskHitlService,
     approved_tools_from_checkpoint,
+    build_action_preview,
     build_gated_pending_action,
     checkpoint_is_resumable,
     checkpoint_with_approved_tools,
@@ -420,15 +421,27 @@ class Orchestrator:
             partial_result=partial,
             checkpoint=checkpoint,
         )
+        pause_details: Dict[str, Any] = {
+            "tool": paused.tool_name,
+            "reason": paused.reason,
+        }
+        stored_preview = pending_snapshot.get("preview")
+        if isinstance(stored_preview, dict):
+            risk = stored_preview.get("risk_level")
+            source = stored_preview.get("source")
+            summary = stored_preview.get("summary")
+            if isinstance(risk, str) and risk:
+                pause_details["preview_risk_level"] = risk
+            if isinstance(source, str) and source:
+                pause_details["preview_source"] = source
+            if isinstance(summary, str) and summary:
+                pause_details["preview_summary"] = summary
         record_audit_event(
             tenant_id,
             EVENT_TASK_PAUSED,
             task_id=task_id,
             actor="orchestrator",
-            details={
-                "tool": paused.tool_name,
-                "reason": paused.reason,
-            },
+            details=pause_details,
         )
         self.memory.add_message(
             conversation_id,
@@ -1621,11 +1634,16 @@ class Orchestrator:
                         continue
                     reason = str(args.get("reason") or f"approval required for tool {tc.name}")
                     proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
+                    # Preview is computed only at pause. Resume re-invokes the
+                    # original ``arguments`` snapshot and must not rebuild or
+                    # mutate that object for the execute receipt fingerprint.
+                    preview = await build_action_preview(tool_obj, args, ctx)
                     pending = build_gated_pending_action(
                         tool_name=tc.name,
                         tool_call_id=tc.id or "",
                         arguments=args,
                         proposed=proposed,
+                        preview=preview,
                     )
                     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
                     trace.append(

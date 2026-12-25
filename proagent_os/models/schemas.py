@@ -175,10 +175,25 @@ class HitlExecuteReceiptSummary(BaseModel):
     observation_truncated: bool = False
 
 
+class HitlActionPreview(BaseModel):
+    """Redacted dry-run of a gated tool call waiting at ``awaiting_human``.
+
+    ``fields`` never includes raw secrets. Manual pauses and older rows
+    without a stored preview omit this object (``null`` on the task).
+    """
+
+    summary: str
+    risk_level: Literal["low", "medium", "high", "critical"] = "medium"
+    reversible: Optional[bool] = None
+    fields: Dict[str, Any] = Field(default_factory=dict)
+    source: Literal["tool", "schema"] = "schema"
+
+
 class TaskListItem(BaseModel):
     """One row from ``GET /api/v1/tasks``.
 
     ``hitl_execute_receipts`` is the same safe summary as the task detail.
+    ``hitl_action_preview`` is the redacted gated-tool preview, or ``null``.
     """
 
     id: str
@@ -192,6 +207,7 @@ class TaskListItem(BaseModel):
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
     hitl_lease_active: bool = False
     hitl_approved_tools: List[str] = Field(default_factory=list)
+    hitl_action_preview: Optional[HitlActionPreview] = None
 
 
 class TaskRead(BaseModel):
@@ -221,4 +237,5 @@ class TaskRead(BaseModel):
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
     hitl_lease_active: bool = False
     hitl_approved_tools: List[str] = Field(default_factory=list)
+    hitl_action_preview: Optional[HitlActionPreview] = None
 

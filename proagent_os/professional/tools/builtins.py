@@ -3,12 +3,18 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import httpx
 
 from proagent_os.professional.kb.store import KnowledgeBase
-from proagent_os.professional.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
+from proagent_os.professional.tools.base import (
+    ActionPreview,
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+)
 
 
 class HttpFetchTool(Tool):
@@ -174,6 +180,39 @@ class RequestRunApprovalTool(Tool):
         },
         "required": ["reason"],
     }
+
+    async def preview(
+        self, args: Dict[str, Any], ctx: ToolContext
+    ) -> Optional[ActionPreview | Dict[str, Any]]:
+        """Read-only summary of the approval gate. Does not record or execute."""
+        del ctx
+        payload = args if isinstance(args, dict) else {}
+        reason = str(payload.get("reason") or "human_approval_required")
+        raw_action = payload.get("action")
+        action = raw_action if isinstance(raw_action, dict) else {}
+        risk = payload.get("risk_level")
+        if not isinstance(risk, str) or not risk.strip():
+            risk = action.get("risk_level") if isinstance(action.get("risk_level"), str) else ""
+        risk_level = str(risk).strip().lower() if isinstance(risk, str) else ""
+        if risk_level not in {"low", "medium", "high", "critical"}:
+            risk_level = "high"
+        kind = action.get("kind") or action.get("type")
+        summary = f"Approve request_run_approval: {reason}"
+        if kind:
+            summary = f"{summary} ({kind})"
+        fields: Dict[str, Any] = {"reason": reason}
+        if action:
+            fields["action"] = action
+        reversible = payload.get("reversible")
+        if not isinstance(reversible, bool):
+            reversible = action.get("reversible") if isinstance(action.get("reversible"), bool) else None
+        return ActionPreview(
+            summary=summary,
+            risk_level=risk_level,
+            reversible=reversible if isinstance(reversible, bool) else None,
+            fields=fields,
+            source="tool",
+        )
 
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         """Record the gate after human approve.

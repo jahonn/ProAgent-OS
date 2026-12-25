@@ -51,6 +51,11 @@ still has an open checkpoint. It never executes the gated tool.
 ``started`` / ``succeeded`` / ``failed`` without opening SQLite. That read
 does not claim a receipt, call ``invoke``, or change this path.
 
+A gated pause also stores a redacted :class:`ActionPreview` on
+``pending_action["preview"]``. Reviewers read it as ``hitl_action_preview``.
+The preview is computed only when pausing, never on resume, and it does
+not change the ``arguments`` snapshot used for the execute fingerprint.
+
 Cross-process continue is fenced by ``hitl_run_leases`` (migration ``0010``).
 Resume and reject acquire a lease before mutating the task. A live lease
 returns HTTP 409. After ``expires_at``, another worker may take over with
@@ -72,9 +77,16 @@ import json
 import logging
 import re
 import sqlite3
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from proagent_os.db import dumps, get_db, loads, new_id, utcnow
+from proagent_os.professional.tools.base import (
+    ACTION_PREVIEW_RISK_LEVELS,
+    ACTION_PREVIEW_SOURCES,
+    ACTION_PREVIEW_SUMMARY_CHARS,
+    coerce_action_preview,
+)
 from proagent_os.harness.hitl_leases import (
     HitlLease,
     HitlLeaseConflict,
@@ -157,6 +169,7 @@ def build_gated_pending_action(
     tool_call_id: str,
     arguments: Dict[str, Any],
     proposed: Optional[Dict[str, Any]] = None,
+    preview: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Snapshot a paused tool call so approve can re-invoke that same tool.
 
@@ -164,21 +177,26 @@ def build_gated_pending_action(
     optional human-facing context (often ``arguments["action"]``). Callers
     execute only ``arguments``, and only through ToolRegistry — never
     ``proposed``, and never as a URL or shell command.
+
+    ``preview`` is an optional redacted :class:`ActionPreview` dict for human
+    reviewers. It is stored beside the snapshot and is never used as the
+    execute payload or the receipt fingerprint.
     """
     args = arguments if isinstance(arguments, dict) else {}
     proposed_obj = proposed if isinstance(proposed, dict) else {}
     name = tool_name if isinstance(tool_name, str) else ""
     call_id = tool_call_id if isinstance(tool_call_id, str) else ""
-    return sanitize_pending_action(
-        {
-            "v": GATED_PENDING_VERSION,
-            "kind": GATED_TOOL_KIND,
-            "tool": name,
-            "tool_call_id": call_id,
-            "arguments": args,
-            "proposed": proposed_obj,
-        }
-    )
+    payload: Dict[str, Any] = {
+        "v": GATED_PENDING_VERSION,
+        "kind": GATED_TOOL_KIND,
+        "tool": name,
+        "tool_call_id": call_id,
+        "arguments": args,
+        "proposed": proposed_obj,
+    }
+    if isinstance(preview, dict) and preview:
+        payload["preview"] = preview
+    return sanitize_pending_action(payload)
 
 
 def parse_gated_tool_call(pending: Any) -> Optional[Dict[str, Any]]:
@@ -207,6 +225,219 @@ def parse_gated_tool_call(pending: Any) -> Optional[Dict[str, Any]]:
     else:
         call_id = call_id.strip()[:128]
     return {"tool": tool, "tool_call_id": call_id, "arguments": args}
+
+
+# Bounded preview of gated arguments. Caps keep pending_action_json small.
+_PREVIEW_FIELD_CHARS = 240
+_PREVIEW_MAX_FIELDS = 24
+_PREVIEW_MAX_LIST = 12
+_PREVIEW_MAX_DEPTH = 4
+_PREVIEW_SECRET_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+        "credential",
+        "credentials",
+        "password",
+        "passwd",
+        "private_key",
+        "secret",
+        "session",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "x_api_key",
+        "x_admin_key",
+    }
+)
+_PREVIEW_SECRET_SUFFIXES = ("_api_key", "_secret", "_token", "_password")
+_PREVIEW_REDACTED = "[redacted]"
+
+
+def _preview_is_secret_key(name: str) -> bool:
+    key = str(name).strip().lower().replace("-", "_")
+    if key in _PREVIEW_SECRET_KEYS:
+        return True
+    return any(key.endswith(suffix) for suffix in _PREVIEW_SECRET_SUFFIXES)
+
+
+def _redact_preview_secrets(obj: Any) -> Any:
+    # Lazy import: replay.build_replay_bundle reads this module.
+    from proagent_os.harness.replay import redact_secrets
+
+    return redact_secrets(obj)
+
+
+def _clip_preview_text(text: str, *, limit: int) -> str:
+    if len(text) > limit:
+        return text[: max(0, limit - 3)] + "..."
+    return text
+
+
+def _bound_preview_value(value: Any, *, depth: int = 0) -> Any:
+    """Copy JSON-ish data with secret-like keys masked and strings capped."""
+    if depth > _PREVIEW_MAX_DEPTH:
+        return {"_truncated": True}
+    if isinstance(value, dict):
+        bounded: Dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= _PREVIEW_MAX_FIELDS:
+                bounded["_truncated"] = True
+                break
+            name = str(key)
+            if _preview_is_secret_key(name):
+                bounded[name] = _PREVIEW_REDACTED
+            else:
+                bounded[name] = _bound_preview_value(item, depth=depth + 1)
+        return bounded
+    if isinstance(value, list):
+        items = [
+            _bound_preview_value(item, depth=depth + 1) for item in value[:_PREVIEW_MAX_LIST]
+        ]
+        if len(value) > _PREVIEW_MAX_LIST:
+            items.append({"_truncated": True})
+        return items
+    if isinstance(value, str):
+        return _clip_preview_text(value, limit=_PREVIEW_FIELD_CHARS)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _clip_preview_text(str(value), limit=_PREVIEW_FIELD_CHARS)
+
+
+def sanitize_preview_fields(fields: Any) -> Dict[str, Any]:
+    """Redact and bound a preview field map. Always runs ``redact_secrets``."""
+    raw = fields if isinstance(fields, dict) else {}
+    bounded = _bound_preview_value(raw)
+    redacted = _redact_preview_secrets(bounded)
+    if not isinstance(redacted, dict):
+        return {}
+    # Re-bound after redaction so a rewritten JSON string cannot grow past the cap.
+    clipped = _bound_preview_value(redacted)
+    return clipped if isinstance(clipped, dict) else {}
+
+
+def normalize_action_preview(
+    raw: Any,
+    *,
+    default_source: str = "schema",
+) -> Optional[Dict[str, Any]]:
+    """Return a safe preview dict, or ``None`` when ``raw`` is unusable."""
+    preview = coerce_action_preview(raw, default_source=default_source)
+    if preview is None:
+        return None
+    summary = preview.summary.strip() if isinstance(preview.summary, str) else ""
+    if not summary:
+        return None
+    redacted_summary = _redact_preview_secrets(summary)
+    if not isinstance(redacted_summary, str):
+        redacted_summary = str(redacted_summary or "")
+    preview.summary = _clip_preview_text(
+        redacted_summary, limit=ACTION_PREVIEW_SUMMARY_CHARS
+    )
+    if preview.risk_level not in ACTION_PREVIEW_RISK_LEVELS:
+        preview.risk_level = "medium"
+    if preview.source not in ACTION_PREVIEW_SOURCES:
+        preview.source = default_source if default_source in ACTION_PREVIEW_SOURCES else "schema"
+    preview.fields = sanitize_preview_fields(preview.fields)
+    if not isinstance(preview.reversible, bool):
+        preview.reversible = None
+    return preview.to_dict()
+
+
+def schema_action_preview(tool: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Automatic fallback preview from tool name, description, and args."""
+    name = str(getattr(tool, "name", "") or "tool")
+    description = str(getattr(tool, "description", "") or "").strip()
+    summary = f"Approve {name}"
+    if description:
+        summary = f"{summary}: {description}"
+    built = normalize_action_preview(
+        {
+            "summary": summary,
+            "risk_level": "medium",
+            "reversible": None,
+            "fields": args if isinstance(args, dict) else {},
+            "source": "schema",
+        },
+        default_source="schema",
+    )
+    if built is not None:
+        return built
+    return {
+        "summary": _clip_preview_text(f"Approve {name}", limit=ACTION_PREVIEW_SUMMARY_CHARS),
+        "risk_level": "medium",
+        "reversible": None,
+        "fields": {},
+        "source": "schema",
+    }
+
+
+async def build_action_preview(
+    tool: Any,
+    args: Dict[str, Any],
+    ctx: Any,
+) -> Dict[str, Any]:
+    """Build a redacted dry-run preview for a gated HITL pause.
+
+    Calls ``tool.preview`` when the tool overrides it. ``None``, an invalid
+    return, or a raised exception falls back to the schema preview. The
+    argument object is copied first so a preview cannot mutate the snapshot
+    that approve will fingerprint and re-invoke.
+    """
+    if isinstance(args, dict):
+        try:
+            snapshot = deepcopy(args)
+        except Exception:
+            snapshot = dict(args)
+    else:
+        snapshot = {}
+    custom: Any = None
+    preview_fn = getattr(tool, "preview", None)
+    if callable(preview_fn):
+        try:
+            custom = preview_fn(snapshot, ctx)
+            if hasattr(custom, "__await__"):
+                custom = await custom
+        except Exception:
+            logger.warning(
+                "tool_preview_failed name=%s; falling back to schema preview",
+                getattr(tool, "name", "") or "",
+                exc_info=True,
+            )
+            custom = None
+    if custom is not None:
+        normalized = normalize_action_preview(custom, default_source="tool")
+        if normalized is not None:
+            # Custom hooks still go through the same redaction and caps.
+            normalized["source"] = "tool"
+            return normalized
+    return schema_action_preview(tool, snapshot)
+
+
+def public_hitl_action_preview(
+    pending: Any,
+    *,
+    status: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Safe preview for task GET / replay. ``None`` when not awaiting a gated tool.
+
+    Existing paused rows without a ``preview`` field return ``None``. Manual
+    pauses have no gated tool, so they also return ``None``. The stored
+    preview is re-normalized on read so a malformed blob cannot leak secrets.
+    """
+    if status and status != STATUS_AWAITING_HUMAN:
+        return None
+    if not isinstance(pending, dict):
+        return None
+    if pending.get("kind") != GATED_TOOL_KIND:
+        return None
+    stored = pending.get("preview")
+    if not isinstance(stored, dict) or not stored:
+        return None
+    return normalize_action_preview(stored, default_source=str(stored.get("source") or "schema"))
 
 
 def sanitize_checkpoint(raw: Any) -> Dict[str, Any]:

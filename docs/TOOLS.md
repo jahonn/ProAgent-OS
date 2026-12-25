@@ -179,6 +179,7 @@ it. The orchestrator stores a snapshot and pauses the task at `awaiting_human`:
 | `tool_call_id` | Model call id |
 | `arguments` | Object that already passed schema validation. This is the only payload `invoke` receives |
 | `proposed` | Opaque human context (for `request_run_approval`, the `action` object). Not executed |
+| `preview` | Redacted `ActionPreview` for the reviewer (`summary`, `risk_level`, `fields`, `source`). Computed only at pause. Not executed and not part of the receipt fingerprint |
 
 `POST /api/v1/tasks/{id}/resume` (continue flag on) then:
 

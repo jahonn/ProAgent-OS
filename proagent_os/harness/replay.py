@@ -29,6 +29,7 @@ from proagent_os.harness.hitl import (
     TaskHitlService,
     public_approved_tools,
     public_execute_receipts,
+    public_hitl_action_preview,
 )
 from proagent_os.harness.loop import LoopPhase, tool_trajectory
 from proagent_os.professional.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
@@ -475,6 +476,9 @@ def build_replay_bundle(
             "hitl_decision": task.get("hitl_decision") or "",
             "pause_reason": task.get("pause_reason") or "",
             "hitl_approved_tools": public_approved_tools(checkpoint),
+            "hitl_action_preview": public_hitl_action_preview(
+                pending, status=str(task.get("status") or "")
+            ),
         },
         "timeline": timeline,
         "audit_events": audit_events,
@@ -487,6 +491,9 @@ def build_replay_bundle(
             "checkpoint": checkpoint,
             "execute_receipts": public_receipts,
             "approved_tools": public_approved_tools(checkpoint),
+            "action_preview": public_hitl_action_preview(
+                pending, status=str(task.get("status") or "")
+            ),
         },
         "summary": {
             "event_count": len(timeline),

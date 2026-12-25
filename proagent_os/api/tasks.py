@@ -23,6 +23,7 @@ from proagent_os.harness.hitl import (
     hitl_lease_is_active,
     public_approved_tools,
     public_execute_receipts,
+    public_hitl_action_preview,
 )
 from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
 from proagent_os.models.schemas import (
@@ -76,7 +77,15 @@ def _with_execute_receipts(rows: list[dict]) -> list[dict]:
         if not isinstance(checkpoint, dict):
             checkpoint = loads(item.get("hitl_checkpoint_json") or "{}", {})
         item["hitl_approved_tools"] = public_approved_tools(checkpoint)
+        pending = item.get("pending_action")
+        if not isinstance(pending, dict):
+            pending = loads(item.get("pending_action_json") or "{}", {})
+        item["hitl_action_preview"] = public_hitl_action_preview(
+            pending,
+            status=str(item.get("status") or ""),
+        )
         item.pop("hitl_checkpoint_json", None)
+        item.pop("pending_action_json", None)
         enriched.append(item)
     return enriched
 
@@ -124,22 +133,24 @@ def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
     prefix, args hash, status, timestamps, and a capped observation and
     error. Raw arguments are omitted. ``hitl_lease_active`` is true while a
     worker holds an unexpired HITL run lease. ``hitl_approved_tools`` is the
-    sorted list of tool names granted for this run (empty by default). Same
-    read access as this list. Requires ``task.read``.
+    sorted list of tool names granted for this run (empty by default).
+    ``hitl_action_preview`` is the redacted gated-tool dry-run, or ``null``
+    when the task is not awaiting a gated tool. Same read access as this
+    list. Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
     tid = tenant["id"]
     if tenant.get("is_admin"):
         rows = get_db().fetchall(
             "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at, hitl_checkpoint_json FROM tasks "
+            "created_at, updated_at, hitl_checkpoint_json, pending_action_json FROM tasks "
             "ORDER BY created_at DESC LIMIT ?",
             (limit,),
         )
     else:
         rows = get_db().fetchall(
             "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at, hitl_checkpoint_json FROM tasks "
+            "created_at, updated_at, hitl_checkpoint_json, pending_action_json FROM tasks "
             "WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
             (tid, limit),
         )
@@ -156,6 +167,7 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     observation and error). It does not include raw arguments or secrets.
     ``hitl_lease_active`` is true while a worker holds an unexpired HITL run
     lease. ``hitl_approved_tools`` lists tool names granted for this run.
+    ``hitl_action_preview`` is the redacted gated-tool dry-run, or ``null``.
     Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
