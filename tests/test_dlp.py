@@ -195,7 +195,7 @@ def test_migration_0027_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 32
+    assert versions[-1] == 33
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=27")["name"]
         == "0027_dlp_policies"

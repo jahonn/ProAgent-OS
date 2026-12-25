@@ -1029,6 +1029,51 @@ canceled and drained.
 webhooks, and cooperative cancel work on the polled task the same way
 as a synchronous run. No new dependency.
 
+### Restart recovery (`PROAGENT_BG_RECOVERY_ENABLED`)
+
+The background queue lives in process memory. After a crash or restart,
+`queued` or `running` background tasks stay stuck unless recovery is
+opted in. `PROAGENT_BG_RECOVERY_ENABLED` defaults to **false**: startup
+does not scan leftover rows, `background_jobs` is unused, and the mock
+demo plus default sync create path stay unchanged.
+
+When the flag is true, migration `0033_background_jobs` records each
+background submission (`POST /api/v1/tasks` with `"background": true`
+and inbound event-trigger `execution_mode=background`). FastAPI
+lifespan then reclaims leftover job rows:
+
+* `awaiting_human` is left unchanged. HITL pause state is already durable.
+* `queued` tasks that never entered the orchestrator are requeued on the
+  same `task_id`.
+* `running` tasks with no durable progress (empty plan and trace, no
+  HITL execute receipts, no usage-ledger row, no assistant message) are
+  reset to `queued` and requeued. Recovery skips a second user-message
+  insert only when a user row already carries this task's `meta.task_id`.
+  Matching historical text is not enough, so a later task that repeats an
+  earlier request still stores its own turn.
+* `running` tasks with a `succeeded` or `failed` execute receipt and an
+  open `hitl_checkpoint_json` stay `running`. `POST .../resume` still
+  re-injects the stored observation and does not invoke the gated tool
+  again.
+* A `started` execute receipt, a persisted plan or trace, or any other
+  durable side-effect evidence fails closed: the task becomes `failed`
+  with an auditable reason (`task.background_failed_closed`) rather than
+  silently re-running mutating work.
+* A durable cancel request is honored and the task moves to `canceled`.
+* A live background or HITL lease whose owner process is still alive is
+  skipped so another worker is not interrupted.
+* A refused lease claim does not run the orchestrator and does not
+  release the other owner's lease.
+* Lifespan starts a recovery retry loop so jobs skipped for an unexpired
+  remote lease, or a reused local pid, are reclaimed after that lease
+  expires. Live owners stay protected.
+
+`PROAGENT_BG_RECOVERY_LEASE_TTL_S` defaults to 60 seconds. A crashed
+owner on the same host is stolen immediately because the pid is gone.
+Jobs submitted while the flag was off have no `background_jobs` row and
+are not recovered. Schedule-fired tasks do not use this runner.
+No new dependency.
+
 ## Per-tenant spend quotas and usage metering (opt-in)
 
 A tenant with no `tenant_quotas` row, or a row whose limit columns are all
@@ -1194,7 +1239,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
 | Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
 | Cooperative task cancellation (`POST /api/v1/tasks/{id}/cancel`, `task_cancellations`, SSE / webhook / audit `task.canceled`) | Hard-kill of an in-flight LLM or tool call before the next safe boundary |
-| Opt-in background task execution (`"background": true` on `POST /api/v1/tasks` → HTTP 202, bounded queue, `PROAGENT_BG_MAX_CONCURRENCY` / `PROAGENT_BG_MAX_QUEUE`) | Distributed worker pools / multi-process background execution |
+| Opt-in background task execution (`"background": true` on `POST /api/v1/tasks` → HTTP 202, bounded queue, `PROAGENT_BG_MAX_CONCURRENCY` / `PROAGENT_BG_MAX_QUEUE`) and opt-in restart recovery (`PROAGENT_BG_RECOVERY_ENABLED`, `background_jobs`) | Distributed worker pools / multi-process background execution |
 | Opt-in per-tenant daily/monthly token, USD, and task quotas (`tenant_quotas`, `tenant_usage_ledger`, `GET /api/v1/tenants/me/usage`, `GET`/`PUT`/`DELETE /api/v1/tenants/me/quota`) with HTTP 429 + `Retry-After` on create/stream | Shared multi-process quota service / payment-provider billing |
 | Opt-in LLM fallback chain (`PROAGENT_LLM_FALLBACKS_JSON`) with a per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`). Empty JSON leaves the primary client unwrapped | Cross-process / Redis shared breaker state |
 | Opt-in role-based LLM routing (`PROAGENT_LLM_ROLE_MODELS_JSON`) for `planner` / `specialist` / `judge` / `synthesizer`. Empty JSON leaves every stage on the default client | Per-tenant role maps / hosted model catalogs |
@@ -1277,6 +1322,7 @@ When tenant DLP is enabled, cache rows persist redacted `query_text` and `payloa
 - `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
 - `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
+- `proagent_os/harness/background_recovery.py` — opt-in restart recovery for interrupted background jobs (`PROAGENT_BG_RECOVERY_ENABLED`)
 - `proagent_os/proactive/scheduler.py` — monitor poller plus per-tenant cron / interval task schedules
 - `proagent_os/harness/subagent.py` — opt-in `delegate_subagent` tool, depth/fan-out guards, budget rollup
 - `proagent_os/harness/prompts.py` — per-tenant immutable prompt versions, promote/rollback, and canary resolve

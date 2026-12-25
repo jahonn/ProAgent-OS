@@ -1155,6 +1155,47 @@ def _migration_0032_event_triggers(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _EVENT_TRIGGERS_SQL)
 
 
+_BACKGROUND_JOBS_SQL = """
+CREATE TABLE IF NOT EXISTS background_jobs (
+    task_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    input_text TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    output_schema_json TEXT NOT NULL DEFAULT '',
+    output_schema_name TEXT NOT NULL DEFAULT '',
+    bypass_cache INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    owner_id TEXT NOT NULL DEFAULT '',
+    fence_token INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at TEXT NOT NULL DEFAULT '',
+    recovery_action TEXT NOT NULL DEFAULT '',
+    recovery_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES tasks(id),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (status IN (
+        'queued', 'running', 'done', 'failed_closed',
+        'skipped_hitl', 'skipped_live_lease', 'canceled'
+    )),
+    CHECK (bypass_cache IN (0, 1)),
+    CHECK (fence_token >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_background_jobs_status
+    ON background_jobs(status, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_background_jobs_tenant
+    ON background_jobs(tenant_id, status);
+"""
+
+
+def _migration_0033_background_jobs(conn: sqlite3.Connection) -> None:
+    """Durable background-queue rows for opt-in restart recovery."""
+    _exec_script(conn, _BACKGROUND_JOBS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -1188,6 +1229,7 @@ MIGRATIONS: List[Migration] = [
     Migration(30, "0030_response_cache", _migration_0030_response_cache),
     Migration(31, "0031_custom_http_tools", _migration_0031_custom_http_tools),
     Migration(32, "0032_event_triggers", _migration_0032_event_triggers),
+    Migration(33, "0033_background_jobs", _migration_0033_background_jobs),
 ]
 
 

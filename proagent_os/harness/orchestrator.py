@@ -256,6 +256,37 @@ def _json_obj_equal(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     )
 
 
+def _conversation_has_task_user_message(
+    memory: Any, conversation_id: str, task_id: str
+) -> bool:
+    """True when this task already stored its user turn.
+
+    Recovery re-enters a precreated task after a crash. Matching is by
+    ``meta.task_id``, not historical text, so a later task that repeats an
+    earlier request still inserts its own user message. A missing
+    conversation or a read error returns False so the insert still happens.
+    """
+    if not conversation_id or not task_id:
+        return False
+    try:
+        history = memory.history_all(conversation_id)
+    except Exception:
+        return False
+    wanted = str(task_id)
+    for row in history or []:
+        if str(row.get("role") or "") != "user":
+            continue
+        meta = row.get("meta_json")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta) if meta else {}
+            except json.JSONDecodeError:
+                meta = {}
+        if isinstance(meta, dict) and str(meta.get("task_id") or "") == wanted:
+            return True
+    return False
+
+
 def _open_gated_snapshot(pending: Any, checkpoint: Any) -> Optional[Dict[str, Any]]:
     """Gated call when pending and the checkpoint name the same tool and arguments.
 
@@ -971,6 +1002,7 @@ class Orchestrator:
         delegation_depth: int = 0,
         run_budget: Optional[Any] = None,
         bypass_cache: bool = False,
+        skip_duplicate_user_message: bool = False,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
@@ -1030,6 +1062,7 @@ class Orchestrator:
                         root_task_id=root_task_id,
                         delegation_depth=delegation_depth,
                         run_budget=run_budget,
+                        skip_duplicate_user_message=skip_duplicate_user_message,
                     )
                 except TaskCanceledError as exc:
                     canceled_task_id = str(exc.task_id or "") or (
@@ -1108,6 +1141,7 @@ class Orchestrator:
         root_task_id: Optional[str] = None,
         delegation_depth: int = 0,
         run_budget: Optional[Any] = None,
+        skip_duplicate_user_message: bool = False,
     ) -> Dict[str, Any]:
         precreated_id = str(precreated_task_id or "").strip()
         if precreated_id:
@@ -1121,7 +1155,14 @@ class Orchestrator:
                 conversation_id = str(existing.get("conversation_id") or "") or None
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
-        self.memory.add_message(conversation_id, "user", input_text)
+        task_id = precreated_id or new_id("task")
+        if not (
+            skip_duplicate_user_message
+            and _conversation_has_task_user_message(self.memory, conversation_id, task_id)
+        ):
+            self.memory.add_message(
+                conversation_id, "user", input_text, meta={"task_id": task_id}
+            )
         stored_session_id = normalize_session_id(session_id)
         stored_schema = output_schema if isinstance(output_schema, dict) else None
         stored_schema_name = (output_schema_name or "") if stored_schema else ""
@@ -1136,7 +1177,6 @@ class Orchestrator:
             tenant_id, input_text, stored_session_id, prior_block
         )
 
-        task_id = precreated_id or new_id("task")
         _webhook_task_id.set(task_id)
         now = utcnow()
         cancel_token = bind_cancel_scope(tenant_id, task_id)

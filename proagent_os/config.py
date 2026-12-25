@@ -194,6 +194,16 @@ class Settings(BaseSettings):
     # Invalid or empty values fall back to the defaults. See docs/ARCHITECTURE.md.
     bg_max_concurrency: int = 4
     bg_max_queue: int = 64
+    # Opt-in durable recovery for interrupted background tasks after a process
+    # restart. Default false: the in-process queue is unchanged, startup does
+    # not scan leftover ``queued`` / ``running`` rows, and mock CI stays the
+    # same. When true, ``background_jobs`` (migration 0033) records each
+    # background submission and lifespan requeues only work that never started
+    # or never produced durable side-effect evidence. See docs/ARCHITECTURE.md.
+    bg_recovery_enabled: bool = False
+    # Lease TTL for a live background run when recovery is enabled. Default 60s.
+    # A crashed owner's lease is stolen immediately when the pid is gone.
+    bg_recovery_lease_ttl_s: float = 60.0
     # Opt-in background poller for per-tenant cron / interval task schedules.
     # Default false so tests and default runs do not start the loop.
     # See docs/RECIPES.md.
@@ -794,6 +804,29 @@ class Settings(BaseSettings):
     def _coerce_bg_max_queue(cls, value: object) -> object:
         return _coerce_clamped_int(value, default=64, minimum=1, maximum=1000)
 
+    @field_validator("bg_recovery_lease_ttl_s", mode="before")
+    @classmethod
+    def _coerce_bg_recovery_lease_ttl_s(cls, value: object) -> object:
+        if value is None or value == "":
+            return 60.0
+        if isinstance(value, bool):
+            return 60.0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 60.0
+            try:
+                value = float(text)
+            except ValueError:
+                return 60.0
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 60.0
+        if parsed != parsed:
+            return 60.0
+        return parsed if parsed >= 1.0 else 1.0
+
     @field_validator("idempotency_ttl_s", mode="before")
     @classmethod
     def _coerce_idempotency_ttl_s(cls, value: object) -> object:
@@ -995,6 +1028,7 @@ class Settings(BaseSettings):
         "event_triggers_enabled",
         "prometheus_metrics_enabled",
         "admin_ops_enabled",
+        "bg_recovery_enabled",
         mode="before",
     )
     @classmethod

@@ -152,7 +152,7 @@ def test_migration_0032_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 32
+    assert versions[-1] == 33
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=32")["name"]
         == "0032_event_triggers"

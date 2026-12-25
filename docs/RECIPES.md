@@ -414,6 +414,18 @@ and `poll_url`. Poll that URL with the same tenant bearer. Cancel a
 `queued` or `running` background task with
 `POST /api/v1/tasks/{id}/cancel`.
 
+The in-process queue does not survive a restart. Leave
+`PROAGENT_BG_RECOVERY_ENABLED` unset or `false` to keep that historical
+behavior. Set it to `true` before accepting background work if a crash
+must not leave `queued` / `running` tasks stuck: startup requeues work
+that never started, leaves `awaiting_human` alone, and fails closed when
+re-running could duplicate tool side effects or a HITL execute receipt.
+Migration `0033_background_jobs` stores the durable job rows.
+
+```bash
+export PROAGENT_BG_RECOVERY_ENABLED=true
+```
+
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 11. LLM provider fallback chain and circuit breaker
