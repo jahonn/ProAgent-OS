@@ -31,6 +31,8 @@ EVENT_TENANT_APPROVAL_POLICY_UPDATED = "tenant.approval_policy.updated"
 EVENT_TENANT_APPROVAL_POLICY_DELETED = "tenant.approval_policy.deleted"
 EVENT_TENANT_CONTEXT_POLICY_UPDATED = "tenant.context_policy.updated"
 EVENT_TENANT_CONTEXT_POLICY_DELETED = "tenant.context_policy.deleted"
+EVENT_TENANT_MCP_SERVER_UPDATED = "tenant.mcp_server.updated"
+EVENT_TENANT_MCP_SERVER_DELETED = "tenant.mcp_server.deleted"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

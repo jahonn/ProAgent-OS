@@ -67,6 +67,25 @@ class TenantContextPolicyUpdate(BaseModel):
     tokenizer: Literal["auto", "heuristic", "tiktoken"] = "auto"
 
 
+class TenantMcpServerUpdate(BaseModel):
+    """PUT body for ``/api/v1/tenants/{tenant_id}/mcp-servers/{server_name}``.
+
+    Streamable HTTP only. ``auth_env_var`` is an environment variable name,
+    never a bearer token. Extra headers must be non-secret.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    enabled: bool = True
+    tool_prefix: str = ""
+    require_approval: bool = False
+    approval_tools: List[str] = Field(default_factory=list, max_length=64)
+    timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
+    auth_env_var: str = ""
+    headers: Dict[str, str] = Field(default_factory=dict)
+
+
 class ApiKeyRevokeOut(BaseModel):
     tenant_id: str
     revoked: bool = True

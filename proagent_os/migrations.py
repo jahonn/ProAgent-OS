@@ -363,6 +363,38 @@ def _migration_0012_tenant_context_policies(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_CONTEXT_POLICIES_SQL)
 
 
+# Per-tenant Streamable HTTP MCP servers. Empty table means a tenant has no
+# extra MCP tools. ``stdio`` is not a column: tenant rows are HTTP-only so a
+# tenant cannot spawn a host subprocess. ``auth_env_var`` stores an environment
+# variable name, never a bearer token. ``headers_json`` is extra non-secret
+# headers; secret-like values are redacted on read and in audit logs.
+_TENANT_MCP_SERVERS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_mcp_servers (
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    tool_prefix TEXT NOT NULL DEFAULT '',
+    require_approval INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0, 1)),
+    approval_tools_json TEXT NOT NULL DEFAULT '[]',
+    timeout_s REAL NOT NULL DEFAULT 15.0 CHECK (timeout_s >= 1.0 AND timeout_s <= 120.0),
+    auth_env_var TEXT NOT NULL DEFAULT '',
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, name),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_mcp_servers_tenant
+    ON tenant_mcp_servers(tenant_id, name);
+"""
+
+
+def _migration_0013_tenant_mcp_servers(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_MCP_SERVERS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -376,6 +408,7 @@ MIGRATIONS: List[Migration] = [
     Migration(10, "0010_hitl_run_leases", _migration_0010_hitl_run_leases),
     Migration(11, "0011_task_audit_log", _migration_0011_task_audit_log),
     Migration(12, "0012_tenant_context_policies", _migration_0012_tenant_context_policies),
+    Migration(13, "0013_tenant_mcp_servers", _migration_0013_tenant_mcp_servers),
 ]
 
 

@@ -255,7 +255,7 @@ selected by rewriting `pending_action`.
 | Stub now | Planned |
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
-| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`) with per-tenant `merge` / `replace` overrides; per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`) | Per-tenant MCP sessions |
+| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`) with per-tenant `merge` / `replace` overrides; per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`); per-tenant Streamable HTTP MCP servers and isolated sessions | Generated Pydantic models per tool |
 | Opt-in OpenAI **strict** structured-outputs mode (`PROAGENT_LLM_STRICT_TOOLS`) with schema normalize, incompatible-tool fallback, optional-null strip, and `PROAGENT_TOOL_VALIDATE_ARGS` | Generated Pydantic models per tool |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt; run-scoped approval (`scope: "once" \| "run"`) for later calls to the same gated tool in the same task | Session-wide grants that outlive one task |
@@ -316,20 +316,56 @@ A specialist only sees the tool when its agent `tools:` list includes the regist
 
 `tools/call` observations are `{text, content}` from MCP text blocks, capped. Non-text blocks are omitted (`omitted: true`). `isError: true` is `ok: false`. Remote tools stay ungated unless `require_approval`, `approval_tools`, or `PROAGENT_TOOL_APPROVAL_REQUIRED` marks them. A gated MCP tool uses the same pause → approve → one `invoke` path as `request_run_approval`. Schema-invalid arguments are an observation and do not pause.
 
-Sessions are process-wide. Every tenant whose agent lists the tool shares that subprocess or HTTP session. The child inherits the API process environment. Shut down stops the processes and sends a best-effort HTTP `DELETE` when a session id was negotiated (`registry.close()` from the API lifespan, the worker, and `reset_services`). There is no `tools/listChanged` refresh. An HTTP `404` on a sessioned call is treated as session expiry and re-initialized once.
+Global MCP sessions are process-wide. Every tenant whose agent lists the tool shares that subprocess or HTTP session. The child inherits the API process environment. Shut down stops the processes and sends a best-effort HTTP `DELETE` when a session id was negotiated (`registry.close()` from the API lifespan, the worker, and `reset_services`). Tenant-configured servers use a separate per-`(tenant_id, server_name)` session cache that is closed on config update, delete, and process shutdown. There is no `tools/listChanged` refresh. An HTTP `404` on a sessioned call is treated as session expiry and re-initialized once.
 
 Stdio wire protocol is newline-delimited JSON-RPC, `initialize` protocol version `2024-11-05`. Server stderr is discarded.
 
 Streamable HTTP follows MCP `2025-11-25` (and `2026-07-28` request headers). Each JSON-RPC message is an HTTP POST with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. After `initialize`, requests send `MCP-Protocol-Version` with the negotiated version, `Mcp-Method`, and `Mcp-Name` on `tools/call`. A `2025-11-25` server may return `MCP-Session-Id`; later requests echo it. The POST response may be `application/json` or `text/event-stream`. SSE parsing joins multi-line `data:` fields, ignores comments, and waits for the JSON-RPC response whose `id` matches. Legacy HTTP+SSE (`GET` stream plus a separate POST endpoint) is not implemented.
 
+## Per-tenant MCP servers
+
+Independent of `PROAGENT_MCP_ENABLED`, a tenant may store Streamable HTTP MCP
+servers with `PUT /api/v1/tenants/{tenant_id}/mcp-servers/{server_name}`.
+`GET .../mcp-servers` lists them. `DELETE .../mcp-servers/{server_name}`
+removes one row and returns 404 when it is missing. Reads require
+`tenant.policy.read`; writes require `tenant.policy.write`. `tenant_readonly`
+may GET and cannot PUT/DELETE. A non-admin key that names another tenant
+receives 404.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `url` | required | Streamable HTTP `http`/`https` endpoint. `stdio` is rejected. SSRF checks run on save and again at connect/request time |
+| `enabled` | `true` | Disabled rows are stored and skipped at discovery |
+| `tool_prefix` | empty | Empty uses `mcp_<name>_`, matching global MCP naming |
+| `require_approval` | `false` | Pause every tool from this server |
+| `approval_tools` | `[]` | Remote tool names that pause |
+| `timeout_s` | `15` | JSON-RPC timeout, bounded `1.0..120.0` |
+| `auth_env_var` | empty | Optional env var name `^[A-Z][A-Z0-9_]{0,63}$`. The value is sent as `Authorization: Bearer <val>` at runtime and is never stored or returned |
+| `headers` | `{}` | Extra non-secret headers. `host`, `content-length`, and `transfer-encoding` are rejected. Secret-like values are redacted on read and in audit logs |
+
+`PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS` defaults to **false**. Loopback,
+private, link-local, and metadata URLs (`127.0.0.1`, `169.254.169.254`) are
+HTTP 422 on PUT unless that operator flag is true. Tenants cannot set the
+flag themselves.
+
+A run overlays that tenant's enabled MCP tools on the shared registry
+without mutating it. Tenant A cannot list or invoke Tenant B's tools.
+Discovered tenant MCP names are allowed for specialists even when the agent
+YAML omits them. HITL gating, `Tool.preview()`, timeouts, rate limits, and
+`POST .../resume` use the same overlay. No rows means no network. One
+unreachable server is logged and skipped.
+
+PUT/DELETE write `tenant.mcp_server.updated` / `tenant.mcp_server.deleted`
+to `task_audit_events` without raw secrets.
+
 | Shipped | Not in this cut |
 | --- | --- |
-| Stdio and Streamable HTTP clients, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config, `PROAGENT_TOOL_APPROVAL_REQUIRED`, or a tenant approval-policy override, HTTP SSRF defaults | Legacy HTTP+SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes |
+| Stdio and Streamable HTTP clients, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config, `PROAGENT_TOOL_APPROVAL_REQUIRED`, or a tenant approval-policy override, HTTP SSRF defaults, per-tenant Streamable HTTP servers and isolated sessions | Legacy HTTP+SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh |
 
 `tests/fixtures/mcp_fake_server.py` is a local stdio stub for pytest. Streamable HTTP tests use `httpx.MockTransport`. Neither is a product server.
 
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,strict_schema,builtins,mcp_client,approval,timeout,rate_limit}.py`
+- Code: `proagent_os/professional/tools/{base,validation,strict_schema,builtins,mcp_client,tenant_mcp,approval,timeout,rate_limit}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)

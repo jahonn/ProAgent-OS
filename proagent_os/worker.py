@@ -30,6 +30,12 @@ def main() -> None:
                 get_services().tools.close()
             except Exception:
                 logging.getLogger("proagent.worker").exception("tool registry close failed")
+            try:
+                from proagent_os.professional.tools.tenant_mcp import close_tenant_mcp_manager
+
+                close_tenant_mcp_manager()
+            except Exception:
+                logging.getLogger("proagent.worker").exception("tenant MCP session close failed")
         shutdown_observability()
 
 

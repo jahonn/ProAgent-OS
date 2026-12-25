@@ -11,6 +11,8 @@ from proagent_os.harness.audit import (
     EVENT_TENANT_APPROVAL_POLICY_UPDATED,
     EVENT_TENANT_CONTEXT_POLICY_DELETED,
     EVENT_TENANT_CONTEXT_POLICY_UPDATED,
+    EVENT_TENANT_MCP_SERVER_DELETED,
+    EVENT_TENANT_MCP_SERVER_UPDATED,
     clamp_audit_limit,
     list_tenant_audit_events,
     record_principal_audit_event,
@@ -28,6 +30,7 @@ from proagent_os.models.schemas import (
     TenantApprovalPolicyUpdate,
     TenantContextPolicyUpdate,
     TenantCreate,
+    TenantMcpServerUpdate,
     TenantOut,
     TenantRoleUpdate,
     TenantUpdate,
@@ -41,6 +44,14 @@ from proagent_os.professional.tools.approval import (
     patterns_from_policy,
     resolve_tool_approval_policy,
     upsert_tenant_approval_policy,
+)
+from proagent_os.professional.tools.tenant_mcp import (
+    TenantMcpError,
+    audit_details_for_server,
+    delete_tenant_mcp_server,
+    get_tenant_mcp_server,
+    list_tenant_mcp_servers,
+    upsert_tenant_mcp_server,
 )
 from proagent_os.rbac import Permission, Role, load_role_overrides, set_tenant_role
 
@@ -369,6 +380,93 @@ def delete_tenant_context_policy_route(tenant_id: str, tenant: TenantDep) -> dic
         },
     )
     return _context_policy_payload(tenant_id)
+
+
+@router.get("/{tenant_id}/mcp-servers")
+def list_tenant_mcp_servers_route(tenant_id: str, tenant: TenantDep) -> dict:
+    """Return this tenant's MCP servers. Secrets and env values are omitted."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_READ)
+    try:
+        servers = list_tenant_mcp_servers(tenant_id)
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    return {"tenant_id": tenant_id, "servers": servers}
+
+
+@router.put("/{tenant_id}/mcp-servers/{server_name}")
+def put_tenant_mcp_server_route(
+    tenant_id: str, server_name: str, body: TenantMcpServerUpdate, tenant: TenantDep
+) -> dict:
+    """Create or replace one Streamable HTTP MCP server for this tenant."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    actor = _audit_actor(tenant)
+    try:
+        stored = upsert_tenant_mcp_server(
+            tenant_id,
+            server_name,
+            url=body.url,
+            enabled=body.enabled,
+            tool_prefix=body.tool_prefix,
+            require_approval=body.require_approval,
+            approval_tools=body.approval_tools,
+            timeout_s=body.timeout_s,
+            auth_env_var=body.auth_env_var,
+            headers=body.headers,
+            updated_by=actor,
+        )
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    except TenantMcpError as exc:
+        raise HTTPException(422, str(exc)) from None
+    logger.info(
+        "tenant_mcp_server_updated tenant_id=%s actor=%s name=%s enabled=%s",
+        tenant_id,
+        actor,
+        stored.get("name"),
+        stored.get("enabled"),
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_MCP_SERVER_UPDATED,
+        tenant_id=tenant_id,
+        details=audit_details_for_server(stored),
+    )
+    return stored
+
+
+@router.delete("/{tenant_id}/mcp-servers/{server_name}")
+def delete_tenant_mcp_server_route(
+    tenant_id: str, server_name: str, tenant: TenantDep
+) -> dict:
+    """Remove one tenant MCP server. Missing rows return 404."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    actor = _audit_actor(tenant)
+    previous = None
+    try:
+        previous = get_tenant_mcp_server(tenant_id, server_name)
+        deleted = delete_tenant_mcp_server(tenant_id, server_name)
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    except TenantMcpError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not deleted or previous is None:
+        raise HTTPException(404, "mcp server not found")
+    logger.info(
+        "tenant_mcp_server_deleted tenant_id=%s actor=%s name=%s",
+        tenant_id,
+        actor,
+        server_name,
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_MCP_SERVER_DELETED,
+        tenant_id=tenant_id,
+        details=audit_details_for_server(previous),
+    )
+    return {"tenant_id": tenant_id, "name": server_name, "deleted": True}
 
 
 @router.get("/{tenant_id}/audit")
