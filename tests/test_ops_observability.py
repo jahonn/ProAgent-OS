@@ -425,6 +425,66 @@ def test_hot_backup_integrity_list_and_checkpoint(
     assert bad_mode.status_code == 400
 
 
+def test_backup_rejects_live_database_destination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = Path(get_db().path)
+    _enable(
+        monkeypatch,
+        PROAGENT_ADMIN_OPS_ENABLED="true",
+        PROAGENT_BACKUP_DIR=str(db_path.parent),
+    )
+    client = _client()
+    before = db_path.read_bytes()
+    resp = client.post(
+        "/api/v1/admin/ops/db/backup",
+        headers=ADMIN,
+        json={"filename": db_path.name},
+    )
+    assert resp.status_code == 400, resp.text
+    assert db_path.read_bytes() == before
+    listed = client.get("/api/v1/admin/ops/db/backups", headers=ADMIN)
+    assert listed.status_code == 200, listed.text
+    names = {item["filename"] for item in listed.json()["backups"]}
+    assert db_path.name not in names
+
+
+def test_concurrent_backups_same_filename(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    backup_dir = tmp_path / "concurrent-backups"
+    _enable(
+        monkeypatch,
+        PROAGENT_ADMIN_OPS_ENABLED="true",
+        PROAGENT_BACKUP_DIR=str(backup_dir),
+    )
+    client = _client()
+
+    def _once() -> int:
+        resp = client.post(
+            "/api/v1/admin/ops/db/backup",
+            headers=ADMIN,
+            json={"filename": "shared.db"},
+        )
+        return resp.status_code
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codes = list(pool.map(lambda _: _once(), range(4)))
+    assert codes == [200, 200, 200, 200]
+    backup_path = backup_dir / "shared.db"
+    assert backup_path.is_file()
+    leftovers = [path.name for path in backup_dir.iterdir() if path.name.endswith(".tmp")]
+    assert leftovers == []
+    conn = sqlite3.connect(str(backup_path))
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        assert row is not None and row[0] == "ok"
+    finally:
+        conn.close()
+
+
 def test_backup_rejects_memory_database(monkeypatch: pytest.MonkeyPatch) -> None:
     _enable(monkeypatch, PROAGENT_ADMIN_OPS_ENABLED="true")
     client = _client()

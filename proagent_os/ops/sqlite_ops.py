@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -79,6 +80,29 @@ def _safe_destination(filename: str) -> Path:
     return destination
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        if left.exists() and right.exists():
+            return os.path.samefile(left, right)
+    except OSError:
+        pass
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
+
+
+def _reject_live_database_destination(destination: Path, source_path: Path) -> None:
+    live = Path(source_path)
+    candidates = [live]
+    live_text = str(live)
+    candidates.append(Path(live_text + "-wal"))
+    candidates.append(Path(live_text + "-shm"))
+    for candidate in candidates:
+        if _same_file(destination, candidate):
+            raise OpsError("backup destination must not be the live database")
+
+
 def hot_backup(filename: Optional[str] = None) -> Dict[str, Any]:
     """Copy the live SQLite file with ``Connection.backup()``.
 
@@ -101,7 +125,8 @@ def hot_backup(filename: Optional[str] = None) -> Dict[str, Any]:
         chosen = validate_backup_filename(chosen)
 
     destination = _safe_destination(chosen)
-    tmp_path = destination.with_name(destination.name + ".tmp")
+    _reject_live_database_destination(destination, source_path)
+    tmp_path = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp_path.resolve().relative_to(resolve_backup_dir())
     except ValueError as exc:
@@ -123,7 +148,13 @@ def hot_backup(filename: Optional[str] = None) -> Dict[str, Any]:
         dst.close()
         src.close()
 
-    os.replace(str(tmp_path), str(destination))
+    try:
+        _reject_live_database_destination(destination, source_path)
+        os.replace(str(tmp_path), str(destination))
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
     duration_ms = round((time.perf_counter() - started) * 1000, 3)
     size_bytes = destination.stat().st_size
     return {
@@ -157,11 +188,14 @@ def wal_checkpoint(mode: str = "PASSIVE") -> Dict[str, Any]:
 
 def list_backups() -> List[Dict[str, Any]]:
     backup_dir = resolve_backup_dir()
+    live = Path(get_db().path)
     items: List[Dict[str, Any]] = []
     for path in sorted(backup_dir.glob("*.db")):
         if not path.is_file():
             continue
         resolved = path.resolve()
+        if _same_file(resolved, live):
+            continue
         try:
             resolved.relative_to(backup_dir)
         except ValueError:
