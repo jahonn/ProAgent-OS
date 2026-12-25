@@ -228,6 +228,11 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
 
     ``PROAGENT_TOOL_RATE_LIMITS`` (default empty) is copied onto the
     registry. Empty plus ``Tool.rate_limit is None`` leaves invoke unlimited.
+
+    ``PROAGENT_LLM_STRICT_TOOLS`` (default false) rewrites compatible
+    OpenAI tool exports with ``strict: true``. ``PROAGENT_TOOL_VALIDATE_ARGS``
+    (default false) runs the extra pre-invocation argument check; enabling
+    strict tools also turns that check on.
     """
     from proagent_os.config import get_settings
     from proagent_os.professional.tools.rate_limit import parse_tool_rate_limits
@@ -241,6 +246,8 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
         default_timeout_s=settings.tool_timeout_s,
         timeout_overrides=parse_tool_timeouts(settings.tool_timeouts),
         rate_limit_policy=parse_tool_rate_limits(settings.tool_rate_limits),
+        llm_strict_tools=bool(settings.llm_strict_tools),
+        tool_validate_args=bool(settings.tool_validate_args),
     )
     for tool in (
         HttpFetchTool(),

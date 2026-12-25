@@ -101,7 +101,7 @@ ProAgent OS is a runnable product harness: private KB, proactive human-in-the-lo
 
 ## Architecture
 
-Harness loop phases, industry mapping, task-run HITL mid-loop resume, session/context compaction stub, tool schema hardening, plan-and-replan outer loop stub, and stub vs planned eval hooks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (`LoopPhase` / `tool_trajectory` / `hitl` / `compaction` / `replan` in `proagent_os/harness/`). Golden-task / ordered-subset trajectory CI stub: [docs/EVAL.md](docs/EVAL.md). Conversation compaction knobs: [docs/MEMORY.md](docs/MEMORY.md). Tool JSON-schema validation and the opt-in MCP client (`PROAGENT_MCP_ENABLED`, default off; stdio and Streamable HTTP): [docs/TOOLS.md](docs/TOOLS.md).
+Harness loop phases, industry mapping, task-run HITL mid-loop resume, session/context compaction stub, tool schema hardening, opt-in OpenAI `strict: true` tool schemas, plan-and-replan outer loop stub, and stub vs planned eval hooks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (`LoopPhase` / `tool_trajectory` / `hitl` / `compaction` / `replan` in `proagent_os/harness/`). Golden-task / ordered-subset trajectory CI stub: [docs/EVAL.md](docs/EVAL.md). Conversation compaction knobs: [docs/MEMORY.md](docs/MEMORY.md). Tool JSON-schema validation, opt-in strict tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default off), and the opt-in MCP client (`PROAGENT_MCP_ENABLED`, default off; stdio and Streamable HTTP): [docs/TOOLS.md](docs/TOOLS.md).
 
 Planner and aggregator stay text-only. Specialists call tools natively, for up to `PROAGENT_MAX_TOOL_ROUNDS` rounds (JSON-in-content is still accepted). Opt-in boundary-aware context compaction (`PROAGENT_CONTEXT_COMPACT_MAX_CHARS`, default `0` = off) can prune old bulky tool results and fold older tool-call groups while keeping `assistant`/`tool` pairing intact.
 
@@ -196,12 +196,14 @@ docker compose up --build
 | `PROAGENT_LLM_BASE_URL` | `https://api.openai.com/v1` | Compatible `/v1` base |
 | `PROAGENT_LLM_API_KEY` | empty | Bearer token; empty → mock fallback |
 | `PROAGENT_LLM_MODEL` | `gpt-4o-mini` | Model id |
+| `PROAGENT_LLM_STRICT_TOOLS` | `false` | Opt-in OpenAI `strict: true` on compatible function tools ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MAX_TOOL_ROUNDS` | `8` | Max tool rounds per specialist |
 | `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` | `0` | Opt-in specialist-loop context budget. `0` disables compaction ([ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
 | `PROAGENT_CONTEXT_COMPACT_KEEP_RECENT_GROUPS` | `4` | Recent atomic tool-call groups kept verbatim when compaction is on |
 | `PROAGENT_CONTEXT_COMPACT_MAX_TOOL_RESULT_CHARS` | `2000` | Old tool results longer than this are pruned to stubs |
 | `PROAGENT_CONTEXT_COMPACT_PREVIEW_CHARS` | `240` | Head/tail preview length on pruned tool-result stubs |
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate tool args against JSON schema before execute ([TOOLS.md](docs/TOOLS.md)) |
+| `PROAGENT_TOOL_VALIDATE_ARGS` | `false` | Opt-in pre-invocation argument check. Also on when `PROAGENT_LLM_STRICT_TOOLS=true` ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `ToolRegistry.invoke` bound in seconds. `0` disables. Clamped to `300` ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-tool timeout overrides (JSON object or `name=seconds`) |
 | `PROAGENT_TOOL_RATE_LIMITS` | empty | Opt-in per-tool, per-tenant rate limits. JSON object or `pattern=max_calls/window_s`. Empty leaves invoke unlimited ([TOOLS.md](docs/TOOLS.md)) |

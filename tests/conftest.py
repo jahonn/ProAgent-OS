@@ -19,6 +19,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_OIDC_AUDIENCE", "")
     monkeypatch.setenv("PROAGENT_OIDC_CLIENT_ID", "")
     monkeypatch.setenv("PROAGENT_LLM_PROVIDER", "mock")
+    # Strict OpenAI tool schemas and the extra arg check stay off so mock CI
+    # and existing tool-export assertions keep the historical wire format.
+    monkeypatch.setenv("PROAGENT_LLM_STRICT_TOOLS", "false")
+    monkeypatch.setenv("PROAGENT_TOOL_VALIDATE_ARGS", "false")
     # Default trajectory matcher: judge tests opt into llm explicitly.
     monkeypatch.setenv("PROAGENT_EVAL_JUDGE", "ordered_subset")
     # Default executor is noop: CI stays offline and approval still records execution.

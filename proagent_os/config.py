@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
+    # Opt-in OpenAI structured tool schemas (``strict: true`` on function
+    # tools). Default false so mock and third-party OpenAI-compatible
+    # endpoints keep the historical wire format. Compatible tools are
+    # rewritten by ``to_strict_openai_tool``; free-form / MCP maps fall
+    # back to non-strict for that tool only. See docs/TOOLS.md.
+    llm_strict_tools: bool = False
     host: str = "0.0.0.0"
     port: int = 8080
     skills_dirs: str = "./skills,./verticals/example/skills,./verticals/support_desk/skills,./verticals/ops_incident/skills"
@@ -42,6 +48,12 @@ class Settings(BaseSettings):
     # does not execute; the specialist sees a structured observation.
     # See docs/TOOLS.md.
     tool_schema_strict: bool = True
+    # Opt-in pre-invocation argument check + optional-null stripping
+    # (``prepare_tool_arguments``). Default false. When
+    # ``PROAGENT_LLM_STRICT_TOOLS`` is true, invoke also runs this path so
+    # strict-mode ``null`` optionals become handler defaults. Failures
+    # return ``invalid_arguments: ...`` and do not execute. See docs/TOOLS.md.
+    tool_validate_args: bool = False
     # Opt-in HITL gate for registered tools. Empty (default) changes nothing:
     # only tools that already set requires_human_approval pause the run.
     # Comma-separated registered names, ``*`` for every registered tool, or a
