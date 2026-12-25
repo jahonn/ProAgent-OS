@@ -13,15 +13,22 @@ from proagent_os.harness.hitl import (
     RECEIPT_FAILED,
     RECEIPT_STARTED,
     RECEIPT_SUCCEEDED,
+    REQUEST_RUN_APPROVAL_TOOL,
     HitlExecuteBlocked,
     HitlLease,
     RunPaused,
     TaskHitlService,
+    approved_tools_from_checkpoint,
     build_gated_pending_action,
     checkpoint_is_resumable,
+    checkpoint_with_approved_tools,
+    grant_run_approval,
     hold_hitl_lease_async,
+    leftover_checkpoint_after_run,
+    normalize_approval_scope,
     parse_gated_tool_call,
     require_hitl_lease,
+    run_grant_covers,
 )
 from proagent_os.harness.context_compaction import (
     compact_llm_messages,
@@ -350,6 +357,7 @@ class Orchestrator:
         step_results: List[Dict[str, Any]],
         trace: List[Dict[str, Any]],
         paused: RunPaused,
+        approved_tools: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Persist checkpoint + pause. HITL short-circuits replan."""
         partial = ""
@@ -357,6 +365,9 @@ class Orchestrator:
             partial = json.dumps(step_results, ensure_ascii=False, default=str)[:4000]
         pending_snapshot = paused.pending_action if isinstance(paused.pending_action, dict) else {}
         gated_arguments = pending_snapshot.get("arguments")
+        if approved_tools is None:
+            existing = hitl.get_task(tenant_id, task_id) or {}
+            approved_tools = approved_tools_from_checkpoint(existing.get("hitl_checkpoint"))
         checkpoint = {
             "v": CHECKPOINT_VERSION,
             "conversation_id": conversation_id,
@@ -373,6 +384,7 @@ class Orchestrator:
         if isinstance(gated_arguments, dict):
             # Same snapshot approve will re-check before ToolRegistry.invoke.
             checkpoint["gated_arguments"] = gated_arguments
+        checkpoint = checkpoint_with_approved_tools(checkpoint, approved_tools)
         self.db.update(
             "tasks",
             {
@@ -427,6 +439,7 @@ class Orchestrator:
         actor: str = "",
         note: str = "",
         reexecute: bool = False,
+        scope: str = "once",
     ) -> Dict[str, Any]:
         """Approve a paused task; continue mid-loop when checkpoint + flag allow.
 
@@ -438,6 +451,11 @@ class Orchestrator:
         It does not run a ``succeeded`` receipt again. A task stuck in
         ``running`` after a finished receipt is recovered on this same call:
         the stored observation is re-injected and the gated tool is not invoked.
+
+        ``scope`` defaults to ``once``. ``run`` grants the paused gated tool
+        name for later calls in this same task. ``request_run_approval`` is
+        never granted. Recovery of a ``running`` task keeps grants already
+        stored on the checkpoint and does not add a new grant from this call.
         """
         token = bind_tenant(tenant_id)
         try:
@@ -452,6 +470,7 @@ class Orchestrator:
                     actor=actor,
                     note=note,
                     reexecute=reexecute,
+                    scope=scope,
                     lease=lease,
                 )
         finally:
@@ -465,6 +484,7 @@ class Orchestrator:
         actor: str = "",
         note: str = "",
         reexecute: bool = False,
+        scope: str = "once",
         lease: Optional[HitlLease] = None,
     ) -> Dict[str, Any]:
         hitl = TaskHitlService()
@@ -511,6 +531,23 @@ class Orchestrator:
         pending = row.get("pending_action") or {}
         if not isinstance(pending, dict):
             pending = {}
+        approval_scope = normalize_approval_scope(scope)
+        approved_tools = approved_tools_from_checkpoint(checkpoint)
+        if not recovering:
+            # Persist grants before invoke so a crash mid-continue still
+            # carries them, and a later pause on a different tool keeps them.
+            approved_tools = grant_run_approval(
+                approved_tools,
+                pending=pending,
+                checkpoint=checkpoint,
+                scope=approval_scope,
+            )
+            checkpoint = hitl.store_approved_tools(
+                tenant_id,
+                task_id,
+                approved_tools,
+                checkpoint=checkpoint,
+            )
         trace = list(row.get("trace") or [])
         decision_note = (note or "").strip() or "approved"
         paused_idx = int(checkpoint.get("paused_step_index") or 0)
@@ -586,6 +623,8 @@ class Orchestrator:
                 gated_tool_executed=bool(gated.get("executed")),
                 skip_reason=gated.get("skip_reason") or "",
                 hitl_receipt=gated.get("receipt") or "",
+                approval_scope=approval_scope,
+                hitl_approved_tools=list(approved_tools),
             )
         )
 
@@ -607,6 +646,7 @@ class Orchestrator:
                 hitl_seed_tool_name=gated.get("seed_tool_name") or "",
                 hitl_seed_tool_call_id=gated.get("seed_tool_call_id") or "",
                 hitl_seed_arguments=gated.get("seed_arguments"),
+                approved_tools=approved_tools,
             )
             step_results.append(
                 {
@@ -634,6 +674,7 @@ class Orchestrator:
                     trace,
                     prior_context=prior_block,
                     step_index=step_index,
+                    approved_tools=approved_tools,
                 )
                 step_results.append({"agent": agent_id, "goal": goal, "result": step_out})
         except RunPaused as paused:
@@ -650,6 +691,7 @@ class Orchestrator:
                 step_results=step_results,
                 trace=trace,
                 paused=paused,
+                approved_tools=approved_tools,
             )
 
         final = await self._aggregate(input_text, step_results, brand_block, trace)
@@ -663,7 +705,9 @@ class Orchestrator:
                 "result": final,
                 "plan_json": dumps(plan),
                 "trace_json": dumps(trace),
-                "hitl_checkpoint_json": dumps({}),
+                "hitl_checkpoint_json": dumps(
+                    leftover_checkpoint_after_run(approved_tools)
+                ),
                 "updated_at": now,
             },
             "id=?",
@@ -1404,6 +1448,7 @@ class Orchestrator:
         hitl_seed_tool_name: str = "",
         hitl_seed_tool_call_id: str = "",
         hitl_seed_arguments: Optional[Dict[str, Any]] = None,
+        approved_tools: Optional[List[str]] = None,
     ) -> str:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
@@ -1507,10 +1552,19 @@ class Orchestrator:
                 allowed = self._tool_allowed_for_agent(agent_id, tc.name)
                 t0 = time.perf_counter()
                 tool_obj = self.tools.get(tc.name)
+                granted = approved_tools or []
+                bypass_run_grant = (
+                    allowed
+                    and tool_obj is not None
+                    and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+                    and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
+                    and run_grant_covers(tool_obj.name, granted)
+                )
                 if (
                     allowed
                     and tool_obj is not None
                     and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+                    and not bypass_run_grant
                 ):
                     args = tc.arguments if isinstance(tc.arguments, dict) else {}
                     # Schema-harden before pause so bad args never become pending_action.
@@ -1599,24 +1653,25 @@ class Orchestrator:
                         name=tc.name,
                     )
                 )
-                trace.append(
-                    event(
-                        LoopPhase.TOOL,
-                        agent=agent_id,
-                        round=round_i,
-                        id=tc.id,
-                        name=tc.name,
-                        args_summary=_args_summary(tc.arguments or {}),
-                        ok=ok,
-                        error=error,
-                        latency_ms=latency_ms,
-                        schema_validation_failed=schema_failed,
-                        tool_rate_limited=(
-                            isinstance(output, dict) and output.get("error") == "tool_rate_limited"
-                        ),
-                        output_preview=_args_summary({"output": output}, limit=400) if ok else None,
-                    )
+                tool_event = event(
+                    LoopPhase.TOOL,
+                    agent=agent_id,
+                    round=round_i,
+                    id=tc.id,
+                    name=tc.name,
+                    args_summary=_args_summary(tc.arguments or {}),
+                    ok=ok,
+                    error=error,
+                    latency_ms=latency_ms,
+                    schema_validation_failed=schema_failed,
+                    tool_rate_limited=(
+                        isinstance(output, dict) and output.get("error") == "tool_rate_limited"
+                    ),
+                    output_preview=_args_summary({"output": output}, limit=400) if ok else None,
                 )
+                if bypass_run_grant:
+                    tool_event["approval_bypassed"] = "run_grant"
+                trace.append(tool_event)
         else:
             # Max rounds exhausted — ask once more without tools for a final answer
             final_messages = messages + [

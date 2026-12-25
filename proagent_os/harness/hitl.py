@@ -57,6 +57,12 @@ returns HTTP 409. After ``expires_at``, another worker may take over with
 ``fence_token + 1``. Renew, release, and final task writes match
 ``(owner_id, fence_token)`` so a stalled worker cannot clobber the newer one.
 See :mod:`proagent_os.harness.hitl_leases`.
+
+Resume ``scope`` defaults to ``once`` (this invocation only). ``run`` stores
+the paused gated tool name on ``hitl_checkpoint_json`` as ``approved_tools``
+so later calls to that same tool in this task skip a second pause. Grants
+are task-scoped. ``request_run_approval`` is never granted. Manual pauses
+ignore ``run``.
 """
 
 from __future__ import annotations
@@ -103,6 +109,14 @@ CHECKPOINT_VERSION = 1
 GATED_TOOL_KIND = "gated_tool"
 GATED_PENDING_VERSION = 1
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+# Builtin checkpoint tool. A run-scoped grant never covers this name, even
+# when resume is called with ``scope="run"``.
+REQUEST_RUN_APPROVAL_TOOL = "request_run_approval"
+APPROVAL_SCOPE_ONCE = "once"
+APPROVAL_SCOPE_RUN = "run"
+APPROVAL_SCOPES = frozenset({APPROVAL_SCOPE_ONCE, APPROVAL_SCOPE_RUN})
+_MAX_APPROVED_TOOLS = 64
 
 _MAX_REASON_LEN = 2000
 _MAX_PAYLOAD_CHARS = 16_000
@@ -209,6 +223,114 @@ def sanitize_checkpoint(raw: Any) -> Dict[str, Any]:
         return {"v": CHECKPOINT_VERSION, "_truncated": True}
     parsed = json.loads(encoded)
     return parsed if isinstance(parsed, dict) else {}
+
+
+def normalize_approval_scope(raw: Any) -> str:
+    """Return ``once`` or ``run``. Unknown values fall back to ``once``."""
+    if isinstance(raw, str) and raw in APPROVAL_SCOPES:
+        return raw
+    return APPROVAL_SCOPE_ONCE
+
+
+def normalize_approved_tools(raw: Any) -> List[str]:
+    """Deduplicated, sorted tool names granted for this run.
+
+    ``request_run_approval`` is never kept. Invalid names are dropped.
+    """
+    if not isinstance(raw, list):
+        return []
+    names: List[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if _TOOL_NAME_RE.match(name) is None:
+            continue
+        if name == REQUEST_RUN_APPROVAL_TOOL:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+        if len(names) >= _MAX_APPROVED_TOOLS:
+            break
+    names.sort()
+    return names
+
+
+def approved_tools_from_checkpoint(checkpoint: Any) -> List[str]:
+    """Read run-scoped grants from ``hitl_checkpoint_json``."""
+    if not isinstance(checkpoint, dict):
+        return []
+    return normalize_approved_tools(checkpoint.get("approved_tools"))
+
+
+def public_approved_tools(checkpoint: Any) -> List[str]:
+    """Safe GET summary: tool names only, never arguments or secrets."""
+    return approved_tools_from_checkpoint(checkpoint)
+
+
+def grant_run_approval(
+    existing: Any,
+    *,
+    pending: Any,
+    checkpoint: Any,
+    scope: str,
+) -> List[str]:
+    """Add this pause's gated tool when the reviewer chose ``scope="run"``.
+
+    Manual pauses (no gated snapshot) ignore ``scope="run"``. The grant is
+    the exact ``pending_action.tool`` name, and only when it matches the
+    checkpoint. ``request_run_approval`` is never added.
+    """
+    approved = normalize_approved_tools(existing)
+    if normalize_approval_scope(scope) != APPROVAL_SCOPE_RUN:
+        return approved
+    parsed = parse_gated_tool_call(pending)
+    if parsed is None:
+        return approved
+    tool = parsed["tool"]
+    if tool == REQUEST_RUN_APPROVAL_TOOL:
+        return approved
+    if isinstance(checkpoint, dict):
+        ckpt_tool = checkpoint.get("tool_name")
+        if isinstance(ckpt_tool, str) and ckpt_tool and ckpt_tool != tool:
+            return approved
+    if tool not in approved:
+        approved.append(tool)
+        approved.sort()
+    return approved
+
+
+def checkpoint_with_approved_tools(
+    checkpoint: Any, approved_tools: Any
+) -> Dict[str, Any]:
+    """Copy a checkpoint and store normalized ``approved_tools`` when non-empty."""
+    ckpt = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+    tools = normalize_approved_tools(approved_tools)
+    if tools:
+        ckpt["approved_tools"] = tools
+    else:
+        ckpt.pop("approved_tools", None)
+    return ckpt
+
+
+def leftover_checkpoint_after_run(approved_tools: Any) -> Dict[str, Any]:
+    """Checkpoint remnant after complete: grants only, not resumable."""
+    tools = normalize_approved_tools(approved_tools)
+    if not tools:
+        return {}
+    return {"approved_tools": tools}
+
+
+def run_grant_covers(tool_name: str, approved_tools: Any) -> bool:
+    """True when a later call to ``tool_name`` may skip the HITL pause."""
+    if not isinstance(tool_name, str) or not tool_name:
+        return False
+    if tool_name == REQUEST_RUN_APPROVAL_TOOL:
+        return False
+    return tool_name in normalize_approved_tools(approved_tools)
 
 
 class HitlExecuteBlocked(Exception):
@@ -587,7 +709,11 @@ class TaskHitlService:
         }
         if not reopen:
             # Clear checkpoint once the stub path finishes.
-            fields["hitl_checkpoint_json"] = dumps({})
+            fields["hitl_checkpoint_json"] = dumps(
+                leftover_checkpoint_after_run(
+                    approved_tools_from_checkpoint(row.get("hitl_checkpoint"))
+                )
+            )
         self.db.update(
             "tasks",
             fields,
@@ -602,6 +728,26 @@ class TaskHitlService:
             reopen,
         )
         return self._require(tenant_id, task_id)
+
+    def store_approved_tools(
+        self,
+        tenant_id: str,
+        task_id: str,
+        approved_tools: Any,
+        *,
+        checkpoint: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Persist run-scoped grants on the open checkpoint. Does not invoke."""
+        row = self._require(tenant_id, task_id)
+        base = checkpoint if isinstance(checkpoint, dict) else (row.get("hitl_checkpoint") or {})
+        ckpt = sanitize_checkpoint(checkpoint_with_approved_tools(base, approved_tools))
+        self.db.update(
+            "tasks",
+            {"hitl_checkpoint_json": dumps(ckpt), "updated_at": utcnow()},
+            "id=? AND tenant_id=?",
+            (task_id, tenant_id),
+        )
+        return ckpt
 
     def clear_checkpoint(self, tenant_id: str, task_id: str) -> None:
         """Drop resume checkpoint after a successful continue or cancel."""

@@ -125,10 +125,16 @@ class TaskHitlNote(BaseModel):
     already ``running`` ignores this field: a finished receipt is recovered
     without another invoke, and a ``started`` receipt stays fail-closed.
     Reject ignores the field and still does not execute.
+
+    ``scope`` applies only to resume. Default ``once`` approves this single
+    gated invocation. ``run`` also grants that exact tool name for later
+    calls in the same task. Builtin ``request_run_approval`` is never granted
+    for the run. Manual pauses ignore ``run``. Invalid values return HTTP 422.
     """
 
     note: str = ""
     reexecute: bool = False
+    scope: Literal["once", "run"] = "once"
 
 
 class HitlExecuteReceiptSummary(BaseModel):
@@ -171,6 +177,7 @@ class TaskListItem(BaseModel):
     updated_at: str
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
     hitl_lease_active: bool = False
+    hitl_approved_tools: List[str] = Field(default_factory=list)
 
 
 class TaskRead(BaseModel):
@@ -199,4 +206,5 @@ class TaskRead(BaseModel):
     updated_at: str = ""
     hitl_execute_receipts: List[HitlExecuteReceiptSummary] = Field(default_factory=list)
     hitl_lease_active: bool = False
+    hitl_approved_tools: List[str] = Field(default_factory=list)
 
