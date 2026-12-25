@@ -18,6 +18,7 @@ from proagent_os.harness.events import (
     sanitize_error_message,
 )
 from proagent_os.harness.audit import (
+    EVENT_QUOTA_EXCEEDED,
     EVENT_TASK_CANCEL_REQUESTED,
     EVENT_TASK_CANCELED,
     EVENT_TASK_PAUSED,
@@ -52,6 +53,7 @@ from proagent_os.harness.idempotency import (
     release_idempotency_key,
     validate_idempotency_key,
 )
+from proagent_os.harness.quotas import TenantQuotaExceeded, check_tenant_quota
 from proagent_os.harness.hitl import (
     APPROVAL_SCOPE_SESSION,
     HitlExecuteBlocked,
@@ -207,6 +209,38 @@ def _idempotency_headers(key: str, *, replayed: bool) -> dict[str, str]:
     }
 
 
+def _enforce_tenant_quota(tenant: dict) -> None:
+    """Reject a new task when a configured daily/monthly quota is reached."""
+    tenant_id = str(tenant.get("id") or "")
+    try:
+        check_tenant_quota(tenant_id)
+    except TenantQuotaExceeded as exc:
+        try:
+            record_principal_audit_event(
+                tenant,
+                EVENT_QUOTA_EXCEEDED,
+                tenant_id=tenant_id,
+                details={
+                    "window": exc.window,
+                    "metric": exc.metric,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                },
+            )
+        except Exception:
+            logger.exception(
+                "audit quota.exceeded failed tenant_id=%s window=%s metric=%s",
+                tenant_id,
+                exc.window,
+                exc.metric,
+            )
+        raise HTTPException(
+            status_code=429,
+            detail=exc.as_detail(),
+            headers={"Retry-After": str(exc.retry_after_s)},
+        ) from None
+
+
 async def _submit_background_task(
     svc: Any,
     tenant_id: str,
@@ -244,6 +278,7 @@ async def create_task(
     stored_session_id = session_id or None
     # Header omitted: historical path, zero extra idempotency DB I/O.
     if idempotency_key is None:
+        _enforce_tenant_quota(tenant)
         if body.background:
             accepted = await _submit_background_task(
                 svc,
@@ -288,6 +323,12 @@ async def create_task(
             status_code=claim.http_status,
             headers=_idempotency_headers(key, replayed=True),
         )
+
+    try:
+        _enforce_tenant_quota(tenant)
+    except HTTPException:
+        release_idempotency_key(tenant_id, key)
+        raise
 
     if body.background:
         try:
@@ -356,6 +397,7 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
     _require_task_writer(tenant)
     if body.background:
         raise HTTPException(422, "background=true is not supported on /tasks/stream")
+    _enforce_tenant_quota(tenant)
     session_id = _normalized_create_session_id(body)
     output_schema, output_schema_name = _normalized_output_schema(body)
     settings = get_settings()

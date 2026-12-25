@@ -7,6 +7,8 @@ from fastapi import APIRouter, HTTPException
 from proagent_os.auth import AdminDep, TenantDep, enforce
 from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.audit import (
+    EVENT_QUOTA_DELETED,
+    EVENT_QUOTA_UPDATED,
     EVENT_TENANT_APPROVAL_POLICY_DELETED,
     EVENT_TENANT_APPROVAL_POLICY_UPDATED,
     EVENT_TENANT_CONTEXT_POLICY_DELETED,
@@ -16,6 +18,12 @@ from proagent_os.harness.audit import (
     clamp_audit_limit,
     list_tenant_audit_events,
     record_principal_audit_event,
+)
+from proagent_os.harness.quotas import (
+    delete_tenant_quota,
+    get_tenant_usage_summary,
+    quota_public_payload,
+    upsert_tenant_quota,
 )
 from proagent_os.harness.context_policy import (
     delete_tenant_context_policy,
@@ -32,6 +40,7 @@ from proagent_os.models.schemas import (
     TenantCreate,
     TenantMcpServerUpdate,
     TenantOut,
+    TenantQuotaUpdate,
     TenantRoleUpdate,
     TenantUpdate,
 )
@@ -161,6 +170,102 @@ def update_me(body: TenantUpdate, tenant: TenantDep) -> dict:
     store = BrandStore()
     updated = store.update(tenant["id"], goals=body.goals, constraints=body.constraints, tone=body.tone)
     return updated.__dict__ if updated else {}
+
+
+def _require_me_tenant(tenant: dict) -> str:
+    if tenant.get("is_admin"):
+        raise HTTPException(400, "Admin has no tenant quota; use a tenant key")
+    return str(tenant["id"])
+
+
+@router.get("/me/usage")
+def get_my_usage(tenant: TenantDep) -> dict:
+    """Return this tenant's UTC day/month token, cost, and task usage."""
+    tenant_id = _require_me_tenant(tenant)
+    enforce(tenant, Permission.TENANT_POLICY_READ)
+    return get_tenant_usage_summary(tenant_id)
+
+
+@router.get("/me/quota")
+def get_my_quota(tenant: TenantDep) -> dict:
+    """Return the opt-in quota, or ``configured: false`` when unlimited."""
+    tenant_id = _require_me_tenant(tenant)
+    enforce(tenant, Permission.TENANT_POLICY_READ)
+    return quota_public_payload(tenant_id)
+
+
+@router.put("/me/quota")
+def put_my_quota(body: TenantQuotaUpdate, tenant: TenantDep) -> dict:
+    """Create or replace this tenant's daily/monthly spend quotas."""
+    tenant_id = _require_me_tenant(tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    try:
+        stored = upsert_tenant_quota(
+            tenant_id,
+            daily_max_tokens=body.daily_max_tokens,
+            monthly_max_tokens=body.monthly_max_tokens,
+            daily_max_cost_usd=body.daily_max_cost_usd,
+            monthly_max_cost_usd=body.monthly_max_cost_usd,
+            daily_max_tasks=body.daily_max_tasks,
+            monthly_max_tasks=body.monthly_max_tasks,
+        )
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    logger.info(
+        "tenant_quota_updated tenant_id=%s actor=%s daily_max_tasks=%s monthly_max_tasks=%s",
+        tenant_id,
+        _audit_actor(tenant),
+        stored.get("daily_max_tasks"),
+        stored.get("monthly_max_tasks"),
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_QUOTA_UPDATED,
+        tenant_id=tenant_id,
+        details={
+            "daily_max_tokens": stored.get("daily_max_tokens"),
+            "monthly_max_tokens": stored.get("monthly_max_tokens"),
+            "daily_max_cost_usd": stored.get("daily_max_cost_usd"),
+            "monthly_max_cost_usd": stored.get("monthly_max_cost_usd"),
+            "daily_max_tasks": stored.get("daily_max_tasks"),
+            "monthly_max_tasks": stored.get("monthly_max_tasks"),
+        },
+    )
+    return quota_public_payload(tenant_id)
+
+
+@router.delete("/me/quota")
+def delete_my_quota(tenant: TenantDep) -> dict:
+    """Drop the quota so this tenant is unlimited again."""
+    tenant_id = _require_me_tenant(tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    previous = quota_public_payload(tenant_id)
+    try:
+        deleted = delete_tenant_quota(tenant_id)
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    logger.info(
+        "tenant_quota_deleted tenant_id=%s actor=%s deleted=%s",
+        tenant_id,
+        _audit_actor(tenant),
+        deleted,
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_QUOTA_DELETED,
+        tenant_id=tenant_id,
+        details={
+            "daily_max_tokens": previous.get("daily_max_tokens"),
+            "monthly_max_tokens": previous.get("monthly_max_tokens"),
+            "daily_max_cost_usd": previous.get("daily_max_cost_usd"),
+            "monthly_max_cost_usd": previous.get("monthly_max_cost_usd"),
+            "daily_max_tasks": previous.get("daily_max_tasks"),
+            "monthly_max_tasks": previous.get("monthly_max_tasks"),
+        },
+    )
+    return quota_public_payload(tenant_id)
 
 
 @router.post("/me/api-key/rotate", response_model=ApiKeyRotateOut)

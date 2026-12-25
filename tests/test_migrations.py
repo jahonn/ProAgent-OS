@@ -55,6 +55,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (16, "0016_tenant_webhooks", "applied"),
         (17, "0017_task_idempotency", "applied"),
         (18, "0018_task_cancellation", "applied"),
+        (19, "0019_tenant_quotas", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -93,6 +94,10 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "idx_task_idempotency_keys_expires_at",
         "task_cancellations",
         "idx_task_cancellations_task",
+        "tenant_quotas",
+        "tenant_usage_ledger",
+        "idx_tenant_usage_ledger_tenant_created",
+        "idx_tenant_usage_ledger_task",
     ):
         assert required in names
     assert "kb_vec_index" not in names
@@ -242,6 +247,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (16, "0016_tenant_webhooks", "applied"),
         (17, "0017_task_idempotency", "applied"),
         (18, "0018_task_cancellation", "applied"),
+        (19, "0019_tenant_quotas", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -323,6 +329,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (16, "applied"),
         (17, "applied"),
         (18, "applied"),
+        (19, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -333,7 +340,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -446,6 +453,7 @@ def test_version_2_database_applies_later_migrations():
         (16, "0016_tenant_webhooks", "applied"),
         (17, "0017_task_idempotency", "applied"),
         (18, "0018_task_cancellation", "applied"),
+        (19, "0019_tenant_quotas", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -460,6 +468,10 @@ def test_version_2_database_applies_later_migrations():
     assert "idx_task_idempotency_keys_expires_at" in _names(db)
     assert "task_cancellations" in _names(db)
     assert "idx_task_cancellations_task" in _names(db)
+    assert "tenant_quotas" in _names(db)
+    assert "tenant_usage_ledger" in _names(db)
+    assert "idx_tenant_usage_ledger_tenant_created" in _names(db)
+    assert "idx_tenant_usage_ledger_task" in _names(db)
     assert "idx_usage_events_tenant_kind" in _names(db)
     assert "tenant_role_overrides" in _names(db)
     assert "idx_tasks_tenant_status" in _names(db)
@@ -489,4 +501,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0016_tenant_webhooks" in out
     assert "0017_task_idempotency" in out
     assert "0018_task_cancellation" in out
+    assert "0019_tenant_quotas" in out
     assert str(get_db().path) in out

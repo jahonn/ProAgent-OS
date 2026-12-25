@@ -563,6 +563,49 @@ def _migration_0018_task_cancellation(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TASK_CANCELLATIONS_SQL)
 
 
+# Opt-in per-tenant daily/monthly spend quotas and a usage ledger.
+# Empty ``tenant_quotas`` (or a row whose limit columns are all NULL) means
+# the tenant is unlimited. ``tenant_usage_ledger`` stores one row per
+# finished execution so HITL resume can append a delta without rewriting
+# prior tokens. Timestamps are ISO-8601 UTC matching ``utcnow()``.
+_TENANT_QUOTAS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_quotas (
+    tenant_id TEXT PRIMARY KEY,
+    daily_max_tokens INTEGER,
+    monthly_max_tokens INTEGER,
+    daily_max_cost_usd REAL,
+    monthly_max_cost_usd REAL,
+    daily_max_tasks INTEGER,
+    monthly_max_tasks INTEGER,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_usage_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_usage_ledger_tenant_created
+    ON tenant_usage_ledger(tenant_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_usage_ledger_task
+    ON tenant_usage_ledger(tenant_id, task_id);
+"""
+
+
+def _migration_0019_tenant_quotas(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_QUOTAS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -582,6 +625,7 @@ MIGRATIONS: List[Migration] = [
     Migration(16, "0016_tenant_webhooks", _migration_0016_tenant_webhooks),
     Migration(17, "0017_task_idempotency", _migration_0017_task_idempotency),
     Migration(18, "0018_task_cancellation", _migration_0018_task_cancellation),
+    Migration(19, "0019_tenant_quotas", _migration_0019_tenant_quotas),
 ]
 
 

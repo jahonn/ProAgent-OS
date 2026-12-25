@@ -453,3 +453,36 @@ export PROAGENT_LLM_FALLBACKS_JSON='[{"name":"local-mock","provider":"mock"}]'
 ```
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 12. Per-tenant daily/monthly spend quotas
+
+Quotas are opt-in. A tenant with no quota row stays unlimited, and
+`GET /api/v1/tenants/me/usage` still meters finished runs. Set only the
+limits you want; omit a field or send `null` to leave that window
+unlimited. A non-null limit must be greater than zero.
+
+```bash
+curl -s -X PUT http://localhost:8080/api/v1/tenants/me/quota \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"daily_max_tasks":50,"daily_max_tokens":200000,"daily_max_cost_usd":5.0,"monthly_max_tasks":1000,"monthly_max_tokens":4000000,"monthly_max_cost_usd":80.0}'
+
+curl -s http://localhost:8080/api/v1/tenants/me/usage \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+`POST /api/v1/tasks` (sync or `"background": true`) and
+`POST /api/v1/tasks/stream` return HTTP 429 with `Retry-After` when a
+configured daily or monthly limit is already reached. Raise or delete
+the quota, or wait for the UTC window to roll over, then retry. An
+`Idempotency-Key` claimed on a 429 create is released so the same key
+can succeed later. `tenant_readonly`, `tenant_runner`, and
+`tenant_approver` can read usage and quota; only `tenant_operator` can
+PUT or DELETE the quota.
+
+```bash
+curl -s -X DELETE http://localhost:8080/api/v1/tenants/me/quota \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
