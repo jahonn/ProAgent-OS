@@ -40,6 +40,12 @@ from proagent_os.harness.session_grants import (
     session_grants_enabled,
 )
 from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
+from proagent_os.harness.structured_output import (
+    OutputSchemaError,
+    normalize_schema_name,
+    public_structured_output,
+    validate_output_schema,
+)
 from proagent_os.models.schemas import (
     TaskCreate,
     TaskHitlNote,
@@ -60,6 +66,20 @@ def _decode_task_row(row: dict) -> dict:
     row["trace"] = loads(row.pop("trace_json", "[]"), [])
     row["pending_action"] = loads(row.pop("pending_action_json", "{}"), {})
     row["hitl_checkpoint"] = loads(row.pop("hitl_checkpoint_json", "{}"), {})
+    schema_raw = row.pop("output_schema_json", "") or ""
+    row["output_schema"] = loads(schema_raw, None) if schema_raw else None
+    name = row.get("output_schema_name") or ""
+    row["output_schema_name"] = name or None
+    structured_raw = row.pop("structured_output_json", "") or ""
+    parsed = loads(structured_raw, None) if structured_raw else None
+    row["structured_output"] = public_structured_output(parsed)
+    valid_raw = row.get("structured_output_valid")
+    if valid_raw is None or valid_raw == "":
+        row["structured_output_valid"] = None
+    else:
+        row["structured_output_valid"] = bool(int(valid_raw))
+    error = row.get("structured_output_error") or ""
+    row["structured_output_error"] = error or None
     return row
 
 
@@ -138,16 +158,32 @@ def _normalized_create_session_id(body: TaskCreate) -> str:
     return session_id
 
 
+def _normalized_output_schema(body: TaskCreate) -> tuple[dict | None, str | None]:
+    if body.output_schema is None:
+        if body.output_schema_name:
+            raise HTTPException(422, "output_schema_name requires output_schema")
+        return None, None
+    try:
+        schema = validate_output_schema(body.output_schema)
+        name = normalize_schema_name(body.output_schema_name)
+    except OutputSchemaError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return schema, name
+
+
 @router.post("")
 async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
     _require_task_writer(tenant)
     svc = get_services()
     session_id = _normalized_create_session_id(body)
+    output_schema, output_schema_name = _normalized_output_schema(body)
     result = await svc.orchestrator.run_task(
         tenant["id"],
         body.input,
         conversation_id=body.conversation_id,
         session_id=session_id or None,
+        output_schema=output_schema,
+        output_schema_name=output_schema_name,
     )
     return result
 
@@ -157,11 +193,13 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
     """Run a task and stream typed lifecycle events as ``text/event-stream``.
 
     Auth, RBAC, rate limiting, request schema, and ``session_id`` match
-    ``POST /api/v1/tasks``. The stream always ends with ``task.completed``,
-    ``hitl.paused``, or ``task.failed``. Payloads are secret-redacted.
+    ``POST /api/v1/tasks``. Optional ``output_schema`` is validated the same
+    way. The stream always ends with ``task.completed``, ``hitl.paused``, or
+    ``task.failed``. Payloads are secret-redacted.
     """
     _require_task_writer(tenant)
     session_id = _normalized_create_session_id(body)
+    output_schema, output_schema_name = _normalized_output_schema(body)
     settings = get_settings()
     emitter = EventEmitter(maxsize=settings.sse_queue_maxsize)
     heartbeat_s = float(settings.sse_heartbeat_s)
@@ -178,6 +216,8 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
                 conversation_id=conversation_id,
                 session_id=stored_session_id,
                 event_sink=emitter,
+                output_schema=output_schema,
+                output_schema_name=output_schema_name,
             )
         except asyncio.CancelledError:
             raise

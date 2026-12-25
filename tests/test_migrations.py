@@ -51,6 +51,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (12, "0012_tenant_context_policies", "applied"),
         (13, "0013_tenant_mcp_servers", "applied"),
         (14, "0014_session_tool_grants", "applied"),
+        (15, "0015_task_structured_output", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -116,6 +117,10 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
     }
     task_session_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(tasks)")}
     assert "session_id" in task_session_cols
+    assert "output_schema_json" in task_session_cols
+    assert "structured_output_json" in task_session_cols
+    assert "structured_output_valid" in task_session_cols
+    assert "structured_output_error" in task_session_cols
     grant_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(session_tool_grants)")}
     assert grant_cols == {
         "id",
@@ -221,6 +226,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (12, "0012_tenant_context_policies", "applied"),
         (13, "0013_tenant_mcp_servers", "applied"),
         (14, "0014_session_tool_grants", "applied"),
+        (15, "0015_task_structured_output", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -296,6 +302,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (12, "applied"),
         (13, "applied"),
         (14, "applied"),
+        (15, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -306,7 +313,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -415,6 +422,7 @@ def test_version_2_database_applies_later_migrations():
         (12, "0012_tenant_context_policies", "applied"),
         (13, "0013_tenant_mcp_servers", "applied"),
         (14, "0014_session_tool_grants", "applied"),
+        (15, "0015_task_structured_output", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -448,4 +456,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0012_tenant_context_policies" in out
     assert "0013_tenant_mcp_servers" in out
     assert "0014_session_tool_grants" in out
+    assert "0015_task_structured_output" in out
     assert str(get_db().path) in out

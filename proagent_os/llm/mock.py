@@ -5,6 +5,12 @@ import re
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
+from proagent_os.harness.structured_output import (
+    STRUCTURED_OUTPUT_MARKER,
+    STRUCTURED_OUTPUT_REPAIR_MARKER,
+    extract_schema_from_prompt,
+    synthesize_schema_instance,
+)
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall, ToolChoice
 
 
@@ -223,6 +229,7 @@ class MockLLMProvider(LLMProvider):
         max_tokens: int = 2048,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: ToolChoice = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
         # Before planner/tool heuristics: a long thread can contain those phrases.
         # Judge and compaction calls must stay short deterministic completions.
@@ -281,6 +288,20 @@ class MockLLMProvider(LLMProvider):
             return LLMResponse(content=content, model="mock-planner")
 
         if not tools and ("aggregator" in role_hint or "synthesize" in joined.lower()):
+            if (
+                STRUCTURED_OUTPUT_MARKER in joined
+                or STRUCTURED_OUTPUT_REPAIR_MARKER in joined
+            ):
+                schema = extract_schema_from_prompt(joined) or {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                }
+                instance = synthesize_schema_instance(schema)
+                return LLMResponse(
+                    content=json.dumps(instance, ensure_ascii=False),
+                    model="mock-aggregator-structured",
+                )
             return LLMResponse(
                 content=(
                     "## Summary\n"

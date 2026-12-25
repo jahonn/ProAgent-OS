@@ -433,6 +433,33 @@ def _migration_0014_session_tool_grants(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _SESSION_TOOL_GRANTS_SQL)
 
 
+def _migration_0015_task_structured_output(conn: sqlite3.Connection) -> None:
+    """Persist opt-in JSON Schema output on the task row.
+
+    Empty defaults keep historical tasks unchanged. ``structured_output_valid``
+    stays NULL until a run that requested ``output_schema`` finishes.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if "output_schema_json" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN output_schema_json TEXT NOT NULL DEFAULT ''"
+        )
+    if "output_schema_name" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN output_schema_name TEXT NOT NULL DEFAULT ''"
+        )
+    if "structured_output_json" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN structured_output_json TEXT NOT NULL DEFAULT ''"
+        )
+    if "structured_output_valid" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN structured_output_valid INTEGER")
+    if "structured_output_error" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN structured_output_error TEXT NOT NULL DEFAULT ''"
+        )
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -448,6 +475,7 @@ MIGRATIONS: List[Migration] = [
     Migration(12, "0012_tenant_context_policies", _migration_0012_tenant_context_policies),
     Migration(13, "0013_tenant_mcp_servers", _migration_0013_tenant_mcp_servers),
     Migration(14, "0014_session_tool_grants", _migration_0014_session_tool_grants),
+    Migration(15, "0015_task_structured_output", _migration_0015_task_structured_output),
 ]
 
 

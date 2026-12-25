@@ -141,6 +141,11 @@ class Settings(BaseSettings):
     # Bounded queue for ``POST /api/v1/tasks/stream``. Backpressure applies
     # when the client is slower than the orchestrator. Clamped to >= 1.
     sse_queue_maxsize: int = 256
+    # Bounded repair passes after the aggregator when ``output_schema`` is set
+    # and the first final answer fails JSON Schema validation. Default 2.
+    # Clamped to >= 0. 0 disables repair and records the first failure.
+    # Repair also stops when the per-run ``RunBudget`` is exhausted.
+    structured_output_max_retries: int = 2
 
     # HITL mid-loop resume (OpenAI Agents interruption / LangGraph Command(resume)).
     # Default true: POST .../resume after awaiting_human re-enters the specialist
@@ -524,6 +529,31 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_sse_queue_maxsize(cls, value: object) -> object:
         return _coerce_positive_int(value, default=256)
+
+    @field_validator("structured_output_max_retries", mode="before")
+    @classmethod
+    def _coerce_structured_output_max_retries(cls, value: object) -> object:
+        # Invalid / empty → default 2. Negative clamps to 0 (no repair).
+        if value is None or value == "":
+            return 2
+        if isinstance(value, bool):
+            return 2
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 2
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 2
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 2
+        return parsed if parsed >= 0 else 0
 
     @field_validator("run_max_cost_usd", mode="before")
     @classmethod

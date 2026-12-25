@@ -146,6 +146,64 @@ def _validate_value(
         if isinstance(items, dict):
             for idx, child in enumerate(value):
                 _validate_value(child, items, _path_join(path, idx), issues)
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="minItems",
+                    message=f"array shorter than minItems {min_items}",
+                )
+            )
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="maxItems",
+                    message=f"array longer than maxItems {max_items}",
+                )
+            )
+
+    if isinstance(value, str):
+        min_length = schema.get("minLength")
+        if isinstance(min_length, int) and not isinstance(min_length, bool) and len(value) < min_length:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="minLength",
+                    message=f"string shorter than minLength {min_length}",
+                )
+            )
+        max_length = schema.get("maxLength")
+        if isinstance(max_length, int) and not isinstance(max_length, bool) and len(value) > max_length:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="maxLength",
+                    message=f"string longer than maxLength {max_length}",
+                )
+            )
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and value < minimum:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="minimum",
+                    message=f"value {value} is less than minimum {minimum}",
+                )
+            )
+        maximum = schema.get("maximum")
+        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool) and value > maximum:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="maximum",
+                    message=f"value {value} is greater than maximum {maximum}",
+                )
+            )
 
     enum = schema.get("enum")
     if isinstance(enum, list) and value not in enum:
@@ -156,6 +214,49 @@ def _validate_value(
                 message=f"value not in enum ({len(enum)} options)",
             )
         )
+
+    if "const" in schema and value != schema.get("const"):
+        issues.append(
+            ValidationIssue(
+                path=path or "$",
+                code="const",
+                message="value does not match const",
+            )
+        )
+
+    for combinator in ("anyOf", "oneOf"):
+        options = schema.get(combinator)
+        if not isinstance(options, list) or not options:
+            continue
+        matches = 0
+        first_error = ""
+        for option in options:
+            nested: List[ValidationIssue] = []
+            _validate_value(value, option, path, nested)
+            if not nested:
+                matches += 1
+            elif not first_error:
+                first_error = nested[0].message
+        if combinator == "anyOf" and matches == 0:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="anyOf",
+                    message=first_error or "value did not match any anyOf schema",
+                )
+            )
+        if combinator == "oneOf" and matches != 1:
+            issues.append(
+                ValidationIssue(
+                    path=path or "$",
+                    code="oneOf",
+                    message=(
+                        first_error
+                        if matches == 0
+                        else f"value matched {matches} oneOf schemas; expected exactly 1"
+                    ),
+                )
+            )
 
 
 def validate_arguments(
@@ -220,3 +321,19 @@ def validate_tool_call(
     if result.ok:
         return result, None
     return result, result.observation(tool_name)
+
+
+def validate_json_value(
+    value: Any,
+    schema: Optional[Dict[str, Any]],
+) -> ValidationResult:
+    """Validate any JSON value against a JSON Schema object.
+
+    Unlike :func:`validate_arguments`, the root is not forced to be an object.
+    Missing / empty schemas accept any value. Used by structured task output.
+    """
+    if not schema or not isinstance(schema, dict):
+        return ValidationResult(ok=True)
+    issues: List[ValidationIssue] = []
+    _validate_value(value, schema, "", issues)
+    return ValidationResult(ok=len(issues) == 0, issues=issues)

@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from proagent_os.config import get_settings
 from proagent_os.db import dumps, get_db, new_id, utcnow
 from proagent_os.observability import execute_tool_span, invoke_agent_span
-from proagent_os.observability.otel import maybe_capture_content
+from proagent_os.observability.otel import current_span, maybe_capture_content
 from proagent_os.harness.audit import (
     EVENT_TASK_APPROVAL_BYPASSED,
     EVENT_TASK_PAUSED,
@@ -102,6 +102,15 @@ from proagent_os.harness.guardrails import (
 )
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
+from proagent_os.harness.structured_output import (
+    clamp_repair_retries,
+    openai_response_format,
+    parse_and_validate,
+    public_structured_output,
+    repair_instruction,
+    sanitize_structured_error,
+    structured_instruction,
+)
 from proagent_os.harness.registry import AgentRegistry
 from proagent_os.harness.replan import decide_replan, observations_summary
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
@@ -632,12 +641,18 @@ class Orchestrator:
         conversation_id: Optional[str] = None,
         session_id: Optional[str] = None,
         event_sink: Optional[Any] = None,
+        output_schema: Optional[Dict[str, Any]] = None,
+        output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
         ``event_sink`` is optional. ``None`` (default) keeps the historical
         non-streaming path: no event queue is allocated and no SSE frames
         are formatted.
+
+        ``output_schema`` is optional. ``None`` keeps the historical free-text
+        aggregator path. When set, the final answer is validated and may be
+        repaired up to ``PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES``.
         """
         sink = event_sink if event_sink is not None else self.event_sink
         token = bind_tenant(tenant_id)
@@ -650,6 +665,8 @@ class Orchestrator:
                         input_text,
                         conversation_id=conversation_id,
                         session_id=session_id,
+                        output_schema=output_schema,
+                        output_schema_name=output_schema_name,
                     )
                 except Exception as exc:
                     if sink is not None and not getattr(sink, "terminal", False):
@@ -674,11 +691,15 @@ class Orchestrator:
         *,
         conversation_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        output_schema: Optional[Dict[str, Any]] = None,
+        output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
         self.memory.add_message(conversation_id, "user", input_text)
         stored_session_id = normalize_session_id(session_id)
+        stored_schema = output_schema if isinstance(output_schema, dict) else None
+        stored_schema_name = (output_schema_name or "") if stored_schema else ""
 
         # Session compaction stub: fold older turns when over thresholds.
         # Originals stay in messages; summary row + tenant_memory are auditable.
@@ -701,6 +722,11 @@ class Orchestrator:
                 "plan_json": "[]",
                 "result": "",
                 "trace_json": "[]",
+                "output_schema_json": dumps(stored_schema) if stored_schema else "",
+                "output_schema_name": stored_schema_name,
+                "structured_output_json": "",
+                "structured_output_valid": None,
+                "structured_output_error": "",
                 "created_at": now,
                 "updated_at": now,
             },
@@ -752,6 +778,12 @@ class Orchestrator:
                 session_id=stored_session_id or None,
             ) as agent_span:
                 maybe_capture_content(agent_span, "gen_ai.prompt", input_text)
+                if stored_schema is not None:
+                    setter = getattr(agent_span, "set_attribute", None)
+                    if setter is not None:
+                        setter("proagent.output_schema.present", True)
+                        if stored_schema_name:
+                            setter("proagent.output_schema.name", stored_schema_name)
                 return await self._run_task_loop(
                     tenant_id=tenant_id,
                     task_id=task_id,
@@ -764,6 +796,8 @@ class Orchestrator:
                     settings=settings,
                     budget_noted=budget_noted,
                     follow_up_hint=follow_up_hint,
+                    output_schema=stored_schema,
+                    output_schema_name=stored_schema_name or None,
                 )
         finally:
             unbind_run_budget(budget_token)
@@ -782,6 +816,8 @@ class Orchestrator:
         settings: Any,
         budget_noted: Dict[str, bool],
         follow_up_hint: str,
+        output_schema: Optional[Dict[str, Any]] = None,
+        output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         plan = await self._plan(input_text, brand_block, trace, prior_context=prior_block)
         await self._emit_plan_created(plan, replan_round=0, task_id=task_id)
@@ -837,6 +873,8 @@ class Orchestrator:
                     step_results=step_results,
                     trace=trace,
                     paused=paused,
+                    output_schema=output_schema,
+                    output_schema_name=output_schema_name,
                 )
 
             budget_reason = None
@@ -907,19 +945,25 @@ class Orchestrator:
                 (task_id,),
             )
 
-        final = await self._aggregate(input_text, step_results, brand_block, trace)
-
-        self.db.update(
-            "tasks",
-            {
-                "status": "completed",
-                "result": final,
-                "trace_json": dumps(trace),
-                "updated_at": utcnow(),
-            },
-            "id=?",
-            (task_id,),
+        final, structured = await self._finalize_structured_output(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            input_text=input_text,
+            step_results=step_results,
+            brand_block=brand_block,
+            trace=trace,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
         )
+
+        update_fields: Dict[str, Any] = {
+            "status": "completed",
+            "result": final,
+            "trace_json": dumps(trace),
+            "updated_at": utcnow(),
+        }
+        update_fields.update(self._structured_persist_fields(structured))
+        self.db.update("tasks", update_fields, "id=?", (task_id,))
         self.memory.add_message(conversation_id, "assistant", final, meta={"task_id": task_id})
 
         payload: Dict[str, Any] = {
@@ -930,6 +974,7 @@ class Orchestrator:
             "result": final,
             "trace": trace,
         }
+        payload.update(self._structured_public_fields(structured, output_schema))
         snapshot = self._budget_snapshot()
         if snapshot.get("max_tokens") or snapshot.get("max_cost_usd") or snapshot.get("exceeded"):
             payload["budget"] = snapshot
@@ -953,6 +998,8 @@ class Orchestrator:
         trace: List[Dict[str, Any]],
         paused: RunPaused,
         approved_tools: Optional[List[str]] = None,
+        output_schema: Optional[Dict[str, Any]] = None,
+        output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Persist checkpoint + pause. HITL short-circuits replan."""
         partial = ""
@@ -963,6 +1010,8 @@ class Orchestrator:
         if approved_tools is None:
             existing = hitl.get_task(tenant_id, task_id) or {}
             approved_tools = approved_tools_from_checkpoint(existing.get("hitl_checkpoint"))
+        if output_schema is None:
+            output_schema, output_schema_name = self._load_task_output_schema(task_id)
         checkpoint = {
             "v": CHECKPOINT_VERSION,
             "conversation_id": conversation_id,
@@ -980,6 +1029,10 @@ class Orchestrator:
             "tool_call_id": paused.tool_call_id,
             "pause_reason": paused.reason,
         }
+        if isinstance(output_schema, dict) and output_schema:
+            checkpoint["output_schema"] = output_schema
+            if output_schema_name:
+                checkpoint["output_schema_name"] = output_schema_name
         if isinstance(gated_arguments, dict):
             # Same snapshot approve will re-check before ToolRegistry.invoke.
             checkpoint["gated_arguments"] = gated_arguments
@@ -1298,6 +1351,9 @@ class Orchestrator:
             trace.extend(spawned)
         conversation_id = str(checkpoint["conversation_id"])
         input_text = str(checkpoint["input_text"])
+        output_schema, output_schema_name = self._schema_from_checkpoint_or_task(
+            checkpoint, task_id
+        )
         ctx = ToolContext(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -1417,34 +1473,42 @@ class Orchestrator:
                 trace=trace,
                 paused=paused,
                 approved_tools=approved_tools,
+                output_schema=output_schema,
+                output_schema_name=output_schema_name,
             )
 
-        final = await self._aggregate(input_text, step_results, brand_block, trace)
+        final, structured = await self._finalize_structured_output(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            input_text=input_text,
+            step_results=step_results,
+            brand_block=brand_block,
+            trace=trace,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+        )
         if lease is not None:
             require_hitl_lease(lease)
         now = utcnow()
-        self.db.update(
-            "tasks",
-            {
-                "status": "completed",
-                "result": final,
-                "plan_json": dumps(plan),
-                "trace_json": dumps(trace),
-                "hitl_checkpoint_json": dumps(
-                    leftover_checkpoint_after_run(approved_tools)
-                ),
-                "updated_at": now,
-            },
-            "id=?",
-            (task_id,),
-        )
+        update_fields: Dict[str, Any] = {
+            "status": "completed",
+            "result": final,
+            "plan_json": dumps(plan),
+            "trace_json": dumps(trace),
+            "hitl_checkpoint_json": dumps(
+                leftover_checkpoint_after_run(approved_tools)
+            ),
+            "updated_at": now,
+        }
+        update_fields.update(self._structured_persist_fields(structured))
+        self.db.update("tasks", update_fields, "id=?", (task_id,))
         self.memory.add_message(
             conversation_id,
             "assistant",
             final,
             meta={"task_id": task_id, "status": "completed", "hitl_resumed": True},
         )
-        return {
+        payload = {
             "task_id": task_id,
             "conversation_id": conversation_id,
             "status": "completed",
@@ -1459,6 +1523,8 @@ class Orchestrator:
             "approval_scope": approval_scope,
             "grant_expires_at": grant_expires_at,
         }
+        payload.update(self._structured_public_fields(structured, output_schema))
+        return payload
 
     def _guard_running_receipt_recovery(
         self,
@@ -3515,12 +3581,184 @@ class Orchestrator:
             )
         return compacted
 
-    async def _aggregate(
+    def _load_task_output_schema(
+        self, task_id: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        row = self.db.fetchone(
+            "SELECT output_schema_json, output_schema_name FROM tasks WHERE id=?",
+            (task_id,),
+        )
+        if not row:
+            return None, None
+        raw = row.get("output_schema_json") or ""
+        schema = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                schema = parsed
+        name = str(row.get("output_schema_name") or "") or None
+        return schema, name
+
+    def _schema_from_checkpoint_or_task(
+        self, checkpoint: Any, task_id: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if isinstance(checkpoint, dict):
+            schema = checkpoint.get("output_schema")
+            if isinstance(schema, dict) and schema:
+                name = checkpoint.get("output_schema_name")
+                return schema, str(name) if name else None
+        return self._load_task_output_schema(task_id)
+
+    def _structured_persist_fields(
+        self, structured: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        if not structured:
+            return {}
+        value = structured.get("value")
+        encoded = ""
+        if structured.get("extracted") and value is not None:
+            encoded = dumps(value)
+        elif structured.get("extracted"):
+            encoded = dumps(value)
+        valid = structured.get("valid")
+        return {
+            "structured_output_json": encoded,
+            "structured_output_valid": None if valid is None else (1 if valid else 0),
+            "structured_output_error": structured.get("error") or "",
+        }
+
+    def _structured_public_fields(
         self,
-        task: str,
+        structured: Optional[Dict[str, Any]],
+        output_schema: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if not output_schema:
+            return {}
+        structured = structured or {}
+        error = structured.get("error") or None
+        return {
+            "output_schema": output_schema,
+            "structured_output": public_structured_output(structured.get("value")),
+            "structured_output_valid": structured.get("valid"),
+            "structured_output_error": error,
+        }
+
+    def _annotate_structured_span(self, structured: Optional[Dict[str, Any]]) -> None:
+        if not structured:
+            return
+        span = current_span()
+        if span is None:
+            return
+        setter = getattr(span, "set_attribute", None)
+        if setter is None:
+            return
+        setter("proagent.output_schema.present", True)
+        valid = structured.get("valid")
+        if valid is not None:
+            setter("proagent.structured_output_valid", bool(valid))
+
+    async def _finalize_structured_output(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        input_text: str,
         step_results: List[Dict[str, Any]],
         brand_block: str,
         trace: List[Dict[str, Any]],
+        output_schema: Optional[Dict[str, Any]],
+        output_schema_name: Optional[str],
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        final = await self._aggregate(
+            input_text,
+            step_results,
+            brand_block,
+            trace,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+        )
+        if not isinstance(output_schema, dict) or not output_schema:
+            return final, None
+
+        name = output_schema_name or "task_output"
+        parsed = parse_and_validate(final, output_schema)
+        retries = clamp_repair_retries(get_settings().structured_output_max_retries)
+        attempt = 0
+        while not parsed.ok and attempt < retries:
+            budget = current_run_budget()
+            if budget is not None and budget.exceeded():
+                trace.append(
+                    event(
+                        LoopPhase.AGGREGATE,
+                        structured_output=True,
+                        repair_stopped="budget",
+                        attempt=attempt,
+                        error=sanitize_structured_error(parsed.error_message()),
+                    )
+                )
+                break
+            attempt += 1
+            error_text = sanitize_structured_error(parsed.error_message())
+            final = await self._repair_structured_output(
+                input_text,
+                brand_block,
+                previous=final,
+                error=error_text,
+                output_schema=output_schema,
+                output_schema_name=name,
+            )
+            parsed = parse_and_validate(final, output_schema)
+            trace.append(
+                event(
+                    LoopPhase.AGGREGATE,
+                    structured_output=True,
+                    repair_attempt=attempt,
+                    valid=parsed.ok,
+                    error="" if parsed.ok else sanitize_structured_error(parsed.error_message()),
+                )
+            )
+
+        error = "" if parsed.ok else sanitize_structured_error(parsed.error_message())
+        structured = {
+            "value": parsed.value if parsed.extracted else None,
+            "extracted": parsed.extracted,
+            "valid": parsed.ok,
+            "error": error,
+            "retries": attempt,
+        }
+        self._annotate_structured_span(structured)
+        if not parsed.ok:
+            record_audit_event(
+                tenant_id,
+                "task.structured_output_invalid",
+                task_id=task_id,
+                actor="orchestrator",
+                details={
+                    "schema_name": name,
+                    "retries": attempt,
+                    "error": error,
+                },
+            )
+            logger.info(
+                "structured_output_invalid task_id=%s tenant_id=%s retries=%s",
+                task_id,
+                tenant_id,
+                attempt,
+            )
+        return final, structured
+
+    async def _repair_structured_output(
+        self,
+        task: str,
+        brand_block: str,
+        *,
+        previous: str,
+        error: str,
+        output_schema: Dict[str, Any],
+        output_schema_name: str,
     ) -> str:
         agg = self.agents.get("aggregator")
         system = (agg.system_prompt if agg else "") or (
@@ -3530,10 +3768,55 @@ class Orchestrator:
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(
                 role="user",
-                content=f"Task: {task}\n\nSpecialist results:\n{json.dumps(step_results, ensure_ascii=False)[:6000]}",
+                content=(
+                    f"Task: {task}\n\n"
+                    + repair_instruction(
+                        output_schema,
+                        name=output_schema_name,
+                        previous=previous,
+                        error=error,
+                    )
+                ),
             ),
         ]
-        resp = await self._chat(messages)
+        resp = await self._chat(
+            messages,
+            response_format=openai_response_format(
+                output_schema, name=output_schema_name
+            ),
+        )
+        return resp.content or ""
+
+    async def _aggregate(
+        self,
+        task: str,
+        step_results: List[Dict[str, Any]],
+        brand_block: str,
+        trace: List[Dict[str, Any]],
+        *,
+        output_schema: Optional[Dict[str, Any]] = None,
+        output_schema_name: Optional[str] = None,
+    ) -> str:
+        agg = self.agents.get("aggregator")
+        system = (agg.system_prompt if agg else "") or (
+            "You are the Aggregator. Synthesize specialist results into a clear final answer."
+        )
+        user = (
+            f"Task: {task}\n\nSpecialist results:\n"
+            f"{json.dumps(step_results, ensure_ascii=False)[:6000]}"
+        )
+        chat_kwargs: Dict[str, Any] = {}
+        if isinstance(output_schema, dict) and output_schema:
+            name = output_schema_name or "task_output"
+            user = user + "\n\n" + structured_instruction(output_schema, name=name)
+            chat_kwargs["response_format"] = openai_response_format(
+                output_schema, name=name
+            )
+        messages = [
+            LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
+            LLMMessage(role="user", content=user),
+        ]
+        resp = await self._chat(messages, **chat_kwargs)
         raw = resp.content or ""
         trace.append(event(LoopPhase.AGGREGATE, model=resp.model, raw=raw[:2000]))
         return raw

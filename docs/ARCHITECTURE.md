@@ -558,7 +558,7 @@ cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
 
 `POST /api/v1/tasks/stream` accepts the same JSON body as
 `POST /api/v1/tasks` (`input`, optional `conversation_id`, optional
-`session_id`) and the same tenant bearer, `task.write` RBAC, and
+`session_id`, optional `output_schema` / `output_schema_name`) and the same tenant bearer, `task.write` RBAC, and
 `/api/v1` rate limit. Admin keys still receive HTTP 400. The response
 is `text/event-stream` with `Cache-Control: no-cache` and
 `X-Accel-Buffering: no`. When GenAI tracing is on, the existing HTTP
@@ -590,7 +590,7 @@ tokens are redacted with the same helpers as replay export.
 | `guardrail.triggered` | Pre-tool or post-tool `deny` / `require_approval` | `tool`, `action`, `rule`, `reason` |
 | `hitl.paused` | Run pauses for a human | `task_id`, `tool`, `preview` |
 | `budget.exceeded` | Per-run token/cost cap hits | `reason`, `tokens`, `cost_usd` |
-| `task.completed` | Aggregator finished | `task_id`, `status`, `answer`, `summary`, plus the create-task result fields |
+| `task.completed` | Aggregator finished | `task_id`, `status`, `answer`, `summary`, plus the create-task result fields (`structured_output*` when `output_schema` was set) |
 | `task.failed` | Unhandled run error | `task_id`, `error` (sanitized; no traceback) |
 
 The stream always ends with one terminal event: `task.completed`,
@@ -601,6 +601,41 @@ each SSE frame is written atomically. Idle periods longer than
 keepalive `: keepalive`. `PROAGENT_SSE_QUEUE_MAXSIZE` (default 256)
 bounds the in-memory event queue. Client disconnect cancels the
 background run task. No migration and no new dependency.
+
+## Structured task output (`output_schema`)
+
+`POST /api/v1/tasks` and `POST /api/v1/tasks/stream` accept optional
+`output_schema` (a JSON Schema object) and optional `output_schema_name`.
+Omitting the schema keeps the historical free-text aggregator answer.
+Ingress rejects a non-object schema, unknown `type` values, `$ref`,
+tuple-form `items`, depth over 12, more than 400 nodes, or a payload
+over 32 KiB with HTTP 422.
+
+When a schema is present, the aggregator prompt includes the schema and
+asks for JSON only. OpenAI-compatible providers also receive
+`response_format` `json_schema` on that final call (not on tool rounds).
+The mock provider synthesizes a deterministic instance so offline demos
+stay green. The harness extracts JSON from raw text or a fenced
+```` ```json ```` block, then validates with the same stdlib subset used
+for tool arguments, extended with `const`, bounds, and `anyOf` / `oneOf`.
+
+Invalid output is not treated as success. The orchestrator feeds the
+exact validation errors back to the model for up to
+`PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` repair passes (default 2,
+clamped `>= 0`). Repair stops early when `RunBudget` is exhausted.
+A valid value is stored in `tasks.structured_output_json`. After the
+retry bound, the task still completes with the raw `result`,
+`structured_output_valid=false`, and a sanitized error. HITL pause
+stores the schema on `hitl_checkpoint_json` so resume still enforces it.
+
+`GET /api/v1/tasks/{id}`, create responses, and SSE `task.completed`
+include secret-redacted `structured_output`, `structured_output_valid`,
+and `structured_output_error` when a schema was requested. Replay export
+records `output_schema_present` and `structured_output_valid`. GenAI
+`invoke_agent` spans record schema presence and validity; raw structured
+content stays off spans unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`.
+Migration `0015_task_structured_output` adds the task columns. No new
+dependency.
 
 ## Structured run replay and offline tool-stub eval
 
@@ -683,6 +718,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`), including redacted `hitl.specialist_messages` | Hosted trajectory dashboards |
 | Real-time SSE task execution stream (`POST /api/v1/tasks/stream`) with typed lifecycle events, secret redaction, HITL / guardrail / budget frames, and keepalive comments | Resume / replay of an in-flight SSE cursor (`Last-Event-ID`) |
+| Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -699,6 +735,7 @@ for fixture layout and matching rules.
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
+- `proagent_os/harness/structured_output.py` — output schema ingress checks, JSON extraction, validation, and repair prompts
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
