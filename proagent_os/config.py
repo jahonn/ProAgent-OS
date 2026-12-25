@@ -135,6 +135,12 @@ class Settings(BaseSettings):
     # Flat plans and invalid DAGs stay sequential. Clamped to >= 1.
     # See docs/ARCHITECTURE.md.
     dag_max_concurrency: int = 1
+    # SSE task stream keepalives. Idle longer than this many seconds emits
+    # ``: keepalive``. 0 disables heartbeats. Default 15s. Tests may lower it.
+    sse_heartbeat_s: float = 15.0
+    # Bounded queue for ``POST /api/v1/tasks/stream``. Backpressure applies
+    # when the client is slower than the orchestrator. Clamped to >= 1.
+    sse_queue_maxsize: int = 256
 
     # HITL mid-loop resume (OpenAI Agents interruption / LangGraph Command(resume)).
     # Default true: POST .../resume after awaiting_human re-enters the specialist
@@ -502,6 +508,22 @@ class Settings(BaseSettings):
     def _coerce_dag_max_concurrency(cls, value: object) -> object:
         # Invalid / empty → sequential default (1). Values < 1 clamp to 1.
         return _coerce_positive_int(value, default=1)
+
+    @field_validator("sse_heartbeat_s", mode="before")
+    @classmethod
+    def _coerce_sse_heartbeat_s(cls, value: object) -> object:
+        if value is None or value == "":
+            return 15.0
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 15.0
+        return parsed if parsed >= 0 else 15.0
+
+    @field_validator("sse_queue_maxsize", mode="before")
+    @classmethod
+    def _coerce_sse_queue_maxsize(cls, value: object) -> object:
+        return _coerce_positive_int(value, default=256)
 
     @field_validator("run_max_cost_usd", mode="before")
     @classmethod

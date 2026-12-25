@@ -37,6 +37,7 @@ from proagent_os.harness.hitl import (
     leftover_checkpoint_after_run,
     normalize_approval_scope,
     parse_gated_tool_call,
+    public_hitl_action_preview,
     require_hitl_lease,
     run_grant_covers,
     deserialize_specialist_messages,
@@ -71,6 +72,25 @@ from proagent_os.harness.dag import (
     normalize_plan,
     select_reusable_steps,
     step_id_of,
+)
+from proagent_os.harness.events import (
+    EVENT_BUDGET_EXCEEDED,
+    EVENT_GUARDRAIL_TRIGGERED,
+    EVENT_HITL_PAUSED,
+    EVENT_PLAN_CREATED,
+    EVENT_STEP_COMPLETED,
+    EVENT_STEP_STARTED,
+    EVENT_TASK_COMPLETED,
+    EVENT_TASK_FAILED,
+    EVENT_TASK_STARTED,
+    EVENT_TOOL_CALLED,
+    bind_event_sink,
+    current_event_sink,
+    emit_task_event,
+    emit_task_event_sync,
+    sanitize_error_message,
+    streaming_enabled,
+    unbind_event_sink,
 )
 from proagent_os.harness.guardrails import (
     ALLOW_DECISION,
@@ -450,6 +470,7 @@ class Orchestrator:
         max_tool_rounds: Optional[int] = None,
         guardrails: Optional[GuardrailEngine] = None,
         dag_max_concurrency: Optional[int] = None,
+        event_sink: Optional[Any] = None,
     ) -> None:
         self.llm = llm
         self.agents = agents
@@ -467,6 +488,9 @@ class Orchestrator:
         # None reads PROAGENT_DAG_MAX_CONCURRENCY on each plan run. Default 1
         # keeps specialist steps sequential with no extra asyncio tasks.
         self.dag_max_concurrency = dag_max_concurrency
+        # Default None: POST /api/v1/tasks stays unchanged. A per-run sink is
+        # passed to run_task(); this constructor value is only a fallback.
+        self.event_sink = event_sink
 
     def _resolved_dag_max_concurrency(self) -> int:
         raw = self.dag_max_concurrency
@@ -477,6 +501,59 @@ class Orchestrator:
         except (TypeError, ValueError):
             value = 1
         return value if value >= 1 else 1
+
+    def _stream_task_id(self, ctx: Optional[ToolContext] = None) -> str:
+        if ctx is not None and ctx.task_id:
+            return str(ctx.task_id)
+        sink = current_event_sink()
+        if sink is not None and sink.task_id:
+            return str(sink.task_id)
+        return ""
+
+    def _step_stream_fields(
+        self,
+        step: Any,
+        step_index: int,
+        *,
+        agent: str,
+        reused: bool,
+        wave_index: int,
+        parallel_wave_size: int,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        fields: Dict[str, Any] = {
+            "step_index": int(step_index),
+            "step_id": step_id_of(step) or "" if isinstance(step, dict) else "",
+            "agent": agent,
+            "reused": bool(reused),
+            "wave_index": int(wave_index),
+            "parallel_wave_size": int(parallel_wave_size),
+        }
+        if task_id:
+            fields["task_id"] = task_id
+        return fields
+
+    async def _emit_plan_created(
+        self,
+        plan: Dict[str, Any],
+        *,
+        replan_round: int,
+        task_id: str,
+    ) -> None:
+        if not streaming_enabled():
+            return
+        steps = list(plan.get("steps") or [])
+        waves = group_plan_waves(plan).waves
+        await emit_task_event(
+            EVENT_PLAN_CREATED,
+            {
+                "task_id": task_id,
+                "step_count": len(steps),
+                "replan_round": int(replan_round),
+                "waves": waves,
+            },
+            task_id=task_id,
+        )
 
     async def chat(
         self,
@@ -536,6 +613,15 @@ class Orchestrator:
                 budget.total_tokens,
                 budget.cost_usd,
             )
+            if streaming_enabled():
+                emit_task_event_sync(
+                    EVENT_BUDGET_EXCEEDED,
+                    {
+                        "reason": reason,
+                        "tokens": budget.total_tokens,
+                        "cost_usd": budget.cost_usd,
+                    },
+                )
         return reason
 
     async def run_task(
@@ -545,18 +631,40 @@ class Orchestrator:
         *,
         conversation_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        event_sink: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Run a task and attribute LLM usage rows to ``tenant_id``."""
+        """Run a task and attribute LLM usage rows to ``tenant_id``.
+
+        ``event_sink`` is optional. ``None`` (default) keeps the historical
+        non-streaming path: no event queue is allocated and no SSE frames
+        are formatted.
+        """
+        sink = event_sink if event_sink is not None else self.event_sink
         token = bind_tenant(tenant_id)
+        sink_token = bind_event_sink(sink)
         try:
             with bind_tenant_mcp_tools(tenant_id, self.tools):
-                return await self._run_task(
-                    tenant_id,
-                    input_text,
-                    conversation_id=conversation_id,
-                    session_id=session_id,
-                )
+                try:
+                    return await self._run_task(
+                        tenant_id,
+                        input_text,
+                        conversation_id=conversation_id,
+                        session_id=session_id,
+                    )
+                except Exception as exc:
+                    if sink is not None and not getattr(sink, "terminal", False):
+                        task_id = str(getattr(sink, "task_id", "") or "")
+                        await sink.emit(
+                            EVENT_TASK_FAILED,
+                            {
+                                "task_id": task_id,
+                                "error": sanitize_error_message(exc),
+                            },
+                            task_id=task_id or None,
+                        )
+                    raise
         finally:
+            unbind_event_sink(sink_token)
             unbind_tenant(token)
 
     async def _run_task(
@@ -619,6 +727,18 @@ class Orchestrator:
                     compaction_event[key] = meta[key]
             trace.append(event(LoopPhase.COMPACTION, **compaction_event))
 
+        if streaming_enabled():
+            sink = current_event_sink()
+            if sink is not None:
+                sink.set_task_id(task_id)
+            started: Dict[str, Any] = {
+                "task_id": task_id,
+                "tenant_id": tenant_id,
+            }
+            if stored_session_id:
+                started["session_id"] = stored_session_id
+            await emit_task_event(EVENT_TASK_STARTED, started, task_id=task_id)
+
         settings = get_settings()
         budget = budget_from_settings(settings)
         budget_token = bind_run_budget(budget)
@@ -664,6 +784,7 @@ class Orchestrator:
         follow_up_hint: str,
     ) -> Dict[str, Any]:
         plan = await self._plan(input_text, brand_block, trace, prior_context=prior_block)
+        await self._emit_plan_created(plan, replan_round=0, task_id=task_id)
         self.db.update(
             "tasks",
             {"plan_json": dumps(plan), "updated_at": utcnow()},
@@ -775,6 +896,9 @@ class Orchestrator:
                 prior_plan=plan,
                 observations=obs,
             )
+            await self._emit_plan_created(
+                plan, replan_round=next_attempt, task_id=task_id
+            )
             replan_attempt = next_attempt
             self.db.update(
                 "tasks",
@@ -809,6 +933,11 @@ class Orchestrator:
         snapshot = self._budget_snapshot()
         if snapshot.get("max_tokens") or snapshot.get("max_cost_usd") or snapshot.get("exceeded"):
             payload["budget"] = snapshot
+        if streaming_enabled():
+            completed = dict(payload)
+            completed["answer"] = final
+            completed["summary"] = final
+            await emit_task_event(EVENT_TASK_COMPLETED, completed, task_id=task_id)
         return payload
 
     def _pause_for_hitl(
@@ -922,7 +1051,7 @@ class Orchestrator:
             f"[awaiting_human] {paused.reason}",
             meta={"task_id": task_id, "status": "awaiting_human"},
         )
-        return {
+        paused_payload = {
             "task_id": task_id,
             "conversation_id": conversation_id,
             "status": paused_row["status"],
@@ -934,6 +1063,23 @@ class Orchestrator:
             "hitl_checkpoint": paused_row.get("hitl_checkpoint") or {},
             "hitl": "pause",
         }
+        if streaming_enabled():
+            preview = public_hitl_action_preview(
+                paused_payload.get("pending_action"),
+                status=str(paused_payload.get("status") or ""),
+            )
+            emit_task_event_sync(
+                EVENT_HITL_PAUSED,
+                {
+                    "task_id": task_id,
+                    "tool": paused.tool_name,
+                    "preview": preview,
+                    "pause_reason": paused_payload.get("pause_reason") or paused.reason,
+                    "status": paused_payload.get("status") or "awaiting_human",
+                },
+                task_id=task_id,
+            )
+        return paused_payload
 
     async def resume_after_hitl(
         self,
@@ -2166,6 +2312,18 @@ class Orchestrator:
 
             cached = reusable.get(step_index)
             if cached is not None:
+                agent_id = str(step.get("agent") or cached.get("agent") or "researcher")
+                stream_fields = self._step_stream_fields(
+                    step,
+                    step_index,
+                    agent=agent_id,
+                    reused=True,
+                    wave_index=step_index,
+                    parallel_wave_size=1,
+                    task_id=self._stream_task_id(ctx),
+                )
+                if streaming_enabled():
+                    await emit_task_event(EVENT_STEP_STARTED, stream_fields)
                 self._inject_reused_step(
                     step=step,
                     step_index=step_index,
@@ -2175,6 +2333,8 @@ class Orchestrator:
                     step_results=step_results,
                     trace=trace,
                 )
+                if streaming_enabled():
+                    await emit_task_event(EVENT_STEP_COMPLETED, stream_fields)
                 sid = step_id_of(step)
                 if sid:
                     completed_ids.add(sid)
@@ -2189,6 +2349,17 @@ class Orchestrator:
                 break
             agent_id = step.get("agent", "researcher")
             goal = step.get("goal", input_text)
+            stream_fields = self._step_stream_fields(
+                step,
+                step_index,
+                agent=str(agent_id),
+                reused=False,
+                wave_index=step_index,
+                parallel_wave_size=1,
+                task_id=self._stream_task_id(ctx),
+            )
+            if streaming_enabled():
+                await emit_task_event(EVENT_STEP_STARTED, stream_fields)
             result = await self._run_specialist(
                 agent_id,
                 goal,
@@ -2202,6 +2373,8 @@ class Orchestrator:
                 approved_tools=approved_tools,
                 prior_step_results=step_results,
             )
+            if streaming_enabled():
+                await emit_task_event(EVENT_STEP_COMPLETED, stream_fields)
             step_results.append(
                 _step_result_row(step, agent_id=agent_id, goal=goal, result=result)
             )
@@ -2307,6 +2480,18 @@ class Orchestrator:
                 cached = reusable[step_index]
                 local_results: List[Dict[str, Any]] = []
                 local_trace: List[Dict[str, Any]] = []
+                agent_id = str(step.get("agent") or cached.get("agent") or "researcher")
+                stream_fields = self._step_stream_fields(
+                    step,
+                    step_index,
+                    agent=agent_id,
+                    reused=True,
+                    wave_index=wave_index,
+                    parallel_wave_size=wave_size,
+                    task_id=self._stream_task_id(ctx),
+                )
+                if streaming_enabled():
+                    await emit_task_event(EVENT_STEP_STARTED, stream_fields)
                 self._inject_reused_step(
                     step=step,
                     step_index=step_index,
@@ -2318,6 +2503,8 @@ class Orchestrator:
                     wave_index=wave_index,
                     parallel_wave_size=wave_size,
                 )
+                if streaming_enabled():
+                    await emit_task_event(EVENT_STEP_COMPLETED, stream_fields)
                 wave_rows[step_index] = local_results[0]
                 wave_traces[step_index] = local_trace
 
@@ -2440,6 +2627,17 @@ class Orchestrator:
         agent_id = step.get("agent", "researcher")
         goal = step.get("goal", input_text)
         local_trace: List[Dict[str, Any]] = []
+        stream_fields = self._step_stream_fields(
+            step,
+            step_index,
+            agent=str(agent_id),
+            reused=False,
+            wave_index=wave_index,
+            parallel_wave_size=parallel_wave_size,
+            task_id=self._stream_task_id(ctx),
+        )
+        if streaming_enabled():
+            await emit_task_event(EVENT_STEP_STARTED, stream_fields)
         try:
             result = await self._run_specialist(
                 agent_id,
@@ -2473,6 +2671,8 @@ class Orchestrator:
             wave_index=wave_index,
             parallel_wave_size=parallel_wave_size,
         )
+        if streaming_enabled():
+            await emit_task_event(EVENT_STEP_COMPLETED, stream_fields)
         return {
             "paused": None,
             "trace": local_trace,
@@ -2990,6 +3190,30 @@ class Orchestrator:
                         )
                         deny_event.update(pre_decision.to_trace_fields())
                         trace.append(deny_event)
+                        if streaming_enabled():
+                            task_id = self._stream_task_id(ctx)
+                            await emit_task_event(
+                                EVENT_GUARDRAIL_TRIGGERED,
+                                {
+                                    "task_id": task_id,
+                                    "tool": tc.name,
+                                    "action": "deny",
+                                    "rule": pre_decision.rule,
+                                    "reason": pre_decision.reason,
+                                },
+                                task_id=task_id,
+                            )
+                            await emit_task_event(
+                                EVENT_TOOL_CALLED,
+                                {
+                                    "task_id": task_id,
+                                    "tool": tc.name,
+                                    "ok": False,
+                                    "guardrail_action": "deny",
+                                    "hitl_paused": False,
+                                },
+                                task_id=task_id,
+                            )
                         continue
                     if pre_decision.action == GuardrailAction.REQUIRE_APPROVAL:
                         guardrail_needs_approval = True
@@ -3093,6 +3317,33 @@ class Orchestrator:
                     otel_tool.set_attribute("proagent.hitl_paused", True)
                     if guardrail_needs_approval:
                         otel_tool.set_attribute("proagent.guardrail_action", "require_approval")
+                    if streaming_enabled():
+                        task_id = self._stream_task_id(ctx)
+                        if guardrail_needs_approval and pre_decision is not None:
+                            await emit_task_event(
+                                EVENT_GUARDRAIL_TRIGGERED,
+                                {
+                                    "task_id": task_id,
+                                    "tool": tc.name,
+                                    "action": "require_approval",
+                                    "rule": pre_decision.rule,
+                                    "reason": pre_decision.reason,
+                                },
+                                task_id=task_id,
+                            )
+                        await emit_task_event(
+                            EVENT_TOOL_CALLED,
+                            {
+                                "task_id": task_id,
+                                "tool": tc.name,
+                                "ok": True,
+                                "guardrail_action": (
+                                    "require_approval" if guardrail_needs_approval else "allow"
+                                ),
+                                "hitl_paused": True,
+                            },
+                            task_id=task_id,
+                        )
                     raise RunPaused(
                         reason=reason,
                         pending_action=pending,
@@ -3128,6 +3379,19 @@ class Orchestrator:
 
                 if post_decision is not None and post_decision.action == GuardrailAction.DENY:
                     otel_tool.set_attribute("proagent.guardrail_action", "deny")
+                    if streaming_enabled():
+                        task_id = self._stream_task_id(ctx)
+                        await emit_task_event(
+                            EVENT_GUARDRAIL_TRIGGERED,
+                            {
+                                "task_id": task_id,
+                                "tool": tc.name,
+                                "action": "deny",
+                                "rule": post_decision.rule,
+                                "reason": post_decision.reason,
+                            },
+                            task_id=task_id,
+                        )
                     payload = blocked_observation(
                         error="output_blocked_by_guardrail",
                         rule=post_decision.rule,
@@ -3188,6 +3452,24 @@ class Orchestrator:
                         details={"tool": tc.name, "grant_scope": "session"},
                     )
                 trace.append(tool_event)
+                if streaming_enabled():
+                    task_id = self._stream_task_id(ctx)
+                    guardrail_action = "allow"
+                    if post_decision is not None:
+                        guardrail_action = str(post_decision.action.value)
+                    elif not allowed:
+                        guardrail_action = "deny"
+                    await emit_task_event(
+                        EVENT_TOOL_CALLED,
+                        {
+                            "task_id": task_id,
+                            "tool": tc.name,
+                            "ok": bool(ok),
+                            "guardrail_action": guardrail_action,
+                            "hitl_paused": False,
+                        },
+                        task_id=task_id,
+                    )
 
     def _compact_specialist_messages(
         self,

@@ -42,6 +42,9 @@ that check (mock stays deterministic; failures fall back to ordered-subset).
 A finished or paused task can also be exported as a versioned replay bundle
 and re-run offline against recorded tool stubs; see the replay section below.
 
+`POST /api/v1/tasks/stream` runs the same loop and returns
+`text/event-stream` lifecycle events. See the SSE section below.
+
 ## Inner loop (specialist tool rounds)
 
 Matches the industry agentic tool loop:
@@ -551,6 +554,54 @@ server is logged and skipped; the rest of the run continues.
 cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
 `tenant.mcp_server.deleted`. Details: [TOOLS.md](TOOLS.md).
 
+## Real-time task execution stream (SSE)
+
+`POST /api/v1/tasks/stream` accepts the same JSON body as
+`POST /api/v1/tasks` (`input`, optional `conversation_id`, optional
+`session_id`) and the same tenant bearer, `task.write` RBAC, and
+`/api/v1` rate limit. Admin keys still receive HTTP 400. The response
+is `text/event-stream` with `Cache-Control: no-cache` and
+`X-Accel-Buffering: no`. When GenAI tracing is on, the existing HTTP
+middleware still writes the W3C `traceparent` response header.
+
+The default create route is unchanged. `Orchestrator.run_task` takes an
+optional `event_sink`. `None` (the default) allocates no queue and
+formats no SSE frames.
+
+Each event is a standard SSE frame:
+
+```
+id: <seq>
+event: <event_name>
+data: <compact JSON>
+
+```
+
+`id` starts at 1 and increases by one. `data` always includes `task_id`
+and `timestamp`. Secret-like keys and inline `sk-` / `Bearer` / `ghp_`
+tokens are redacted with the same helpers as replay export.
+
+| Event | When | Main `data` fields |
+| --- | --- | --- |
+| `task.started` | Task row inserted | `task_id`, `tenant_id`, `session_id` if present |
+| `plan.created` | Planner (or replan) returns | `step_count`, `replan_round`, `waves` |
+| `step.started` / `step.completed` | Specialist step begins / finishes | `step_index`, `step_id`, `agent`, `reused`, `wave_index`, `parallel_wave_size` |
+| `tool.called` | Tool invoke, deny, or HITL gate | `tool`, `ok`, `guardrail_action`, `hitl_paused` |
+| `guardrail.triggered` | Pre-tool or post-tool `deny` / `require_approval` | `tool`, `action`, `rule`, `reason` |
+| `hitl.paused` | Run pauses for a human | `task_id`, `tool`, `preview` |
+| `budget.exceeded` | Per-run token/cost cap hits | `reason`, `tokens`, `cost_usd` |
+| `task.completed` | Aggregator finished | `task_id`, `status`, `answer`, `summary`, plus the create-task result fields |
+| `task.failed` | Unhandled run error | `task_id`, `error` (sanitized; no traceback) |
+
+The stream always ends with one terminal event: `task.completed`,
+`hitl.paused`, or `task.failed`. Parallel DAG waves
+(`PROAGENT_DAG_MAX_CONCURRENCY > 1`) may interleave step events, but
+each SSE frame is written atomically. Idle periods longer than
+`PROAGENT_SSE_HEARTBEAT_S` (default 15; `0` disables) emit a comment
+keepalive `: keepalive`. `PROAGENT_SSE_QUEUE_MAXSIZE` (default 256)
+bounds the in-memory event queue. Client disconnect cancels the
+background run task. No migration and no new dependency.
+
 ## Structured run replay and offline tool-stub eval
 
 A persisted task already has the plan, phase trace, HITL checkpoint /
@@ -631,6 +682,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | `tool_trajectory` / `summarize_run` helpers | Exact-match / ADK numeric trajectory scores |
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`), including redacted `hitl.specialist_messages` | Hosted trajectory dashboards |
+| Real-time SSE task execution stream (`POST /api/v1/tasks/stream`) with typed lifecycle events, secret redaction, HITL / guardrail / budget frames, and keepalive comments | Resume / replay of an in-flight SSE cursor (`Last-Event-ID`) |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -647,6 +699,7 @@ for fixture layout and matching rules.
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
+- `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
 - `proagent_os/harness/dag.py` — DAG step ordering, wave decomposition, fingerprints, and selective replan reuse
