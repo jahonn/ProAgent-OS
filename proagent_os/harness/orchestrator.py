@@ -14,8 +14,20 @@ from proagent_os.observability import execute_tool_span, invoke_agent_span
 from proagent_os.observability.otel import current_span, maybe_capture_content
 from proagent_os.harness.audit import (
     EVENT_TASK_APPROVAL_BYPASSED,
+    EVENT_TASK_CANCELED,
     EVENT_TASK_PAUSED,
     record_audit_event,
+)
+from proagent_os.harness.cancellation import (
+    STATUS_CANCELED,
+    TaskCanceledError,
+    bind_cancel_scope,
+    mark_task_canceled,
+    raise_if_canceled,
+    raise_if_current_canceled,
+    register_active_task,
+    unbind_cancel_scope,
+    unregister_active_task,
 )
 from proagent_os.harness.hitl import (
     APPROVAL_SCOPE_SESSION,
@@ -82,6 +94,7 @@ from proagent_os.harness.events import (
     EVENT_PLAN_CREATED,
     EVENT_STEP_COMPLETED,
     EVENT_STEP_STARTED,
+    EVENT_TASK_CANCELED,
     EVENT_TASK_COMPLETED,
     EVENT_TASK_FAILED,
     EVENT_TASK_STARTED,
@@ -129,6 +142,37 @@ from proagent_os.professional.tools.tenant_mcp import (
 
 logger = logging.getLogger("proagent.orchestrator")
 _webhook_task_id: ContextVar[str] = ContextVar("proagent_webhook_task_id", default="")
+
+
+def _dispatch_webhook_task_canceled(
+    tenant_id: str,
+    task_id: str,
+    *,
+    reason: str = "",
+    canceled_at: str = "",
+) -> None:
+    try:
+        from proagent_os.harness.webhooks import (
+            EVENT_TASK_CANCELED as WEBHOOK_TASK_CANCELED,
+            dispatch_task_lifecycle,
+        )
+
+        dispatch_task_lifecycle(
+            tenant_id,
+            WEBHOOK_TASK_CANCELED,
+            task_id=task_id,
+            extra={
+                "status": STATUS_CANCELED,
+                "reason": reason or "",
+                "canceled_at": canceled_at or "",
+            },
+        )
+    except Exception:
+        logger.exception(
+            "webhook task.canceled dispatch failed tenant_id=%s task_id=%s",
+            tenant_id,
+            task_id,
+        )
 
 
 def _dispatch_webhook_task_failed(tenant_id: str, task_id: str, exc: BaseException) -> None:
@@ -605,8 +649,10 @@ class Orchestrator:
         **kwargs: Any,
     ) -> LLMResponse:
         """Call the configured LLM and record usage on the active run budget."""
+        raise_if_current_canceled()
         resp = await self.llm.chat(messages, **kwargs)
         record_run_usage(resp, messages=messages)
+        raise_if_current_canceled()
         return resp
 
     def _budget_snapshot(self) -> Dict[str, Any]:
@@ -696,6 +742,18 @@ class Orchestrator:
                         output_schema=output_schema,
                         output_schema_name=output_schema_name,
                     )
+                except TaskCanceledError as exc:
+                    canceled_task_id = str(exc.task_id or "") or (
+                        str(getattr(sink, "task_id", "") or "") if sink is not None else ""
+                    )
+                    if not canceled_task_id:
+                        canceled_task_id = _webhook_task_id.get()
+                    return await self._finalize_canceled_run(
+                        tenant_id,
+                        canceled_task_id,
+                        exc,
+                        sink=sink,
+                    )
                 except Exception as exc:
                     failed_task_id = str(getattr(sink, "task_id", "") or "") if sink is not None else ""
                     if not failed_task_id:
@@ -743,6 +801,39 @@ class Orchestrator:
         task_id = new_id("task")
         _webhook_task_id.set(task_id)
         now = utcnow()
+        cancel_token = bind_cancel_scope(tenant_id, task_id)
+        register_active_task(tenant_id, task_id)
+        try:
+            return await self._run_task_registered(
+                tenant_id,
+                task_id,
+                conversation_id,
+                input_text,
+                stored_session_id=stored_session_id,
+                stored_schema=stored_schema,
+                stored_schema_name=stored_schema_name,
+                prior_block=prior_block,
+                compaction=compaction,
+                now=now,
+            )
+        finally:
+            unregister_active_task(tenant_id, task_id)
+            unbind_cancel_scope(cancel_token)
+
+    async def _run_task_registered(
+        self,
+        tenant_id: str,
+        task_id: str,
+        conversation_id: str,
+        input_text: str,
+        *,
+        stored_session_id: str,
+        stored_schema: Optional[Dict[str, Any]],
+        stored_schema_name: str,
+        prior_block: str,
+        compaction: Any,
+        now: str,
+    ) -> Dict[str, Any]:
         self.db.insert(
             "tasks",
             {
@@ -817,23 +908,110 @@ class Orchestrator:
                         setter("proagent.output_schema.present", True)
                         if stored_schema_name:
                             setter("proagent.output_schema.name", stored_schema_name)
-                return await self._run_task_loop(
-                    tenant_id=tenant_id,
-                    task_id=task_id,
-                    conversation_id=conversation_id,
-                    session_id=stored_session_id,
-                    input_text=input_text,
-                    brand_block=brand_block,
-                    prior_block=prior_block,
-                    trace=trace,
-                    settings=settings,
-                    budget_noted=budget_noted,
-                    follow_up_hint=follow_up_hint,
-                    output_schema=stored_schema,
-                    output_schema_name=stored_schema_name or None,
-                )
+                try:
+                    return await self._run_task_loop(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        conversation_id=conversation_id,
+                        session_id=stored_session_id,
+                        input_text=input_text,
+                        brand_block=brand_block,
+                        prior_block=prior_block,
+                        trace=trace,
+                        settings=settings,
+                        budget_noted=budget_noted,
+                        follow_up_hint=follow_up_hint,
+                        output_schema=stored_schema,
+                        output_schema_name=stored_schema_name or None,
+                    )
+                except TaskCanceledError as exc:
+                    return await self._finalize_canceled_run(
+                        tenant_id,
+                        task_id,
+                        exc,
+                        conversation_id=conversation_id,
+                        trace=trace,
+                    )
         finally:
             unbind_run_budget(budget_token)
+
+    async def _finalize_canceled_run(
+        self,
+        tenant_id: str,
+        task_id: str,
+        exc: TaskCanceledError,
+        *,
+        sink: Optional[Any] = None,
+        conversation_id: str = "",
+        trace: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Persist ``canceled`` without treating the run as ``failed``."""
+        reason = str(exc.reason or "")
+        canceled_at = str(exc.canceled_at or "") or utcnow()
+        prior_status = ""
+        if task_id:
+            prior = get_db().fetchone(
+                "SELECT status, conversation_id FROM tasks WHERE id=?",
+                (task_id,),
+            )
+            prior_status = str((prior or {}).get("status") or "")
+            if not conversation_id:
+                conversation_id = str((prior or {}).get("conversation_id") or "")
+        already_finalized = prior_status == STATUS_CANCELED
+        row = None
+        if task_id:
+            row = mark_task_canceled(
+                tenant_id,
+                task_id,
+                reason=reason,
+                trace=trace,
+            )
+            if not conversation_id and row:
+                conversation_id = str(row.get("conversation_id") or "")
+        span = current_span()
+        setter = getattr(span, "set_attribute", None)
+        if setter is not None:
+            setter("proagent.task.canceled", True)
+            if reason:
+                setter("proagent.task.cancel_reason", reason[:200])
+            setter("proagent.task.status", STATUS_CANCELED)
+        status_setter = getattr(span, "set_status", None)
+        if status_setter is not None:
+            status_setter(1, "canceled")
+        payload: Dict[str, Any] = {
+            "task_id": task_id,
+            "conversation_id": conversation_id,
+            "status": STATUS_CANCELED,
+            "canceled": True,
+            "cancel_reason": reason,
+            "canceled_at": canceled_at,
+            "result": (row or {}).get("result") or "",
+        }
+        if already_finalized:
+            return payload
+        if streaming_enabled() or sink is not None:
+            event_payload = dict(payload)
+            if sink is not None and not getattr(sink, "terminal", False):
+                await sink.emit(EVENT_TASK_CANCELED, event_payload, task_id=task_id or None)
+            elif streaming_enabled():
+                await emit_task_event(EVENT_TASK_CANCELED, event_payload, task_id=task_id)
+        try:
+            record_audit_event(
+                tenant_id,
+                EVENT_TASK_CANCELED,
+                task_id=task_id,
+                details={"reason": reason, "canceled_at": canceled_at},
+            )
+        except Exception:
+            logger.exception(
+                "audit task.canceled failed tenant_id=%s task_id=%s",
+                tenant_id,
+                task_id,
+            )
+        _dispatch_webhook_task_canceled(
+            tenant_id, task_id, reason=reason, canceled_at=canceled_at
+        )
+        return payload
 
     async def _run_task_loop(
         self,
@@ -852,7 +1030,9 @@ class Orchestrator:
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
+        raise_if_canceled(tenant_id, task_id)
         plan = await self._plan(input_text, brand_block, trace, prior_context=prior_block)
+        raise_if_canceled(tenant_id, task_id)
         await self._emit_plan_created(plan, replan_round=0, task_id=task_id)
         self.db.update(
             "tasks",
@@ -872,6 +1052,7 @@ class Orchestrator:
         prior_plan: Optional[Dict[str, Any]] = None
         prior_step_results: Optional[List[Dict[str, Any]]] = None
         while True:
+            raise_if_canceled(tenant_id, task_id)
             plan = apply_plan_order(plan)
             self.db.update(
                 "tasks",
@@ -920,6 +1101,7 @@ class Orchestrator:
                 )
                 break
 
+            raise_if_canceled(tenant_id, task_id)
             decision = await decide_replan(
                 plan,
                 step_results,
@@ -958,6 +1140,7 @@ class Orchestrator:
             trace.append(event(LoopPhase.REPLAN, **replan_fields))
             prior_plan = plan
             prior_step_results = list(step_results)
+            raise_if_canceled(tenant_id, task_id)
             plan = await self._plan(
                 input_text,
                 brand_block,
@@ -967,6 +1150,7 @@ class Orchestrator:
                 prior_plan=plan,
                 observations=obs,
             )
+            raise_if_canceled(tenant_id, task_id)
             await self._emit_plan_created(
                 plan, replan_round=next_attempt, task_id=task_id
             )
@@ -978,6 +1162,7 @@ class Orchestrator:
                 (task_id,),
             )
 
+        raise_if_canceled(tenant_id, task_id)
         final, structured = await self._finalize_structured_output(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -988,6 +1173,7 @@ class Orchestrator:
             output_schema=output_schema,
             output_schema_name=output_schema_name,
         )
+        raise_if_canceled(tenant_id, task_id)
 
         update_fields: Dict[str, Any] = {
             "status": "completed",
@@ -1053,6 +1239,7 @@ class Orchestrator:
         output_schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Persist checkpoint + pause. HITL short-circuits replan."""
+        raise_if_canceled(tenant_id, task_id)
         partial = ""
         if step_results:
             partial = json.dumps(step_results, ensure_ascii=False, default=str)[:4000]
@@ -1247,6 +1434,12 @@ class Orchestrator:
                                 granted_by=granted_by,
                                 lease=lease,
                             )
+                        except TaskCanceledError as exc:
+                            return await self._finalize_canceled_run(
+                                tenant_id,
+                                task_id,
+                                exc,
+                            )
                         except Exception as exc:
                             if not isinstance(
                                 exc,
@@ -1277,9 +1470,58 @@ class Orchestrator:
         row = hitl.get_task(tenant_id, task_id)
         if not row:
             raise KeyError("task not found")
+        if str(row.get("status") or "") == STATUS_CANCELED:
+            raise TaskCanceledError(
+                task_id,
+                tenant_id=tenant_id,
+            )
         if lease is not None:
             require_hitl_lease(lease)
         recovering = False
+        cancel_token = bind_cancel_scope(tenant_id, task_id)
+        register_active_task(tenant_id, task_id)
+        try:
+            return await self._resume_after_hitl_registered(
+                tenant_id,
+                task_id,
+                actor=actor,
+                note=note,
+                reexecute=reexecute,
+                scope=scope,
+                grant_ttl_s=grant_ttl_s,
+                granted_by=granted_by,
+                lease=lease,
+                row=row,
+                hitl=hitl,
+                recovering=recovering,
+            )
+        finally:
+            unregister_active_task(tenant_id, task_id)
+            unbind_cancel_scope(cancel_token)
+
+    async def _resume_after_hitl_registered(
+        self,
+        tenant_id: str,
+        task_id: str,
+        *,
+        actor: str = "",
+        note: str = "",
+        reexecute: bool = False,
+        scope: str = "once",
+        grant_ttl_s: Optional[int] = None,
+        granted_by: str = "",
+        lease: Optional[HitlLease] = None,
+        row: Optional[Dict[str, Any]] = None,
+        hitl: Optional[TaskHitlService] = None,
+        recovering: bool = False,
+    ) -> Dict[str, Any]:
+        if hitl is None:
+            hitl = TaskHitlService()
+        if row is None:
+            row = hitl.get_task(tenant_id, task_id)
+        if not row:
+            raise KeyError("task not found")
+        raise_if_canceled(tenant_id, task_id)
         if row["status"] == "running":
             # Crash after the receipt was stored and resume re-opened the task,
             # before the run was marked completed. Re-inject only. Do not invoke.
@@ -1539,6 +1781,7 @@ class Orchestrator:
                 output_schema_name=output_schema_name,
             )
 
+        raise_if_canceled(tenant_id, task_id)
         final, structured = await self._finalize_structured_output(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -1549,6 +1792,7 @@ class Orchestrator:
             output_schema=output_schema,
             output_schema_name=output_schema_name,
         )
+        raise_if_canceled(tenant_id, task_id)
         if lease is not None:
             require_hitl_lease(lease)
         now = utcnow()
@@ -1840,6 +2084,7 @@ class Orchestrator:
         receipt raises ``HitlExecuteBlocked`` unless ``reexecute`` is true.
         ``proposed`` is never executed. Reject does not call this method.
         """
+        raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
         parsed = parse_gated_tool_call(pending)
         if isinstance(pending.get("proposed"), dict):
             proposed: Dict[str, Any] = pending["proposed"]
@@ -2443,6 +2688,7 @@ class Orchestrator:
     ) -> List[Dict[str, Any]]:
         completed_ids = _completed_result_ids(step_results)
         for step_index, step in enumerate(steps):
+            raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
             if _should_skip_plan_step(
                 step,
                 step_index,
@@ -2595,6 +2841,7 @@ class Orchestrator:
     ) -> List[Dict[str, Any]]:
         completed_ids = _completed_result_ids(step_results)
         for wave_index, wave in enumerate(waves):
+            raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
             pending: List[int] = []
             for step_index in wave:
                 step = steps[step_index] if 0 <= step_index < len(steps) else {}
@@ -2703,6 +2950,7 @@ class Orchestrator:
 
                     async def _bounded(index: int) -> Dict[str, Any]:
                         async with semaphore:
+                            raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
                             return await self._run_wave_step(
                                 steps=steps,
                                 step_index=index,
@@ -2769,6 +3017,7 @@ class Orchestrator:
         wave_index: int,
         parallel_wave_size: int,
     ) -> Dict[str, Any]:
+        raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
         step = steps[step_index] if 0 <= step_index < len(steps) and isinstance(steps[step_index], dict) else {}
         agent_id = step.get("agent", "researcher")
         goal = step.get("goal", input_text)
@@ -2798,6 +3047,8 @@ class Orchestrator:
                 approved_tools=approved_tools,
                 prior_step_results=prior_step_results,
             )
+        except TaskCanceledError:
+            raise
         except RunPaused as paused:
             _stamp_wave_trace(
                 local_trace,
@@ -2869,6 +3120,7 @@ class Orchestrator:
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(role="user", content=user_content),
         ]
+        raise_if_current_canceled()
         resp = await self._chat(messages)
         parsed = _extract_json(resp.content) or {
             "steps": [
@@ -2910,6 +3162,7 @@ class Orchestrator:
         follow_up_hint: str = "",
         prior_step_results: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
+        raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
         registry = self._run_tools()
@@ -3034,6 +3287,7 @@ class Orchestrator:
         last_content = ""
         budget_noted = {"budget": False}
         for round_i in range(self.max_tool_rounds):
+            raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
             halt = self._note_budget_exceeded(
                 trace,
                 boundary="specialist_tool_round",
@@ -3280,6 +3534,7 @@ class Orchestrator:
         """
         batch_size = len(tool_calls)
         for batch_index, tc in enumerate(tool_calls):
+            raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
             with execute_tool_span(tool_name=tc.name, tool_call_id=tc.id or "") as otel_tool:
                 maybe_capture_content(otel_tool, "proagent.tool.arguments", tc.arguments or {})
                 allowed = self._tool_allowed_for_agent(agent_id, tc.name)
@@ -3504,6 +3759,7 @@ class Orchestrator:
                 if not allowed:
                     ok, output, error = False, None, f"tool not allowed: {tc.name}"
                 else:
+                    raise_if_canceled(ctx.tenant_id, str(ctx.task_id or ""))
                     result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
                     ok, output, error = result.ok, result.output, result.error
                     ok, output, error, post_decision = await self._apply_post_tool_guardrail(

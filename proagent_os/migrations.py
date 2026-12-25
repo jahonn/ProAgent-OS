@@ -537,6 +537,32 @@ def _migration_0017_task_idempotency(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TASK_IDEMPOTENCY_SQL)
 
 
+# Durable cooperative task cancellation. One row per (tenant, task) once a
+# cancel is requested. ``canceled_at`` stays empty until the run (or an
+# ``awaiting_human`` cancel) persists ``tasks.status='canceled'``. Lookups
+# are by primary key so a boundary check is a single indexed read.
+_TASK_CANCELLATIONS_SQL = """
+CREATE TABLE IF NOT EXISTS task_cancellations (
+    tenant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    canceled_at TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, task_id),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    FOREIGN KEY (task_id) REFERENCES tasks(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_cancellations_task
+    ON task_cancellations(task_id);
+"""
+
+
+def _migration_0018_task_cancellation(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TASK_CANCELLATIONS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -555,6 +581,7 @@ MIGRATIONS: List[Migration] = [
     Migration(15, "0015_task_structured_output", _migration_0015_task_structured_output),
     Migration(16, "0016_tenant_webhooks", _migration_0016_tenant_webhooks),
     Migration(17, "0017_task_idempotency", _migration_0017_task_idempotency),
+    Migration(18, "0018_task_cancellation", _migration_0018_task_cancellation),
 ]
 
 

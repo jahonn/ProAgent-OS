@@ -165,6 +165,18 @@ class TaskPause(BaseModel):
     pending_action: Dict[str, Any] = Field(default_factory=dict)
 
 
+class TaskCancel(BaseModel):
+    """Optional body for ``POST /api/v1/tasks/{task_id}/cancel``.
+
+    ``reason`` is stripped. Empty is allowed. Longer than 500 characters
+    after strip is rejected by the route with HTTP 422.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = ""
+
+
 class TaskHitlNote(BaseModel):
     """Optional note on resume / reject.
 

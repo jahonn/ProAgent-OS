@@ -35,6 +35,7 @@ logger = logging.getLogger("proagent.webhooks")
 
 EVENT_TASK_COMPLETED = "task.completed"
 EVENT_TASK_FAILED = "task.failed"
+EVENT_TASK_CANCELED = "task.canceled"
 EVENT_HITL_PAUSED = "hitl.paused"
 EVENT_HITL_RESUMED = "hitl.resumed"
 EVENT_HITL_REJECTED = "hitl.rejected"
@@ -42,6 +43,7 @@ EVENT_HITL_REJECTED = "hitl.rejected"
 SUPPORTED_EVENTS = (
     EVENT_TASK_COMPLETED,
     EVENT_TASK_FAILED,
+    EVENT_TASK_CANCELED,
     EVENT_HITL_PAUSED,
     EVENT_HITL_RESUMED,
     EVENT_HITL_REJECTED,
