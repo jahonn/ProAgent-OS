@@ -300,6 +300,36 @@ def _migration_0010_hitl_run_leases(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _HITL_RUN_LEASES_SQL)
 
 
+# Durable HITL and tenant-policy audit log. ``task_id`` is empty for
+# tenant-level events such as approval-policy writes. ``details_json`` is
+# redacted opaque JSON; raw tool arguments, API keys, and OIDC tokens are
+# never stored. No foreign key on ``task_id`` because tenant-level rows use
+# the empty string.
+_TASK_AUDIT_EVENTS_SQL = """
+CREATE TABLE IF NOT EXISTS task_audit_events (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    auth_method TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_audit_events_tenant_created
+    ON task_audit_events(tenant_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_task_audit_events_task_created
+    ON task_audit_events(task_id, created_at ASC);
+"""
+
+
+def _migration_0011_task_audit_log(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TASK_AUDIT_EVENTS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -311,6 +341,7 @@ MIGRATIONS: List[Migration] = [
     Migration(8, "0008_tenant_hitl_roles", _migration_0008_tenant_hitl_roles),
     Migration(9, "0009_tenant_approval_policies", _migration_0009_tenant_approval_policies),
     Migration(10, "0010_hitl_run_leases", _migration_0010_hitl_run_leases),
+    Migration(11, "0011_task_audit_log", _migration_0011_task_audit_log),
 ]
 
 

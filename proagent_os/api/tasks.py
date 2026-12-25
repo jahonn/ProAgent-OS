@@ -6,6 +6,15 @@ from fastapi import APIRouter, HTTPException
 
 from proagent_os.auth import TenantDep, enforce
 from proagent_os.db import get_db, loads
+from proagent_os.harness.audit import (
+    EVENT_TASK_PAUSED,
+    EVENT_TASK_REJECTED,
+    EVENT_TASK_RESUMED,
+    clamp_audit_limit,
+    list_task_audit_events,
+    record_principal_audit_event,
+    resolve_audit_actor,
+)
 from proagent_os.harness.hitl import (
     HitlExecuteBlocked,
     HitlLeaseConflict,
@@ -86,7 +95,7 @@ def _audit_task_decide(
         action,
         task_id,
         tenant.get("id") or "",
-        tenant.get("sub") or tenant.get("id") or "",
+        resolve_audit_actor(tenant),
         tenant.get("role") or "",
         tenant.get("auth_method") or "",
         approval_scope or "",
@@ -154,6 +163,34 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     return _with_execute_receipts([_decode_task_row(row)])[0]
 
 
+@router.get("/{task_id}/audit")
+def get_task_audit(task_id: str, tenant: TenantDep, limit: int = 100) -> dict:
+    """Return durable HITL audit events for one task, oldest first.
+
+    Same tenant scope as ``GET /api/v1/tasks/{task_id}``: the owning tenant
+    (including ``tenant_readonly``) or the admin key. A missing task and a
+    non-admin cross-tenant read both return 404. Requires ``task.read``.
+    Details are stored redacted; this read does not invoke tools or change
+    task status.
+    """
+    enforce(tenant, Permission.TASK_READ)
+    row = _get_owned_task(task_id, tenant)
+    try:
+        events = list_task_audit_events(
+            str(row["tenant_id"]),
+            str(row["id"]),
+            is_admin=bool(tenant.get("is_admin")),
+            limit=clamp_audit_limit(limit),
+        )
+    except TaskNotFound:
+        raise HTTPException(404, "task not found") from None
+    return {
+        "task_id": str(row["id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "events": events,
+    }
+
+
 @router.get("/{task_id}/replay")
 def get_task_replay(task_id: str, tenant: TenantDep) -> dict:
     """Return a redacted, versioned replay bundle for one task.
@@ -182,8 +219,9 @@ def pause_task(task_id: str, body: TaskPause, tenant: TenantDep) -> dict:
     row = _get_owned_task(task_id, tenant)
     if row["tenant_id"] != tenant["id"]:
         raise HTTPException(404, "task not found")
+    was_running = row["status"] == "running"
     try:
-        return get_services().hitl.pause_task(
+        paused = get_services().hitl.pause_task(
             tenant["id"],
             task_id,
             reason=body.reason,
@@ -192,6 +230,15 @@ def pause_task(task_id: str, body: TaskPause, tenant: TenantDep) -> dict:
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    if was_running and paused.get("status") == "awaiting_human":
+        record_principal_audit_event(
+            tenant,
+            EVENT_TASK_PAUSED,
+            tenant_id=str(tenant["id"]),
+            task_id=task_id,
+            details={"reason": paused.get("pause_reason") or body.reason, "manual": True},
+        )
+    return paused
 
 
 @router.post("/{task_id}/resume")
@@ -229,7 +276,7 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     scope = body.scope if body else "once"
     _audit_task_decide("resume", tenant, task_id, approval_scope=scope)
     try:
-        return await get_services().orchestrator.resume_after_hitl(
+        resumed = await get_services().orchestrator.resume_after_hitl(
             tenant["id"],
             task_id,
             actor=tenant["id"],
@@ -247,6 +294,18 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
         raise HTTPException(400, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "task not found") from None
+    record_principal_audit_event(
+        tenant,
+        EVENT_TASK_RESUMED,
+        tenant_id=str(tenant["id"]),
+        task_id=task_id,
+        details={
+            "approval_scope": scope,
+            "reexecute": reexecute,
+            "has_note": bool(note),
+        },
+    )
+    return resumed
 
 
 @router.post("/{task_id}/reject")
@@ -268,7 +327,7 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
     note = (body.note if body else "") or ""
     _audit_task_decide("reject", tenant, task_id)
     try:
-        return get_services().hitl.reject_task(
+        rejected = get_services().hitl.reject_task(
             tenant["id"], task_id, actor=tenant["id"], note=note
         )
     except HitlLeaseConflict as exc:
@@ -277,3 +336,11 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
         raise HTTPException(409, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    record_principal_audit_event(
+        tenant,
+        EVENT_TASK_REJECTED,
+        tenant_id=str(tenant["id"]),
+        task_id=task_id,
+        details={"has_note": bool(note)},
+    )
+    return rejected
