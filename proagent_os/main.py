@@ -26,7 +26,18 @@ templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 async def lifespan(_app: FastAPI):
     get_db()
     get_services()
+    settings = get_settings()
+    if settings.scheduler_enabled:
+        from proagent_os.proactive.scheduler import start_task_schedule_loop
+
+        start_task_schedule_loop(poll_seconds=settings.scheduler_poll_seconds)
     yield
+    try:
+        from proagent_os.proactive.scheduler import stop_task_schedule_loop
+
+        await stop_task_schedule_loop()
+    except Exception:
+        logging.getLogger("proagent").exception("task schedule loop shutdown failed")
     if get_services.cache_info().currsize:
         try:
             await get_services().background.shutdown(timeout_s=10.0)

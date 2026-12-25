@@ -198,6 +198,48 @@ class MonitorCreate(BaseModel):
     interval_seconds: int = 60
 
 
+class TaskScheduleCreate(BaseModel):
+    """POST body for ``/api/v1/schedules``. Exactly one of cron or interval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    goal: str
+    context: Dict[str, Any] = Field(default_factory=dict)
+    session_id: Optional[str] = None
+    cron_expr: Optional[str] = None
+    interval_seconds: Optional[int] = None
+    timezone: str = "UTC"
+    overlap_policy: Literal["skip", "allow"] = "skip"
+    max_runs: Optional[int] = Field(default=None, ge=1)
+    enabled: bool = True
+
+
+class TaskScheduleUpdate(BaseModel):
+    """PATCH body for ``/api/v1/schedules/{schedule_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    goal: Optional[str] = None
+    context: Optional[Dict[str, Any]] = None
+    session_id: Optional[str] = None
+    cron_expr: Optional[str] = None
+    interval_seconds: Optional[int] = None
+    timezone: Optional[str] = None
+    overlap_policy: Optional[Literal["skip", "allow"]] = None
+    max_runs: Optional[int] = Field(default=None, ge=1)
+    enabled: Optional[bool] = None
+
+
+class TaskScheduleTrigger(BaseModel):
+    """POST body for ``/api/v1/schedules/{schedule_id}/trigger``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+
+
 class RecommendationDecide(BaseModel):
     status: Literal["approved", "rejected", "executed"]
 

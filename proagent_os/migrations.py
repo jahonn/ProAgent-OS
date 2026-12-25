@@ -729,6 +729,47 @@ def _migration_0023_tenant_api_keys(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_API_KEYS_SQL)
 
 
+# Per-tenant recurring task schedules. Exactly one of ``cron_expr`` or
+# ``interval_seconds`` is set. ``next_run_at`` / ``last_run_at`` are ISO-8601
+# UTC. ``overlap_policy`` is ``skip`` (default) or ``allow``. When
+# ``run_count >= max_runs`` the row is auto-disabled.
+_TASK_SCHEDULES_SQL = """
+CREATE TABLE IF NOT EXISTS task_schedules (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    session_id TEXT,
+    cron_expr TEXT,
+    interval_seconds INTEGER,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    overlap_policy TEXT NOT NULL DEFAULT 'skip' CHECK (overlap_policy IN ('skip', 'allow')),
+    max_runs INTEGER,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    next_run_at TEXT,
+    last_run_at TEXT,
+    last_task_id TEXT,
+    last_status TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (
+        (cron_expr IS NOT NULL AND interval_seconds IS NULL)
+        OR (cron_expr IS NULL AND interval_seconds IS NOT NULL AND interval_seconds >= 60)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_schedules_tenant_enabled_next
+    ON task_schedules(tenant_id, enabled, next_run_at);
+"""
+
+
+def _migration_0024_task_schedules(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TASK_SCHEDULES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -753,6 +794,7 @@ MIGRATIONS: List[Migration] = [
     Migration(21, "0021_usage_ledger_cache_tokens", _migration_0021_usage_ledger_cache_tokens),
     Migration(22, "0022_kb_fts5", _migration_0022_kb_fts5),
     Migration(23, "0023_tenant_api_keys", _migration_0023_tenant_api_keys),
+    Migration(24, "0024_task_schedules", _migration_0024_task_schedules),
 ]
 
 
