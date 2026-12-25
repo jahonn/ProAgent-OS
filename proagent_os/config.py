@@ -207,6 +207,13 @@ class Settings(BaseSettings):
     # Optional Agent Card ``url`` override. Empty falls back to the request
     # base URL plus ``/api/v1/a2a``. A bare origin is rewritten to that path.
     a2a_public_url: str = ""
+    # Opt-in OpenAI-compatible gateway. Default false so ``GET /v1/models``
+    # and ``POST /v1/chat/completions`` return HTTP 404 and existing REST,
+    # A2A, MCP, auth, RBAC, and harness behavior stay unchanged. When true,
+    # OpenAI SDKs, Open WebUI, Cursor, or LiteLLM can point ``base_url`` at
+    # this process and inherit tenant auth, the task pipeline, DLP, HITL,
+    # usage metering, and the response cache.
+    openai_compat_enabled: bool = False
     # Opt-in context-isolated sub-agent delegation (``delegate_subagent``).
     # Default false so existing runs and tests never register the tool.
     # See docs/ARCHITECTURE.md.
@@ -942,7 +949,7 @@ class Settings(BaseSettings):
                 return False
         return value
 
-    @field_validator("a2a_enabled", "mcp_server_enabled", mode="before")
+    @field_validator("a2a_enabled", "mcp_server_enabled", "openai_compat_enabled", mode="before")
     @classmethod
     def _coerce_a2a_enabled(cls, value: object) -> object:
         if value is None or value == "":

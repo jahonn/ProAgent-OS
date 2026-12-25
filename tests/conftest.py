@@ -138,6 +138,9 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_A2A_PUBLIC_URL", "")
     # MCP Streamable HTTP server stays off so POST /api/v1/mcp remains 404.
     monkeypatch.setenv("PROAGENT_MCP_SERVER_ENABLED", "false")
+    # OpenAI-compatible gateway stays off so GET /v1/models and
+    # POST /v1/chat/completions remain 404.
+    monkeypatch.setenv("PROAGENT_OPENAI_COMPAT_ENABLED", "false")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")

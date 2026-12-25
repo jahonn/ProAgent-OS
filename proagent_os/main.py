@@ -4,7 +4,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -88,11 +88,34 @@ def create_app() -> FastAPI:
     # PROAGENT_A2A_ENABLED is true.
     app.include_router(a2a_discovery_router)
 
+    from proagent_os.api.openai_compat import (
+        dlp_blocked_to_openai,
+        http_exception_to_openai,
+        is_openai_compat_path,
+        router as openai_compat_router,
+    )
+
+    # OpenAI-compatible /v1/models and /v1/chat/completions. Handlers return
+    # 404 unless PROAGENT_OPENAI_COMPAT_ENABLED is true.
+    app.include_router(openai_compat_router, prefix="/v1", tags=["openai-compat"])
+
     from proagent_os.harness.dlp import DlpBlockedError
 
     @app.exception_handler(DlpBlockedError)
-    async def _dlp_blocked_handler(_request: Request, exc: DlpBlockedError) -> JSONResponse:
+    async def _dlp_blocked_handler(request: Request, exc: DlpBlockedError) -> JSONResponse:
+        if is_openai_compat_path(request.url.path):
+            return dlp_blocked_to_openai(exc)
         return JSONResponse(status_code=400, content=exc.public_detail())
+
+    @app.exception_handler(HTTPException)
+    async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        if is_openai_compat_path(request.url.path):
+            return http_exception_to_openai(exc)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=dict(exc.headers or {}),
+        )
     # Last added middleware runs first. Tracing wraps the rate limit so a 429
     # is still a span when OpenTelemetry is enabled. Disabled, this is a no-op
     # and does not import opentelemetry.
