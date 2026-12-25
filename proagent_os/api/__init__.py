@@ -12,10 +12,12 @@ from proagent_os.api import (
     tasks,
     tenants,
     usage,
+    webhooks,
 )
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(tenants.router, prefix="/tenants", tags=["tenants"])
+api_router.include_router(webhooks.router, prefix="/tenants", tags=["webhooks"])
 api_router.include_router(agents.router, prefix="/agents", tags=["agents"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])

@@ -1217,7 +1217,26 @@ class TaskHitlService:
             reason_s[:120],
             checkpoint_is_resumable(ckpt),
         )
-        return self._require(tenant_id, task_id)
+        paused = self._require(tenant_id, task_id)
+        try:
+            from proagent_os.harness.webhooks import (
+                EVENT_HITL_PAUSED,
+                dispatch_task_lifecycle,
+            )
+
+            dispatch_task_lifecycle(
+                tenant_id,
+                EVENT_HITL_PAUSED,
+                paused,
+                extra={"pause_reason": paused.get("pause_reason") or reason_s},
+            )
+        except Exception:
+            logger.exception(
+                "webhook hitl.paused dispatch failed task_id=%s tenant_id=%s",
+                task_id,
+                tenant_id,
+            )
+        return paused
 
     def resume_task(
         self,
@@ -1302,7 +1321,34 @@ class TaskHitlService:
             actor or "",
             reopen,
         )
-        return self._require(tenant_id, task_id)
+        resumed = self._require(tenant_id, task_id)
+        try:
+            from proagent_os.harness.webhooks import (
+                EVENT_HITL_RESUMED,
+                EVENT_TASK_COMPLETED,
+                dispatch_task_lifecycle,
+            )
+
+            dispatch_task_lifecycle(
+                tenant_id,
+                EVENT_HITL_RESUMED,
+                resumed,
+                extra={"reopen": bool(reopen), "hitl_decision": "approved"},
+            )
+            if not reopen:
+                dispatch_task_lifecycle(
+                    tenant_id,
+                    EVENT_TASK_COMPLETED,
+                    resumed,
+                    extra={"hitl": "stub", "hitl_decision": "approved"},
+                )
+        except Exception:
+            logger.exception(
+                "webhook hitl.resumed dispatch failed task_id=%s tenant_id=%s",
+                task_id,
+                tenant_id,
+            )
+        return resumed
 
     def store_approved_tools(
         self,
@@ -1674,7 +1720,26 @@ class TaskHitlService:
                 actor or "",
                 lease.fence_token,
             )
-            return self._require(tenant_id, task_id)
+            rejected = self._require(tenant_id, task_id)
+            try:
+                from proagent_os.harness.webhooks import (
+                    EVENT_HITL_REJECTED,
+                    dispatch_task_lifecycle,
+                )
+
+                dispatch_task_lifecycle(
+                    tenant_id,
+                    EVENT_HITL_REJECTED,
+                    rejected,
+                    extra={"hitl_decision": "rejected"},
+                )
+            except Exception:
+                logger.exception(
+                    "webhook hitl.rejected dispatch failed task_id=%s tenant_id=%s",
+                    task_id,
+                    tenant_id,
+                )
+            return rejected
 
     def _require(self, tenant_id: str, task_id: str) -> Dict[str, Any]:
         row = self.get_task(tenant_id, task_id)

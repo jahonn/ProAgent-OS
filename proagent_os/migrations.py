@@ -433,6 +433,50 @@ def _migration_0014_session_tool_grants(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _SESSION_TOOL_GRANTS_SQL)
 
 
+# Per-tenant signed outbound lifecycle webhooks. Empty table means a tenant
+# has no outbound webhook I/O. ``secret`` is the HMAC signing key: it is
+# returned once on create and never listed. Delivery rows record the
+# attempt outcome without storing the secret or the raw request body.
+_TENANT_WEBHOOKS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_webhooks (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    events_json TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_webhooks_tenant
+    ON tenant_webhooks(tenant_id, enabled);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    webhook_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('delivered', 'failed', 'skipped_ssrf')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    http_status INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (webhook_id) REFERENCES tenant_webhooks(id),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook
+    ON webhook_deliveries(webhook_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_tenant
+    ON webhook_deliveries(tenant_id, created_at);
+"""
+
+
 def _migration_0015_task_structured_output(conn: sqlite3.Connection) -> None:
     """Persist opt-in JSON Schema output on the task row.
 
@@ -460,6 +504,10 @@ def _migration_0015_task_structured_output(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_0016_tenant_webhooks(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_WEBHOOKS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -476,6 +524,7 @@ MIGRATIONS: List[Migration] = [
     Migration(13, "0013_tenant_mcp_servers", _migration_0013_tenant_mcp_servers),
     Migration(14, "0014_session_tool_grants", _migration_0014_session_tool_grants),
     Migration(15, "0015_task_structured_output", _migration_0015_task_structured_output),
+    Migration(16, "0016_tenant_webhooks", _migration_0016_tenant_webhooks),
 ]
 
 

@@ -554,6 +554,34 @@ server is logged and skipped; the rest of the run continues.
 cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
 `tenant.mcp_server.deleted`. Details: [TOOLS.md](TOOLS.md).
 
+## Per-tenant lifecycle webhooks (opt-in)
+
+Tenants may register signed outbound webhooks in `tenant_webhooks`
+(migration `0016`). Supported events are `task.completed`, `task.failed`,
+`hitl.paused`, `hitl.resumed`, and `hitl.rejected`. `events_json` is a
+JSON list of those names or `["*"]`. A tenant with no enabled rows does
+no webhook network I/O and does not add task latency.
+
+Each delivery POSTs a secret-redacted JSON body and signs
+`{timestamp}.{raw_json_body}` with HMAC-SHA256. Headers are
+`X-ProAgent-Event`, `X-ProAgent-Delivery`, `X-ProAgent-Timestamp`, and
+`X-ProAgent-Signature: t=<unix_ts>,v1=<hex>`. The signing secret is
+minted as `whsec_…` when the caller omits one, returned only on create,
+and never listed. `verify_webhook_signature` checks the header with
+`hmac.compare_digest` and a default 300s timestamp window.
+
+URLs reuse the MCP client's SSRF / private-IP / DNS-rebinding checks on
+save and again at delivery. Private and metadata addresses are refused
+unless `PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS=true`. Delivery uses a
+bounded timeout (`PROAGENT_WEBHOOK_TIMEOUT_S`, default 5s) and retries
+network errors, HTTP 5xx, and 429 up to `PROAGENT_WEBHOOK_MAX_RETRIES`
+(default 2). Other 4xx responses are not retried. Attempts land in
+`webhook_deliveries`. A slow or failing receiver never fails the task:
+dispatch is fire-and-forget on a bounded thread pool.
+`GET`/`POST`/`DELETE /api/v1/tenants/{id}/webhooks` and
+`GET .../webhooks/{webhook_id}/deliveries` reuse `tenant.policy.read` /
+`tenant.policy.write` and the approval-policy cross-tenant 404.
+
 ## Real-time task execution stream (SSE)
 
 `POST /api/v1/tasks/stream` accepts the same JSON body as
@@ -726,6 +754,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
+| Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
 | Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
 | W3C TraceContext plus OpenTelemetry GenAI semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=memory|jsonl|otlp_http`, default `none`), plus usage metering including golden `eval_run` (quantity = cases evaluated). Zero new dependency; optional SDK extra remains available | Hosted LangSmith/ADK eval runs and dashboards |
 
@@ -746,6 +775,7 @@ for fixture layout and matching rules.
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/guardrails.py` — pre-tool / post-tool guardrail protocol, engine, and opt-in env builtins
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
+- `proagent_os/harness/webhooks.py` — per-tenant signed lifecycle webhooks, SSRF checks, retries, delivery log
 - `proagent_os/harness/session_grants.py` — session-wide HITL tool grants (`session_tool_grants`, TTL, revoke)
 - `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens
