@@ -24,7 +24,7 @@ from proagent_os.client import (
     SSEEvent,
     parse_sse_text,
 )
-from proagent_os.cli import main as cli_main
+from proagent_os.cli import _regression_failed_run, main as cli_main
 from proagent_os.config import get_settings
 from proagent_os.main import create_app
 from proagent_os.rbac import Role, set_tenant_role
@@ -76,6 +76,30 @@ def _task_id(payload: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # SSE parser
 # ---------------------------------------------------------------------------
+
+
+def test_regression_gate_honors_successful_threshold_without_baseline() -> None:
+    passing = {
+        "regression_gate_passed": True,
+        "passed": False,
+        "pass_rate": 0.9,
+        "failed_cases": 1,
+        "regression_summary": {"thresholds": {"min_pass_rate": 0.8}},
+    }
+    assert _regression_failed_run(passing, baseline_supplied=False) is False
+    assert _regression_failed_run(passing, baseline_supplied=True) is False
+
+    failing = dict(passing)
+    failing["regression_gate_passed"] = False
+    failing["pass_rate"] = 0.7
+    assert _regression_failed_run(failing, baseline_supplied=False) is True
+
+    unknown_gate = {
+        "pass_rate": 0.7,
+        "failed_cases": 1,
+        "regression_summary": {"thresholds": {"min_pass_rate": 0.8}},
+    }
+    assert _regression_failed_run(unknown_gate, baseline_supplied=False) is True
 
 
 def test_sse_parser_decodes_json_and_falls_back_to_string() -> None:
@@ -884,3 +908,42 @@ def test_cli_compare_fail_on_regression(live_api: str) -> None:
     )
     assert code == 1
     assert key not in err
+
+
+def test_cli_fail_on_regression_allows_pass_rate_above_threshold(live_api: str) -> None:
+    tenant = _create_tenant_http(live_api, "CLI Threshold Co")
+    key = tenant["api_key"]
+    headers = {"Authorization": f"Bearer {key}"}
+    suite = httpx.post(
+        f"{live_api}/api/v1/evals/suites",
+        headers=headers,
+        json={
+            "name": "partial pass suite",
+            "graders": [{"type": "contains", "value": "MockLLM"}],
+            "thresholds": {"min_pass_rate": 0.5},
+        },
+        timeout=10,
+    ).json()
+    httpx.post(
+        f"{live_api}/api/v1/evals/suites/{suite['id']}/cases",
+        headers=headers,
+        json={"goal": "Summarize conversion"},
+        timeout=10,
+    )
+    httpx.post(
+        f"{live_api}/api/v1/evals/suites/{suite['id']}/cases",
+        headers=headers,
+        json={
+            "goal": "Summarize conversion",
+            "assertions": [{"type": "contains", "value": "this-string-is-absent"}],
+        },
+        timeout=10,
+    )
+    prefix = ["--base-url", live_api, "--api-key", key, "--json"]
+    code, out, err = _run_cli(
+        prefix + ["evals", "run", suite["id"], "--fail-on-regression"]
+    )
+    payload = json.loads(out)
+    assert payload["pass_rate"] == 0.5
+    assert payload["regression_gate_passed"] is True
+    assert code == 0, err + out

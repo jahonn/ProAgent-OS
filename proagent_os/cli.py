@@ -217,8 +217,13 @@ def build_parser() -> argparse.ArgumentParser:
 def _regression_failed_run(run: Any, *, baseline_supplied: bool) -> bool:
     if not isinstance(run, dict):
         return True
-    if run.get("regression_gate_passed") is False:
+    gate = run.get("regression_gate_passed")
+    if gate is False:
         return True
+    # Honor an explicit server gate, including suites whose min_pass_rate
+    # allows some failed cases. Fallbacks apply only when the gate is absent.
+    if gate is True:
+        return False
     if baseline_supplied:
         return False
     if run.get("passed") is False:
@@ -233,7 +238,12 @@ def _regression_failed_run(run: Any, *, baseline_supplied: bool) -> bool:
         and float(pass_rate) + 1e-12 < float(thresholds["min_pass_rate"])
     ):
         return True
-    if pass_rate is not None and float(pass_rate) < 1.0 and run.get("failed_cases"):
+    if (
+        pass_rate is not None
+        and float(pass_rate) < 1.0
+        and run.get("failed_cases")
+        and not (isinstance(thresholds, dict) and thresholds.get("min_pass_rate") is not None)
+    ):
         return True
     return False
 
