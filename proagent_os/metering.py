@@ -76,6 +76,80 @@ def llm_token_quantity(response: Any) -> int:
     return 0
 
 
+# USD per 1M tokens. Matches the default ``gpt-4o-mini`` list prices so a
+# cost cap is comparable when the provider usage block has no ``cost_usd``.
+# Mock runs use the same token estimate as ``llm_token_quantity``.
+_DEFAULT_INPUT_USD_PER_MILLION = 0.15
+_DEFAULT_OUTPUT_USD_PER_MILLION = 0.60
+
+
+def llm_usage_breakdown(response: Any, messages: Any = None) -> Dict[str, int]:
+    """Prompt / completion / total tokens for one chat response.
+
+    ``total_tokens`` matches :func:`llm_token_quantity` so a run budget and
+    ``usage_events`` ``llm_tokens`` rows stay aligned. When the provider omits
+    a usage block, prompt tokens are estimated from message text
+    (``len // 4``) and completion tokens take the remainder of the metered
+    total.
+    """
+    usage = getattr(response, "usage", None) or {}
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    total = llm_token_quantity(response)
+    if prompt or completion:
+        if usage.get("total_tokens") is None:
+            total = max(0, prompt + completion)
+        return {
+            "prompt_tokens": max(0, prompt),
+            "completion_tokens": max(0, completion),
+            "total_tokens": max(0, total),
+        }
+    prompt_est = 0
+    if messages:
+        text = ""
+        for message in messages:
+            text += str(getattr(message, "content", None) or "")
+        prompt_est = max(0, len(text) // 4)
+        if prompt_est > total:
+            prompt_est = total
+    completion_est = max(0, total - prompt_est)
+    return {
+        "prompt_tokens": prompt_est,
+        "completion_tokens": completion_est,
+        "total_tokens": max(0, total),
+    }
+
+
+def estimate_llm_cost_usd(
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    usage: Optional[Dict[str, Any]] = None,
+) -> float:
+    """Estimated USD for one chat call.
+
+    Prefers ``usage.cost_usd`` / ``usage.cost`` / ``usage.total_cost`` when the
+    provider sends a number. Otherwise uses the default per-million rates
+    above. The result is a stub estimate, not an invoice.
+    """
+    block = usage or {}
+    for key in ("cost_usd", "cost", "total_cost"):
+        raw = block.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            continue
+    prompt = max(0, int(prompt_tokens or 0))
+    completion = max(0, int(completion_tokens or 0))
+    cost = (
+        prompt * _DEFAULT_INPUT_USD_PER_MILLION
+        + completion * _DEFAULT_OUTPUT_USD_PER_MILLION
+    ) / 1_000_000.0
+    return max(0.0, cost)
+
+
 def record_usage(tenant_id: str, kind: str, quantity: int = 1) -> Dict[str, Any]:
     """Insert one usage event. ``quantity`` is a non-negative integer."""
     if kind not in USAGE_KINDS:

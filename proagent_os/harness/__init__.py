@@ -19,6 +19,7 @@ from proagent_os.harness.loop import (
 )
 from proagent_os.harness.orchestrator import Orchestrator
 from proagent_os.harness.registry import AgentRegistry
+from proagent_os.harness.budget import RunBudget
 from proagent_os.harness.replan import observations_summary, should_replan, step_looks_failed
 
 __all__ = [
@@ -42,4 +43,5 @@ __all__ = [
     "observations_summary",
     "should_replan",
     "step_looks_failed",
+    "RunBudget",
 ]

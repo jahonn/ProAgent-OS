@@ -75,6 +75,17 @@ MOCK_JUDGE_FAIL_RATIONALE = (
 )
 _JUDGE_SYSTEM_MARKER = "you are an evaluation judge"
 
+# Stable verdicts for PROAGENT_REPLAN_JUDGE=llm under the mock provider.
+# The system-prompt marker must stay aligned with harness/replan.py REPLAN_JUDGE_SYSTEM.
+MOCK_REPLAN_SUFFICIENT_REASON = (
+    "Mock sufficiency judge: specialist observations are present and usable."
+)
+MOCK_REPLAN_INSUFFICIENT_REASON = (
+    "Mock sufficiency judge: observations are empty or failed."
+)
+MOCK_REPLAN_FOLLOW_UP_HINT = "Gather missing facts and retry failed specialist steps."
+_REPLAN_JUDGE_SYSTEM_MARKER = "you are a sufficiency judge"
+
 # Console "Run mock approval" includes this token. Other mock prompts ignore it.
 # The planner then asks for one analyst step, and that specialist calls
 # request_run_approval before emit_recommendation. Not a harness change.
@@ -95,6 +106,16 @@ def _is_eval_judge_request(messages: List[LLMMessage]) -> bool:
     """True when the call is the golden-task judge, not a planner or summarizer."""
     for message in messages:
         if message.role == "system" and _JUDGE_SYSTEM_MARKER in (message.content or "").lower():
+            return True
+    return False
+
+
+def _is_replan_judge_request(messages: List[LLMMessage]) -> bool:
+    """True when the call is the plan-and-replan sufficiency judge."""
+    for message in messages:
+        if message.role == "system" and _REPLAN_JUDGE_SYSTEM_MARKER in (
+            message.content or ""
+        ).lower():
             return True
     return False
 
@@ -146,6 +167,51 @@ def _mock_judge_content(messages: List[LLMMessage]) -> str:
     return json.dumps({"passed": passed, "rationale": rationale}, ensure_ascii=False)
 
 
+def _mock_replan_sufficient(user_text: str) -> bool:
+    try:
+        data = json.loads(user_text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    observations = data.get("observations")
+    if not isinstance(observations, dict):
+        return False
+    steps = observations.get("step_results")
+    if not isinstance(steps, list) or not steps:
+        return False
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        if step.get("failed") is True:
+            return False
+        result = str(step.get("result") or "").strip()
+        if not result:
+            return False
+    return True
+
+
+def _mock_replan_judge_content(messages: List[LLMMessage]) -> str:
+    user_text = ""
+    for message in messages:
+        if message.role == "user" and message.content:
+            user_text = message.content
+    sufficient = _mock_replan_sufficient(user_text)
+    if sufficient:
+        payload = {
+            "sufficient": True,
+            "reason": MOCK_REPLAN_SUFFICIENT_REASON,
+            "follow_up_hint": "",
+        }
+    else:
+        payload = {
+            "sufficient": False,
+            "reason": MOCK_REPLAN_INSUFFICIENT_REASON,
+            "follow_up_hint": MOCK_REPLAN_FOLLOW_UP_HINT,
+        }
+    return json.dumps(payload, ensure_ascii=False)
+
+
 class MockLLMProvider(LLMProvider):
     """Deterministic offline LLM stub with native multi-step tool_calls."""
 
@@ -162,6 +228,10 @@ class MockLLMProvider(LLMProvider):
         # Judge and compaction calls must stay short deterministic completions.
         if _is_eval_judge_request(messages):
             return LLMResponse(content=_mock_judge_content(messages), model="mock-eval-judge")
+        if _is_replan_judge_request(messages):
+            return LLMResponse(
+                content=_mock_replan_judge_content(messages), model="mock-replan-judge"
+            )
         if _is_compaction_summary_request(messages):
             return LLMResponse(content=MOCK_COMPACTION_SUMMARY, model="mock-compaction")
 
