@@ -44,7 +44,7 @@ These capabilities are on current `main`. Defaults stay conservative so mock dem
 | **4. MCP Integration** | Opt-in stdio and Streamable HTTP MCP client (`PROAGENT_MCP_ENABLED`, `PROAGENT_MCP_SERVERS`) with SSRF / DNS-rebinding defense. Per-tenant isolated Streamable HTTP MCP servers (`tenant_mcp_servers`, `GET /api/v1/tenants/{id}/mcp-servers`, `PUT`/`DELETE /api/v1/tenants/{id}/mcp-servers/{server_name}`). Private hosts stay blocked unless `PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS=true`. |
 | **5. Observability & Evaluation** | Structured run replay bundle export (`GET /api/v1/tasks/{id}/replay`) and offline tool-stub eval (`python -m proagent_os.harness.replay`, `proagent_os/harness/replay.py`). Real-time SSE task execution stream (`POST /api/v1/tasks/stream`, `text/event-stream`) with typed lifecycle events. Zero-dependency OpenTelemetry GenAI semantic-convention tracing (`invoke_agent`, `chat`, `execute_tool`, W3C `traceparent`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=otlp_http`, `PROAGENT_OTEL_ENDPOINT`) to collectors that accept JSON, including Jaeger, Grafana Tempo, and Langfuse. Phoenix's documented HTTP intake is protobuf; put an OpenTelemetry Collector in front. Optional SDK extra remains available. Opt-in per-tenant daily/monthly token, USD, and task quotas (`GET /api/v1/tenants/me/usage`, `GET`/`PUT`/`DELETE /api/v1/tenants/me/quota`); a reached limit returns HTTP 429 with `Retry-After` on task create and stream. Cached-token usage (`cached_input_tokens`, `cache_write_tokens`, `cache_hit_rate`) is included in run budgets, tenant usage, OTel GenAI spans, and replay export. |
 
-CI on `main`: `pytest -q` with `PROAGENT_LLM_PROVIDER=mock` reports **644 passed, 2 skipped** on Python 3.11 and 3.12.
+CI on `main`: `pytest -q` with `PROAGENT_LLM_PROVIDER=mock` reports **662 passed, 2 skipped** on Python 3.11 and 3.12.
 
 ## Quick start (mock LLM)
 
@@ -474,6 +474,7 @@ The admin key is role `admin`. A new tenant key is role `tenant_operator`. An ad
 - `GET` / `DELETE /api/v1/sessions/{session_id}/approval-grants` lists or revokes session grants for the caller's tenant. DELETE accepts optional `?tool_name=`. Requires `task.decide`.
 - `POST /api/v1/kb/ingest/url|text|file` · `POST /api/v1/kb/search`
 - `POST` / `GET /api/v1/memories` · `GET /api/v1/memories/search` · `GET` / `DELETE /api/v1/memories/{id}` — tenant/session long-term memories. Reads require `task.read`; writes require `task.write`. Optional `memory_key` upserts a named fact.
+- `POST` / `GET /api/v1/schedules` · `GET` / `PATCH` / `DELETE /api/v1/schedules/{id}` · `POST .../pause|resume|trigger` — per-tenant cron or interval task schedules. Reads require `task.read`; writes require `task.write`; trigger requires `task.run`. Opt-in poller: `PROAGENT_SCHEDULER_ENABLED` (default `false`).
 - `GET /api/v1/skills` · `POST /api/v1/skills/{id}/invoke`
 - `POST /api/v1/monitors` · `POST /api/v1/monitors/{id}/run`
 - `GET /api/v1/recommendations` · `POST .../approve|reject|decide` — strict transitions (`pending` → `approved`/`rejected`, `approved` → `executed`). Approve may include `execution: {ok, mode, error?}`. A failed webhook stays `approved` (HTTP 200) and writes `execute_failed`. Illegal transitions are HTTP 400.
@@ -487,7 +488,7 @@ pip install -e .
 pytest -q
 ```
 
-CI runs `pytest -q` on Python 3.11 and 3.12 with `PROAGENT_LLM_PROVIDER=mock`. On current `main` that suite reports **644 passed, 2 skipped**. It does not install the `vec` or `otel` extras. The sqlite-vec extension test is marked `sqlite_vec` and skips when the package is missing or the extension cannot load. Blob-store and index-wiring tests still run. OpenTelemetry tests keep the SDK import off unless `PROAGENT_OTEL_ENABLED=true`.
+CI runs `pytest -q` on Python 3.11 and 3.12 with `PROAGENT_LLM_PROVIDER=mock`. On current `main` that suite reports **662 passed, 2 skipped**. It does not install the `vec` or `otel` extras. The sqlite-vec extension test is marked `sqlite_vec` and skips when the package is missing or the extension cannot load. Blob-store and index-wiring tests still run. OpenTelemetry tests keep the SDK import off unless `PROAGENT_OTEL_ENABLED=true`.
 
 ## Contributing
 

@@ -460,6 +460,11 @@ def test_task_read_scoped_key_cannot_mutate_remaining_tenant_routes():
                 {"action_id": "act_1", "metric_name": "lift", "value": 0.1},
             ),
             ("post", "/api/v1/skills/analyst/invoke", {"arguments": {"evidence": "kb"}}),
+            (
+                "post",
+                "/api/v1/schedules",
+                {"name": "blocked", "goal": "no", "interval_seconds": 60},
+            ),
         )
         for method, path, body in mutating:
             denied = getattr(client, method)(path, headers=reader_headers, json=body)

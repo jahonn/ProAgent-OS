@@ -1111,6 +1111,10 @@ Migration `0022_kb_fts5` adds document `metadata_json` / `tags_json` and a tenan
 
 In `hybrid` mode the FTS5 BM25 list and the existing vector/semantic list are fused with Reciprocal Rank Fusion: `score = sum(1 / (k + rank_i))` with `k = PROAGENT_KB_RRF_K` (default 60). Each hit keeps `chunk_id`, `document_id`, `title`, `source`, `chunk_index`, `score`, and `content`, and adds `doc_id`, `snippet`, and `retrieval_methods`.
 
+## Per-tenant recurring task schedules
+
+Migration `0024_task_schedules` stores per-tenant cron or interval schedules. `proagent_os/proactive/scheduler.py` parses 5-field cron with the stdlib, evaluates the next run in the schedule timezone, and claims due rows with a conditional update. `POST /api/v1/schedules` creates a row; pause/resume/trigger manage it. The FastAPI lifespan starts the poller only when `PROAGENT_SCHEDULER_ENABLED=true`.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1118,6 +1122,7 @@ In `hybrid` mode the FTS5 BM25 list and the existing vector/semantic list are fu
 - `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
 - `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
+- `proagent_os/proactive/scheduler.py` — monitor poller plus per-tenant cron / interval task schedules
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

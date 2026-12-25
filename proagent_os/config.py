@@ -190,6 +190,11 @@ class Settings(BaseSettings):
     # Invalid or empty values fall back to the defaults. See docs/ARCHITECTURE.md.
     bg_max_concurrency: int = 4
     bg_max_queue: int = 64
+    # Opt-in background poller for per-tenant cron / interval task schedules.
+    # Default false so tests and default runs do not start the loop.
+    # See docs/RECIPES.md.
+    scheduler_enabled: bool = False
+    scheduler_poll_seconds: float = 15.0
     # SSE task stream keepalives. Idle longer than this many seconds emits
     # ``: keepalive``. 0 disables heartbeats. Default 15s. Tests may lower it.
     sse_heartbeat_s: float = 15.0
@@ -849,6 +854,39 @@ class Settings(BaseSettings):
             return 1.0
         if parsed > 3600.0:
             return 3600.0
+        return parsed
+
+    @field_validator("scheduler_enabled", mode="before")
+    @classmethod
+    def _coerce_scheduler_enabled(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("scheduler_poll_seconds", mode="before")
+    @classmethod
+    def _coerce_scheduler_poll_seconds(cls, value: object) -> object:
+        default = 15.0
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed != parsed or parsed <= 0:
+            return default
         return parsed
 
     @field_validator("sse_heartbeat_s", mode="before")

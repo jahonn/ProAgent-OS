@@ -639,3 +639,41 @@ clamped to 7 days. `DELETE /api/v1/tenants/me/keys/${KEY_ID}` revokes
 immediately. Cross-tenant or missing ids return 404. Details:
 [AUTH.md](AUTH.md) and [DATABASE.md](DATABASE.md).
 
+## 18. Per-tenant recurring cron / interval task schedules
+
+Create a tenant-scoped schedule with either a 5-field cron expression or
+an interval of at least 60 seconds. Cron is evaluated in the schedule's
+IANA timezone (`UTC` by default) and stored as the next UTC `next_run_at`.
+The background poller stays off unless you opt in.
+
+```bash
+export PROAGENT_SCHEDULER_ENABLED=true
+export PROAGENT_SCHEDULER_POLL_SECONDS=15
+```
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/schedules \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"weekday-digest","goal":"Summarize overnight tickets","cron_expr":"0 9 * * 1-5","timezone":"Asia/Shanghai","overlap_policy":"skip","max_runs":30}'
+```
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/schedules \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"hourly-scan","goal":"Scan KB for stale pages","interval_seconds":3600}'
+```
+
+`GET /api/v1/schedules` lists this tenant's rows (`?enabled=true|false`).
+`PATCH /api/v1/schedules/{id}` updates cadence fields and recomputes
+`next_run_at`. `POST .../pause` and `POST .../resume` disable or re-enable
+the row; resume recomputes `next_run_at` from now. `POST .../trigger`
+runs immediately (`{"force":true}` ignores overlap skip). Reads require
+`task.read`. Writes require `task.write`. Trigger requires `task.run`.
+A scoped key with only `task.read` receives HTTP 403 on mutations.
+Default `overlap_policy=skip` records `last_status=skipped_overlap` when
+`last_task_id` is still active. When `run_count` reaches `max_runs`, the
+row is disabled. Fired tasks include `_schedule_id` and `_schedule_name`
+in the schedule context. Details: [DATABASE.md](DATABASE.md).
+

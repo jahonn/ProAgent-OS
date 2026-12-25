@@ -126,6 +126,9 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_IDEMPOTENCY_TTL_S", "86400")
     monkeypatch.setenv("PROAGENT_BG_MAX_CONCURRENCY", "4")
     monkeypatch.setenv("PROAGENT_BG_MAX_QUEUE", "64")
+    # Recurring task-schedule poller stays off so pytest does not fire due rows.
+    monkeypatch.setenv("PROAGENT_SCHEDULER_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_SCHEDULER_POLL_SECONDS", "15")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.

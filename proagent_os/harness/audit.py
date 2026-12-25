@@ -42,6 +42,13 @@ EVENT_QUOTA_EXCEEDED = "quota.exceeded"
 EVENT_API_KEY_CREATED = "api_key.created"
 EVENT_API_KEY_ROTATED = "api_key.rotated"
 EVENT_API_KEY_REVOKED = "api_key.revoked"
+EVENT_SCHEDULE_CREATED = "schedule.created"
+EVENT_SCHEDULE_UPDATED = "schedule.updated"
+EVENT_SCHEDULE_DELETED = "schedule.deleted"
+EVENT_SCHEDULE_PAUSED = "schedule.paused"
+EVENT_SCHEDULE_RESUMED = "schedule.resumed"
+EVENT_SCHEDULE_TRIGGERED = "schedule.triggered"
+EVENT_SCHEDULE_SKIPPED_OVERLAP = "schedule.skipped_overlap"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.
