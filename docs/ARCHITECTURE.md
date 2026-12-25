@@ -27,7 +27,7 @@ flowchart LR
 
 | Phase | Wire value | Who | Notes |
 | --- | --- | --- | --- |
-| Plan | `plan` | Planner agent (text-only) | Emits JSON steps `{agent, goal, tools}` |
+| Plan | `plan` | Planner agent (text-only) | Emits JSON steps `{agent, goal, tools}`; optional `id` and `depends_on` |
 | Specialist | `specialist` | Researcher / analyst / vertical | One LLM turn; may request tools |
 | Tool | `tool` | Tool registry | Execute, return observation to the specialist |
 | Aggregate | `aggregate` | Aggregator (text-only) | Synthesize step results |
@@ -441,13 +441,24 @@ flowchart LR
 | Planner input | Prior plan JSON + observations summary; LLM `follow_up_hint` is appended when the judge says insufficient |
 | Trace | `LoopPhase.REPLAN` decision event + planner output (`replan: true`). LLM path records `judge` (`llm` or `heuristic_fallback`) and `reason` |
 | Budgets | `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` default `0` (unlimited). A positive cap stops extra specialist tool rounds and outer replans, writes `LoopPhase.BUDGET` with `status=budget_exceeded`, and still aggregates the best partial answer |
-| Scope | Whole-plan re-call then re-run steps. DAG replanning (skip succeeded steps) is still planned |
+| DAG order | Optional step `id` and `depends_on`. `order_plan_steps` runs a deterministic topological sort (original index ties). Cycles, duplicate ids, or unknown deps fall back to sequential order |
+| Reuse | On replan, unchanged succeeded steps are skipped (`reused: true` on the specialist trace). Named steps match by `id`; unnamed steps match by normalized `(agent, goal)`. Dependents re-run if any upstream step is new, edited, failed, or re-executed. Reused steps spend no extra `RunBudget` tokens or cost |
+| Scope | Whole-plan re-call, then DAG-ordered execution with selective reuse of succeeded steps |
 
-Code: `proagent_os/harness/replan.py`, `proagent_os/harness/budget.py`, hooks
-in `orchestrator.py`. HITL pause still short-circuits the replan ring (human
-decides next). Token totals reuse `llm_usage_breakdown` so they match
-`usage_events` `llm_tokens` quantities. Cost prefers a provider
-`usage.cost_usd` when present, otherwise a shared per-million estimate.
+Code: `proagent_os/harness/replan.py`, `proagent_os/harness/budget.py`,
+`proagent_os/harness/dag.py`, hooks in `orchestrator.py`. HITL pause still
+short-circuits the replan ring (human decides next). Token totals reuse
+`llm_usage_breakdown` so they match `usage_events` `llm_tokens` quantities.
+Cost prefers a provider `usage.cost_usd` when present, otherwise a shared
+per-million estimate.
+
+A revised plan may keep an unchanged succeeded step with the same `id` or
+the same `(agent, goal)`. The harness injects the cached result for later
+steps and writes a specialist trace row with `reused: true`, `step_id`, and
+`replan_round`. Flat plans without `id` / `depends_on` still run in the
+original sequential order; on replan, unchanged succeeded steps can be
+skipped while newly added or edited steps run. Replay bundles keep
+`schema_version: "1.0"` and copy `reused` / `step_id` / `replan_round`.
 
 ## Tool schema hardening
 
@@ -578,7 +589,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
-| Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited) | DAG replan that skips succeeded steps |
+| Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps | Parallel specialist execution of independent DAG nodes |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
@@ -589,6 +600,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
+- `proagent_os/harness/dag.py` — DAG step ordering, fingerprints, and selective replan reuse
 - `proagent_os/harness/budget.py` — per-run token and cost budget helper
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI

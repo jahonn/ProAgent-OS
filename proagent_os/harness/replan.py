@@ -14,7 +14,8 @@ decides *when* the outer planner should run again.
 Default ``PROAGENT_REPLAN_JUDGE=heuristic`` keeps the original empty/failed
 triggers and makes zero extra LLM calls. ``llm`` asks the configured chat
 client whether observations are sufficient; parse or transport failures
-fall back to the heuristic. DAG replanning is still out of scope.
+fall back to the heuristic. DAG ordering and selective reuse of
+succeeded steps live in ``proagent_os.harness.dag``.
 See docs/ARCHITECTURE.md.
 """
 
