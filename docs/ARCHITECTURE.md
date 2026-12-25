@@ -1127,6 +1127,12 @@ Migration `0026_prompt_registry` stores immutable prompt versions and a per-name
 
 `POST/GET /api/v1/prompts` and the nested version, promote, rollback, canary, resolve, and delete routes are tenant-scoped. Reads require `prompt.read`; writes require `prompt.write`. Named scoped keys must carry the matching permission. When no tenant override is active, planner, specialist, replan judge, and synthesizer keep the built-in system prompts. A resolved registry version writes `prompt.resolved` on the task audit log and, when GenAI tracing is on, sets `proagent.prompt.name`, `proagent.prompt.version`, and `proagent.prompt.channel` on the active span.
 
+## Per-tenant PII redaction (DLP)
+
+Migration `0027_dlp_policies` stores one opt-in policy per tenant. Default `enabled=0` means zero scanning. Policy rows are re-read from SQLite so API and worker processes observe later writes. `proagent_os/harness/dlp.py` ships stdlib detectors for email, phone, Luhn-checked payment cards, US SSN, common API keys / PEM blocks, and optional IPv4. Custom regex rules are length-bounded; unbounded quantified groups, backreferences, and adjacent unbounded quantifiers are rejected. Large payloads are scanned in overlapping windows, and a match overflow fails closed. Modes are `redact`, `pseudonymize` (run-scoped placeholders), `warn`, and `block`.
+
+When enabled, the orchestrator scrubs LLM inputs and tool observations. Audit rows and webhook payloads always use irreversible redact, including when the tenant mode is `pseudonymize`. Scan results, `dlp.detected` / `dlp.blocked` audit details, and OTel attributes (`proagent.dlp.mode`, `surface`, `match_count`, `detectors`) never store the matched secret. `GET/PUT/DELETE /api/v1/dlp/policy` and `POST /api/v1/dlp/test` require `dlp.read` / `dlp.write`.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1138,6 +1144,8 @@ Migration `0026_prompt_registry` stores immutable prompt versions and a per-name
 - `proagent_os/harness/subagent.py` — opt-in `delegate_subagent` tool, depth/fan-out guards, budget rollup
 - `proagent_os/harness/prompts.py` — per-tenant immutable prompt versions, promote/rollback, and canary resolve
 - `proagent_os/api/prompts.py` — tenant-scoped `/api/v1/prompts` registry routes
+- `proagent_os/harness/dlp.py` — opt-in per-tenant PII detectors, modes, and recursive scrubber
+- `proagent_os/api/dlp.py` — tenant-scoped `/api/v1/dlp` policy and dry-run routes
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

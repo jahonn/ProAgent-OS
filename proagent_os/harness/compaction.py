@@ -164,6 +164,10 @@ class LlmSummarizer:
                 text = text[: self.max_chars - 3] + "..."
             return text
         except Exception as exc:
+            from proagent_os.harness.dlp import DlpBlockedError
+
+            if isinstance(exc, DlpBlockedError):
+                raise
             self.last_mode = "extractive_fallback"
             self.last_fallback = _fallback_reason(exc)
             logger.warning(
@@ -186,17 +190,32 @@ class LlmSummarizer:
                     provider = router.for_role("synthesizer")
             except Exception:
                 provider = get_llm()
-        response = await provider.chat(
-            [
-                LLMMessage(role="system", content=COMPACTION_SUMMARY_SYSTEM),
-                LLMMessage(
-                    role="user",
-                    content=(
-                        "Summarize these older turns:\n\n"
-                        + _turns_as_text(messages, max_chars=self.max_chars)
-                    ),
+        chat_messages = [
+            LLMMessage(role="system", content=COMPACTION_SUMMARY_SYSTEM),
+            LLMMessage(
+                role="user",
+                content=(
+                    "Summarize these older turns:\n\n"
+                    + _turns_as_text(messages, max_chars=self.max_chars)
                 ),
-            ],
+            ),
+        ]
+        try:
+            from proagent_os.harness.dlp import current_dlp_session, scrub_llm_messages
+            from proagent_os.metering import current_tenant_id
+
+            tenant_id = current_tenant_id() or ""
+            if tenant_id:
+                chat_messages = scrub_llm_messages(
+                    chat_messages,
+                    tenant_id=tenant_id,
+                    session=current_dlp_session(),
+                )
+        except Exception:
+            logger.exception("dlp compaction scrub failed")
+            raise
+        response = await provider.chat(
+            chat_messages,
             temperature=0.0,
             max_tokens=min(1024, max(128, self.max_chars // 2)),
             tools=None,

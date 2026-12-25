@@ -833,6 +833,32 @@ def _migration_0026_prompt_registry(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _PROMPT_REGISTRY_SQL)
 
 
+# Opt-in per-tenant DLP / PII redaction policy. Empty table (or enabled=0)
+# means the tenant keeps historical harness behavior with no scanning.
+# ``detectors_json`` lists built-in detector ids; ``[]`` means the default set.
+# ``custom_rules_json`` is a list of {name, pattern, replacement?} objects.
+# ``scopes_json`` is a subset of llm_input / tool_output / audit_log / webhook.
+_DLP_POLICIES_SQL = """
+CREATE TABLE IF NOT EXISTS dlp_policies (
+    tenant_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    mode TEXT NOT NULL DEFAULT 'redact' CHECK (
+        mode IN ('redact', 'pseudonymize', 'warn', 'block')
+    ),
+    detectors_json TEXT NOT NULL DEFAULT '[]',
+    custom_rules_json TEXT NOT NULL DEFAULT '[]',
+    scopes_json TEXT NOT NULL DEFAULT '["llm_input","tool_output","audit_log","webhook"]',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+"""
+
+
+def _migration_0027_dlp_policies(conn: sqlite3.Connection) -> None:
+    """Per-tenant opt-in PII redaction and sensitive-data scrubbing policy."""
+    _exec_script(conn, _DLP_POLICIES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -860,6 +886,7 @@ MIGRATIONS: List[Migration] = [
     Migration(24, "0024_task_schedules", _migration_0024_task_schedules),
     Migration(25, "0025_subagent_delegation", _migration_0025_subagent_delegation),
     Migration(26, "0026_prompt_registry", _migration_0026_prompt_registry),
+    Migration(27, "0027_dlp_policies", _migration_0027_dlp_policies),
 ]
 
 

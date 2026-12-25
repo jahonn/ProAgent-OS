@@ -59,6 +59,8 @@ class Permission(str, Enum):
     MONITOR_WRITE = "monitor.write"
     PROMPT_READ = "prompt.read"
     PROMPT_WRITE = "prompt.write"
+    DLP_READ = "dlp.read"
+    DLP_WRITE = "dlp.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -78,6 +80,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TENANT_POLICY_READ,
             Permission.TENANT_POLICY_WRITE,
             Permission.PROMPT_READ,
+            Permission.DLP_READ,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(
@@ -98,6 +101,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.MONITOR_WRITE,
             Permission.PROMPT_READ,
             Permission.PROMPT_WRITE,
+            Permission.DLP_READ,
+            Permission.DLP_WRITE,
         }
     ),
     Role.TENANT_RUNNER: frozenset(
@@ -109,6 +114,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_RUN,
             Permission.TENANT_POLICY_READ,
             Permission.PROMPT_READ,
+            Permission.DLP_READ,
         }
     ),
     Role.TENANT_APPROVER: frozenset(
@@ -119,6 +125,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_DECIDE,
             Permission.TENANT_POLICY_READ,
             Permission.PROMPT_READ,
+            Permission.DLP_READ,
         }
     ),
     Role.TENANT_READONLY: frozenset(
@@ -128,6 +135,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_READ,
             Permission.TENANT_POLICY_READ,
             Permission.PROMPT_READ,
+            Permission.DLP_READ,
         }
     ),
 }

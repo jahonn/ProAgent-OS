@@ -799,6 +799,14 @@ def _deliver_event(
         safe_data = _redact_payload(dict(data or {}))
         if not isinstance(safe_data, dict):
             safe_data = {"value": safe_data}
+        try:
+            from proagent_os.harness.dlp import scrub_webhook_payload
+
+            scrubbed = scrub_webhook_payload(safe_data, tenant_id=tenant_id)
+            if isinstance(scrubbed, dict):
+                safe_data = scrubbed
+        except Exception:
+            logger.exception("dlp webhook scrub failed tenant_id=%s", tenant_id)
         created_at = utcnow()
         for row in rows:
             events = _events_from_row(row)
