@@ -493,3 +493,86 @@ def test_sqlite_vec_model_and_dim_mismatch_fall_back(monkeypatch, sqlite_vec_ext
         ).fetchone()["n"]
     assert stale == 0
     assert current == 3
+
+
+def _seed_fake_vec_rows(chunk_ids, tenant_id: str) -> None:
+    db = get_db()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kb_vec_index (
+                dims INTEGER PRIMARY KEY,
+                distance_metric TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO kb_vec_index (dims, distance_metric) VALUES (64, 'cosine') "
+            "ON CONFLICT(dims) DO NOTHING"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kb_vec_d64 (
+                chunk_id TEXT PRIMARY KEY,
+                tenant_id TEXT,
+                model TEXT,
+                embedding BLOB
+            )
+            """
+        )
+        for chunk_id in chunk_ids:
+            conn.execute(
+                "INSERT OR REPLACE INTO kb_vec_d64 (chunk_id, tenant_id, model, embedding) "
+                "VALUES (?, ?, ?, ?)",
+                (chunk_id, tenant_id, "stub", b"\x00\x00\x00\x00"),
+            )
+
+
+def test_sqlite_vec_delete_cleans_vectors_on_update_and_delete(monkeypatch):
+    from proagent_os.professional.kb.vector_store import SqliteVecVectorStore
+
+    store = SqliteVecVectorStore(loader=lambda _conn: None)
+    monkeypatch.setattr(
+        "proagent_os.professional.kb.store.get_vector_store",
+        lambda settings=None: store,
+    )
+    _use(monkeypatch, PROAGENT_KB_RETRIEVAL_MODE="bm25")
+    tid = _tenant()
+    kb = get_services().kb
+    meta = kb.ingest_text(tid, "manual", "VecDoc", "vector cleanup uniquephrase_vec")
+    doc_id = meta["document_id"]
+    old_ids = [
+        row["id"]
+        for row in get_db().fetchall(
+            "SELECT id FROM kb_chunks WHERE document_id=?",
+            (doc_id,),
+        )
+    ]
+    assert old_ids
+    _seed_fake_vec_rows(old_ids, tid)
+    store.delete(get_db(), old_ids[:1])
+    remaining = get_db().fetchone(
+        "SELECT COUNT(*) AS n FROM kb_vec_d64 WHERE chunk_id=?",
+        (old_ids[0],),
+    )
+    assert remaining["n"] == 0
+    _seed_fake_vec_rows(old_ids, tid)
+
+    kb.update_document(tid, doc_id, content="vector cleanup uniquephrase_vec2")
+    leftover_after_update = get_db().fetchall(
+        f"SELECT chunk_id FROM kb_vec_d64 WHERE chunk_id IN ({','.join('?' * len(old_ids))})",
+        tuple(old_ids),
+    )
+    assert leftover_after_update == []
+
+    new_ids = [
+        row["id"]
+        for row in get_db().fetchall(
+            "SELECT id FROM kb_chunks WHERE document_id=?",
+            (doc_id,),
+        )
+    ]
+    _seed_fake_vec_rows(new_ids, tid)
+    assert kb.delete_document(tid, doc_id) is True
+    leftover_after_delete = get_db().fetchone("SELECT COUNT(*) AS n FROM kb_vec_d64")
+    assert leftover_after_delete["n"] == 0

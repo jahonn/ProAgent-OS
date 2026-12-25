@@ -193,36 +193,55 @@ def search_bm25(
         return []
     if not fts_table_ready(conn) and not ensure_fts_schema(conn):
         return None
-    allowed = set(chunk_ids) if chunk_ids is not None else None
+    allowed = [chunk_id for chunk_id in chunk_ids if chunk_id] if chunk_ids is not None else None
     if allowed is not None and not allowed:
         return []
-    sql = (
-        f"SELECT chunk_id, bm25({FTS_TABLE}) AS rank "
-        f"FROM {FTS_TABLE} "
-        f"WHERE {FTS_TABLE} MATCH ? AND tenant_id=? "
-        f"ORDER BY rank ASC LIMIT ?"
-    )
-    # Fetch extra rows when a candidate subset is supplied; filter in Python
-    # so tenant isolation stays in SQL and we do not build a huge IN clause.
     fetch_limit = max(int(limit), 1)
-    if allowed is not None:
-        fetch_limit = max(fetch_limit, len(allowed))
     try:
-        rows = conn.execute(sql, (match, tenant_id, fetch_limit)).fetchall()
+        if allowed is None:
+            sql = (
+                f"SELECT chunk_id, bm25({FTS_TABLE}) AS rank "
+                f"FROM {FTS_TABLE} "
+                f"WHERE {FTS_TABLE} MATCH ? AND tenant_id=? "
+                f"ORDER BY rank ASC LIMIT ?"
+            )
+            rows = conn.execute(sql, (match, tenant_id, fetch_limit)).fetchall()
+        else:
+            # Restrict to allowed ids before LIMIT so higher-ranking excluded
+            # chunks cannot crowd valid matches out of the result window.
+            _install_allowed_chunks(conn, allowed)
+            sql = (
+                f"SELECT {FTS_TABLE}.chunk_id, bm25({FTS_TABLE}) AS rank "
+                f"FROM {FTS_TABLE} "
+                f"JOIN kb_bm25_allowed ON kb_bm25_allowed.chunk_id = {FTS_TABLE}.chunk_id "
+                f"WHERE {FTS_TABLE} MATCH ? AND {FTS_TABLE}.tenant_id=? "
+                f"ORDER BY rank ASC LIMIT ?"
+            )
+            rows = conn.execute(sql, (match, tenant_id, fetch_limit)).fetchall()
     except sqlite3.OperationalError as exc:
         logger.info("KB FTS5 MATCH failed (%s); falling back to in-process BM25", exc)
         return None
     hits: List[Tuple[str, float]] = []
     for row in rows:
         chunk_id = row[0]
-        if allowed is not None and chunk_id not in allowed:
-            continue
         # sqlite bm25() is more negative for better matches.
         score = -float(row[1])
         hits.append((chunk_id, score))
         if len(hits) >= limit:
             break
     return hits
+
+
+def _install_allowed_chunks(conn: sqlite3.Connection, chunk_ids: Sequence[str]) -> None:
+    """Load allowed chunk ids into a connection-local temp table."""
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS kb_bm25_allowed (chunk_id TEXT PRIMARY KEY)"
+    )
+    conn.execute("DELETE FROM kb_bm25_allowed")
+    conn.executemany(
+        "INSERT OR IGNORE INTO kb_bm25_allowed (chunk_id) VALUES (?)",
+        [(chunk_id,) for chunk_id in chunk_ids],
+    )
 
 
 def snippet_for(content: str, query: str, *, max_chars: int = 240) -> str:
