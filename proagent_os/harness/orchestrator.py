@@ -60,6 +60,14 @@ from proagent_os.harness.dag import (
     select_reusable_steps,
     step_id_of,
 )
+from proagent_os.harness.guardrails import (
+    ALLOW_DECISION,
+    GuardrailAction,
+    GuardrailEngine,
+    blocked_observation,
+    guardrail_requires_approval,
+    make_tool_guardrail_context,
+)
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
 from proagent_os.harness.registry import AgentRegistry
@@ -311,6 +319,7 @@ class Orchestrator:
         skills: SkillLoader,
         *,
         max_tool_rounds: Optional[int] = None,
+        guardrails: Optional[GuardrailEngine] = None,
     ) -> None:
         self.llm = llm
         self.agents = agents
@@ -321,6 +330,10 @@ class Orchestrator:
         self.db = get_db()
         settings = get_settings()
         self.max_tool_rounds = max_tool_rounds if max_tool_rounds is not None else settings.max_tool_rounds
+        # None means "read opt-in env knobs on each evaluation". An explicit
+        # engine (including an empty one) is used as-is. Default env is empty,
+        # so existing tests keep the historical invoke path.
+        self.guardrails = guardrails
 
     async def chat(
         self,
@@ -676,6 +689,13 @@ class Orchestrator:
         if isinstance(gated_arguments, dict):
             # Same snapshot approve will re-check before ToolRegistry.invoke.
             checkpoint["gated_arguments"] = gated_arguments
+        if guardrail_requires_approval(pending_snapshot):
+            checkpoint["guardrail_require_approval"] = True
+            marker = pending_snapshot.get("guardrail")
+            if isinstance(marker, dict):
+                rule = marker.get("rule")
+                if isinstance(rule, str) and rule:
+                    checkpoint["guardrail_rule"] = rule[:128]
         stored_messages = serialize_specialist_messages(
             getattr(paused, "specialist_messages", None) or []
         )
@@ -1450,7 +1470,9 @@ class Orchestrator:
                 "The gated tool is not registered. It was not executed.",
                 error=f"Unknown tool: {tool_name}",
             )
-        if not tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id):
+        if not tool_requires_approval_for_tenant(
+            tool_obj, ctx.tenant_id
+        ) and not guardrail_requires_approval(pending, checkpoint):
             return _skip(
                 "not_approval_gated",
                 "The pending tool is not marked requires_human_approval. "
@@ -1612,6 +1634,56 @@ class Orchestrator:
             )
 
         t0 = time.perf_counter()
+        pre = await self._evaluate_pre_tool_guardrail(
+            ctx=ctx,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            arguments=arguments,
+            batch_index=0,
+            batch_size=1,
+        )
+        if pre.action == GuardrailAction.DENY:
+            blocked = blocked_observation(
+                error="blocked_by_guardrail",
+                rule=pre.rule,
+                reason=pre.reason,
+            )
+            observation = blocked
+            hitl_receipts.finish_execute_receipt(
+                receipt_id,
+                status=RECEIPT_FAILED,
+                observation=observation,
+                error="blocked_by_guardrail",
+            )
+            if not _already_traced():
+                deny_event = event(
+                    LoopPhase.TOOL,
+                    agent=agent_id,
+                    id=tool_call_id,
+                    name=tool_name,
+                    args_summary=_args_summary(arguments),
+                    ok=False,
+                    error="blocked_by_guardrail",
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    hitl_executed=False,
+                    hitl_receipt="recorded",
+                    hitl_receipt_id=receipt_id,
+                    output_preview=None,
+                    tool_name=tool_name,
+                )
+                deny_event.update(pre.to_trace_fields())
+                trace.append(deny_event)
+            return _pack(
+                observation=observation,
+                note=_note("The gated tool was blocked by a guardrail and was not executed."),
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                arguments=arguments,
+                executed_flag=False,
+                skip_reason="blocked_by_guardrail",
+                receipt="recorded",
+            )
         result = await self._run_tools().invoke(tool_name, arguments, ctx)
         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         schema_failed = (
@@ -1621,7 +1693,19 @@ class Orchestrator:
         rate_limited = (
             isinstance(result.output, dict) and result.output.get("error") == "tool_rate_limited"
         )
-        observation = {"ok": result.ok, "output": result.output, "error": result.error}
+        post_ok, post_output, post_error, post_decision = await self._apply_post_tool_guardrail(
+            ctx=ctx,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            arguments=arguments,
+            ok=result.ok,
+            output=result.output,
+            error=result.error,
+            batch_index=0,
+            batch_size=1,
+        )
+        observation = {"ok": post_ok, "output": post_output, "error": post_error}
         if timed_out:
             # The side effect is indeterminate: invoke cancelled the waiter,
             # but a worker may still finish or may not have sent. Leave the
@@ -1645,7 +1729,7 @@ class Orchestrator:
             )
         # Finish the receipt before returning. A crash after invoke and before
         # this update leaves status=started, which a later resume will not re-run.
-        if schema_failed or not result.ok:
+        if schema_failed or not post_ok:
             finish_status = RECEIPT_FAILED
         else:
             finish_status = RECEIPT_SUCCEEDED
@@ -1653,31 +1737,32 @@ class Orchestrator:
             receipt_id,
             status=finish_status,
             observation=observation,
-            error=result.error or "",
+            error=post_error or "",
         )
         # Rate limit is checked inside invoke after schema and before tool.run,
         # so the side effect did not happen. Unlike tool_timeout, that is
         # definite: store failed and continue with the observation.
         ran = not schema_failed and not rate_limited
         if not _already_traced():
-            trace.append(
-                event(
-                    LoopPhase.TOOL,
-                    agent=agent_id,
-                    id=tool_call_id,
-                    name=tool_name,
-                    args_summary=_args_summary(arguments),
-                    ok=result.ok,
-                    error=result.error,
-                    latency_ms=latency_ms,
-                    hitl_executed=ran,
-                    hitl_receipt="recorded",
-                    hitl_receipt_id=receipt_id,
-                    schema_validation_failed=schema_failed,
-                    tool_rate_limited=rate_limited,
-                    output_preview=_args_summary({"output": result.output}, limit=400) if result.ok else None,
-                )
+            executed_event = event(
+                LoopPhase.TOOL,
+                agent=agent_id,
+                id=tool_call_id,
+                name=tool_name,
+                args_summary=_args_summary(arguments),
+                ok=post_ok,
+                error=post_error,
+                latency_ms=latency_ms,
+                hitl_executed=ran,
+                hitl_receipt="recorded",
+                hitl_receipt_id=receipt_id,
+                schema_validation_failed=schema_failed,
+                tool_rate_limited=rate_limited,
+                output_preview=_args_summary({"output": post_output}, limit=400) if post_ok else None,
             )
+            if post_decision is not None:
+                executed_event.update(post_decision.to_trace_fields())
+            trace.append(executed_event)
         if schema_failed:
             extra = "The gated tool failed schema validation and was not executed."
             skip = "schema_validation_failed"
@@ -1686,7 +1771,10 @@ class Orchestrator:
                 f"The gated tool `{tool_name}` was rate limited and was not executed."
             )
             skip = "tool_rate_limited"
-        elif result.ok:
+        elif post_decision is not None and post_decision.action == GuardrailAction.DENY:
+            extra = "The gated tool ran, but a post-tool guardrail blocked the output."
+            skip = "output_blocked_by_guardrail"
+        elif post_ok:
             extra = f"The gated tool `{tool_name}` ran once through the tool registry."
             skip = ""
         else:
@@ -2152,6 +2240,102 @@ class Orchestrator:
             )
         return answer
 
+    def _guardrail_engine(self) -> GuardrailEngine:
+        """Explicit engine, or the opt-in env engine (empty by default)."""
+        if self.guardrails is not None:
+            return self.guardrails
+        return GuardrailEngine.from_env()
+
+    def _tool_guardrail_context(
+        self,
+        *,
+        ctx: ToolContext,
+        agent_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: Any,
+        batch_index: int,
+        batch_size: int,
+    ):
+        return make_tool_guardrail_context(
+            tenant_id=ctx.tenant_id,
+            task_id=str(ctx.task_id or ""),
+            agent_id=agent_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id or "",
+            arguments=arguments if isinstance(arguments, dict) else {},
+            batch_index=batch_index,
+            batch_size=batch_size,
+        )
+
+    async def _evaluate_pre_tool_guardrail(
+        self,
+        *,
+        ctx: ToolContext,
+        agent_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: Any,
+        batch_index: int,
+        batch_size: int,
+    ):
+        engine = self._guardrail_engine()
+        if engine.is_noop:
+            return ALLOW_DECISION
+        return await engine.evaluate_pre(
+            self._tool_guardrail_context(
+                ctx=ctx,
+                agent_id=agent_id,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                arguments=arguments,
+                batch_index=batch_index,
+                batch_size=batch_size,
+            )
+        )
+
+    async def _apply_post_tool_guardrail(
+        self,
+        *,
+        ctx: ToolContext,
+        agent_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: Any,
+        ok: bool,
+        output: Any,
+        error: Optional[str],
+        batch_index: int,
+        batch_size: int,
+    ) -> Tuple[bool, Any, Optional[str], Any]:
+        """Return ``(ok, output, error, decision_or_none)`` after post-tool hooks."""
+        engine = self._guardrail_engine()
+        if engine.is_noop:
+            return ok, output, error, None
+        decision = await engine.evaluate_post(
+            self._tool_guardrail_context(
+                ctx=ctx,
+                agent_id=agent_id,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                arguments=arguments,
+                batch_index=batch_index,
+                batch_size=batch_size,
+            ),
+            output,
+        )
+        if decision.action == GuardrailAction.DENY:
+            blocked = blocked_observation(
+                error="output_blocked_by_guardrail",
+                rule=decision.rule,
+                reason=decision.reason,
+            )
+            return False, blocked["output"], blocked["error"], decision
+        if decision.action == GuardrailAction.REDACT:
+            redacted = decision.redacted_output
+            return ok, redacted if redacted is not None else output, error, decision
+        return ok, output, error, None
+
     async def _apply_specialist_tool_calls(
         self,
         tool_calls: List[ToolCall],
@@ -2170,26 +2354,74 @@ class Orchestrator:
 
         A gated call raises :class:`RunPaused` with the current specialist
         window attached so resume can restore prior observations.
+        Pre-tool ``DENY`` skips invoke and keeps the batch going. Pre-tool
+        ``REQUIRE_APPROVAL`` pauses mid-batch and does not run later siblings.
         """
-        for tc in tool_calls:
+        batch_size = len(tool_calls)
+        for batch_index, tc in enumerate(tool_calls):
             allowed = self._tool_allowed_for_agent(agent_id, tc.name)
             t0 = time.perf_counter()
             tool_obj = registry.get(tc.name)
             granted = approved_tools or []
-            bypass_run_grant = (
+            args = tc.arguments if isinstance(tc.arguments, dict) else {}
+            pre_decision = None
+            guardrail_needs_approval = False
+            if allowed:
+                pre_decision = await self._evaluate_pre_tool_guardrail(
+                    ctx=ctx,
+                    agent_id=agent_id,
+                    tool_name=tc.name,
+                    tool_call_id=tc.id or "",
+                    arguments=args,
+                    batch_index=batch_index,
+                    batch_size=batch_size,
+                )
+                if pre_decision.action == GuardrailAction.DENY:
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    payload = blocked_observation(
+                        error="blocked_by_guardrail",
+                        rule=pre_decision.rule,
+                        reason=pre_decision.reason,
+                    )
+                    messages.append(
+                        LLMMessage(
+                            role="tool",
+                            content=json.dumps(payload, ensure_ascii=False, default=str),
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                    )
+                    deny_event = event(
+                        LoopPhase.TOOL,
+                        agent=agent_id,
+                        round=round_i,
+                        id=tc.id,
+                        name=tc.name,
+                        tool_name=tc.name,
+                        args_summary=_args_summary(args),
+                        ok=False,
+                        error="blocked_by_guardrail",
+                        latency_ms=latency_ms,
+                        output_preview=None,
+                    )
+                    deny_event.update(pre_decision.to_trace_fields())
+                    trace.append(deny_event)
+                    continue
+                if pre_decision.action == GuardrailAction.REQUIRE_APPROVAL:
+                    guardrail_needs_approval = True
+            hitl_gated = (
                 allowed
                 and tool_obj is not None
                 and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+            )
+            needs_approval = bool(hitl_gated or (allowed and tool_obj is not None and guardrail_needs_approval))
+            bypass_run_grant = (
+                needs_approval
+                and tool_obj is not None
                 and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
                 and run_grant_covers(tool_obj.name, granted)
             )
-            if (
-                allowed
-                and tool_obj is not None
-                and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
-                and not bypass_run_grant
-            ):
-                args = tc.arguments if isinstance(tc.arguments, dict) else {}
+            if needs_approval and not bypass_run_grant:
                 # Schema-harden before pause so bad args never become pending_action.
                 schema_check = registry.validate(tc.name, args)
                 if not schema_check.ok:
@@ -2220,7 +2452,10 @@ class Orchestrator:
                         )
                     )
                     continue
-                reason = str(args.get("reason") or f"approval required for tool {tc.name}")
+                if guardrail_needs_approval and pre_decision is not None and pre_decision.reason:
+                    reason = pre_decision.reason
+                else:
+                    reason = str(args.get("reason") or f"approval required for tool {tc.name}")
                 proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
                 # Preview is computed only at pause. Resume re-invokes the
                 # original ``arguments`` snapshot and must not rebuild or
@@ -2233,22 +2468,31 @@ class Orchestrator:
                     proposed=proposed,
                     preview=preview,
                 )
+                if guardrail_needs_approval and pre_decision is not None:
+                    pending["guardrail"] = {
+                        "action": GuardrailAction.REQUIRE_APPROVAL.value,
+                        "rule": pre_decision.rule,
+                        "reason": pre_decision.reason,
+                    }
+                    pending["guardrail_require_approval"] = True
                 latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                trace.append(
-                    event(
-                        LoopPhase.TOOL,
-                        agent=agent_id,
-                        round=round_i,
-                        id=tc.id,
-                        name=tc.name,
-                        args_summary=_args_summary(args),
-                        ok=True,
-                        error=None,
-                        latency_ms=latency_ms,
-                        hitl_pause=True,
-                        output_preview="paused_for_human",
-                    )
+                pause_event = event(
+                    LoopPhase.TOOL,
+                    agent=agent_id,
+                    round=round_i,
+                    id=tc.id,
+                    name=tc.name,
+                    tool_name=tc.name,
+                    args_summary=_args_summary(args),
+                    ok=True,
+                    error=None,
+                    latency_ms=latency_ms,
+                    hitl_pause=True,
+                    output_preview="paused_for_human",
                 )
+                if guardrail_needs_approval and pre_decision is not None:
+                    pause_event.update(pre_decision.to_trace_fields())
+                trace.append(pause_event)
                 raise RunPaused(
                     reason=reason,
                     pending_action=pending,
@@ -2259,21 +2503,41 @@ class Orchestrator:
                     step_goal=goal,
                     specialist_messages=messages,
                 )
+            post_decision = None
             if not allowed:
                 ok, output, error = False, None, f"tool not allowed: {tc.name}"
             else:
                 result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
                 ok, output, error = result.ok, result.output, result.error
+                ok, output, error, post_decision = await self._apply_post_tool_guardrail(
+                    ctx=ctx,
+                    agent_id=agent_id,
+                    tool_name=tc.name,
+                    tool_call_id=tc.id or "",
+                    arguments=args,
+                    ok=ok,
+                    output=output,
+                    error=error,
+                    batch_index=batch_index,
+                    batch_size=batch_size,
+                )
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
             schema_failed = (
                 isinstance(output, dict) and output.get("error") == "schema_validation_failed"
             )
 
-            payload = {
-                "ok": ok,
-                "output": output,
-                "error": error,
-            }
+            if post_decision is not None and post_decision.action == GuardrailAction.DENY:
+                payload = blocked_observation(
+                    error="output_blocked_by_guardrail",
+                    rule=post_decision.rule,
+                    reason=post_decision.reason,
+                )
+            else:
+                payload = {
+                    "ok": ok,
+                    "output": output,
+                    "error": error,
+                }
             messages.append(
                 LLMMessage(
                     role="tool",
@@ -2298,6 +2562,9 @@ class Orchestrator:
                 ),
                 output_preview=_args_summary({"output": output}, limit=400) if ok else None,
             )
+            if post_decision is not None:
+                tool_event.update(post_decision.to_trace_fields())
+                tool_event["tool_name"] = tc.name
             if bypass_run_grant:
                 tool_event["approval_bypassed"] = "run_grant"
                 record_audit_event(

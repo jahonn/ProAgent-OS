@@ -58,6 +58,11 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_TOOL_TIMEOUTS", "")
     # Tool rate limits stay off so mock demos and existing tool calls are unchanged.
     monkeypatch.setenv("PROAGENT_TOOL_RATE_LIMITS", "")
+    # Tool guardrails stay off so mock demos and existing tool calls are unchanged.
+    monkeypatch.setenv("PROAGENT_TOOL_DENY_PATTERNS", "")
+    monkeypatch.setenv("PROAGENT_TOOL_ARG_DENY_REGEX", "")
+    monkeypatch.setenv("PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS", "")
+    monkeypatch.setenv("PROAGENT_TOOL_REDACT_SECRETS", "false")
     # Tracing stays off so pytest does not import opentelemetry.
     monkeypatch.setenv("PROAGENT_OTEL_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_OTEL_EXPORTER", "none")

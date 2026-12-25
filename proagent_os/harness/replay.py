@@ -309,6 +309,10 @@ def _normalize_timeline_event(index: int, row: Mapping[str, Any]) -> Dict[str, A
         "replan_round",
         "step_index",
         "dag_order_fallback",
+        "guardrail_action",
+        "guardrail_rule",
+        "guardrail_reason",
+        "tool_name",
     ):
         if key in row and key != "kind":
             value = row.get(key)
@@ -349,6 +353,9 @@ def _build_tool_stubs(
             continue
         # A gated pause records a tool row but does not invoke the handler.
         if row.get("hitl_pause"):
+            continue
+        # Pre-tool DENY records a tool row and never invokes the handler.
+        if row.get("guardrail_action") == "deny" and row.get("error") == "blocked_by_guardrail":
             continue
         name = str(row.get("name") or "")
         if not name:
