@@ -17,8 +17,11 @@ from proagent_os.proactive.scheduler import (
     create_schedule,
     get_schedule,
     tick_due_schedules,
+    trigger_schedule,
+    update_schedule,
     validate_cron_expr,
 )
+from proagent_os.services import get_services
 
 ADMIN = {"Authorization": "Bearer test-admin-key"}
 
@@ -481,3 +484,140 @@ def test_pause_resume_and_manual_trigger() -> None:
         listed = client.get("/api/v1/schedules?enabled=true", headers=headers)
         assert listed.status_code == 200
         assert any(item["id"] == schedule_id for item in listed.json()["items"])
+
+
+def _install_blocking_run(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    real = get_services().orchestrator.run_task
+
+    async def blocked(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(get_services().orchestrator, "run_task", blocked)
+    return started, release
+
+
+@pytest.mark.asyncio
+async def test_overlap_skip_during_active_run_and_manual_trigger(monkeypatch) -> None:
+    _insert_tenant("ten_live", "pk_live_secret_value")
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+    created = create_schedule(
+        "ten_live",
+        name="live-overlap",
+        goal="Hold the first run",
+        interval_seconds=60,
+        overlap_policy="skip",
+        now=now,
+    )
+    due = datetime.fromisoformat(created["next_run_at"])
+    started, release = _install_blocking_run(monkeypatch)
+    first = asyncio.create_task(tick_due_schedules(now=due))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    active = get_schedule("ten_live", created["id"])
+    assert active["last_status"] == "running"
+    assert active["last_task_id"]
+    second_due = datetime.fromisoformat(active["next_run_at"])
+    skipped = await tick_due_schedules(now=second_due)
+    assert skipped and skipped[0]["fired"] is False
+    assert skipped[0]["reason"] == "skipped_overlap"
+    still = get_schedule("ten_live", created["id"])
+    assert still["last_status"] == "running"
+    assert still["run_count"] == 0
+    release.set()
+    first_result = await first
+    assert first_result and first_result[0]["fired"] is True
+    finished = get_schedule("ten_live", created["id"])
+    assert finished["run_count"] == 1
+    tasks = get_db().fetchall("SELECT id FROM tasks WHERE tenant_id=?", ("ten_live",))
+    assert len(tasks) == 1
+
+    manual = create_schedule(
+        "ten_live",
+        name="manual-span",
+        goal="Manual run spanning a deadline",
+        interval_seconds=60,
+        overlap_policy="skip",
+        now=now,
+    )
+    started2, release2 = _install_blocking_run(monkeypatch)
+    manual_task = asyncio.create_task(
+        trigger_schedule("ten_live", manual["id"], now=now, force=False, scheduled=False)
+    )
+    await asyncio.wait_for(started2.wait(), timeout=5)
+    get_db().update(
+        "task_schedules",
+        {"next_run_at": now.isoformat()},
+        "id=?",
+        (manual["id"],),
+    )
+    spanned = await tick_due_schedules(now=now)
+    spanned_row = [item for item in spanned if item.get("schedule", {}).get("id") == manual["id"]]
+    assert spanned_row and spanned_row[0]["fired"] is False
+    assert spanned_row[0]["reason"] == "skipped_overlap"
+    release2.set()
+    manual_result = await manual_task
+    assert manual_result["fired"] is True
+    after_manual = get_schedule("ten_live", manual["id"])
+    assert after_manual["run_count"] == 1
+    manual_tasks = get_db().fetchall(
+        "SELECT id FROM tasks WHERE tenant_id=? AND input LIKE ?",
+        ("ten_live", "%Manual run spanning a deadline%"),
+    )
+    assert len(manual_tasks) == 1
+
+
+@pytest.mark.asyncio
+async def test_patch_cadence_during_execution_is_preserved(monkeypatch) -> None:
+    _insert_tenant("ten_patch", "pk_patch_secret_value")
+    now = datetime(2026, 5, 2, 8, 0, tzinfo=timezone.utc)
+    created = create_schedule(
+        "ten_patch",
+        name="cadence",
+        goal="Patch while running",
+        interval_seconds=60,
+        now=now,
+    )
+    due = datetime.fromisoformat(created["next_run_at"])
+    started, release = _install_blocking_run(monkeypatch)
+    running = asyncio.create_task(tick_due_schedules(now=due))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    claimed = get_schedule("ten_patch", created["id"])
+    claimed_next = claimed["next_run_at"]
+    patched = update_schedule(
+        "ten_patch",
+        created["id"],
+        interval_seconds=3600,
+        fields_set={"interval_seconds"},
+        now=due,
+    )
+    assert patched["interval_seconds"] == 3600
+    assert patched["next_run_at"] != claimed_next
+    patched_next = patched["next_run_at"]
+    release.set()
+    await running
+    finished = get_schedule("ten_patch", created["id"])
+    assert finished["run_count"] == 1
+    assert finished["interval_seconds"] == 3600
+    assert finished["next_run_at"] == patched_next
+    assert finished["next_run_at"] != claimed_next
+
+
+def test_impossible_cron_returns_validation_error() -> None:
+    with pytest.raises(ScheduleValidationError, match="no matching run"):
+        compute_next_run(cron_expr="0 0 31 2 *", tz_name="UTC")
+    with _client() as client:
+        tenant = _create_tenant(client, "Impossible Cron")
+        resp = client.post(
+            "/api/v1/schedules",
+            headers=_headers(tenant["api_key"]),
+            json={
+                "name": "feb-31",
+                "goal": "Never fires",
+                "cron_expr": "0 0 31 2 *",
+                "timezone": "UTC",
+            },
+        )
+        assert resp.status_code == 422, resp.text

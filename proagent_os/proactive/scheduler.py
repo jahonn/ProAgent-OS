@@ -46,6 +46,7 @@ ACTIVE_TASK_STATUSES = frozenset(
 
 _CRON_FIELD_RE = re.compile(r"^(\*|\d+)(?:-(\d+))?(?:/(\d+))?$")
 _MAX_CRON_SEARCH_STEPS = 366 * 8 * 24 * 60
+_CRON_HORIZON = timedelta(days=366 * 8)
 
 NowValue = Union[datetime, str, None]
 
@@ -300,14 +301,40 @@ def _localize(naive: datetime, tz: ZoneInfo) -> Optional[datetime]:
     return aware
 
 
+def _cron_horizon_exceeded(candidate: datetime, start_local: datetime) -> bool:
+    return candidate > start_local + _CRON_HORIZON or candidate.year > start_local.year + 8
+
+
+def _advance_cron_candidate(candidate: datetime, start_local: datetime) -> datetime:
+    if _cron_horizon_exceeded(candidate, start_local):
+        raise ScheduleValidationError("cron_expr has no matching run in the next 8 years")
+    return candidate
+
+
+def _make_cron_candidate(
+    start_local: datetime,
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+) -> datetime:
+    if year > start_local.year + 8:
+        raise ScheduleValidationError("cron_expr has no matching run in the next 8 years")
+    try:
+        candidate = datetime(year, month, day, hour, minute)
+    except ValueError as exc:
+        raise ScheduleValidationError("cron_expr has no matching run in the next 8 years") from exc
+    return _advance_cron_candidate(candidate, start_local)
+
+
 def _next_cron_run(fields: CronFields, tz: ZoneInfo, after_utc: datetime) -> datetime:
     local_after = after_utc.astimezone(tz)
-    candidate = local_after.replace(second=0, microsecond=0, tzinfo=None) + timedelta(minutes=1)
+    start_local = local_after.replace(second=0, microsecond=0, tzinfo=None)
+    candidate = start_local + timedelta(minutes=1)
     for _ in range(_MAX_CRON_SEARCH_STEPS):
+        _advance_cron_candidate(candidate, start_local)
         if candidate.month not in fields.months:
-            year = candidate.year + (1 if candidate.month == 12 else 0)
-            month = 1 if candidate.month == 12 else candidate.month + 1
-            # Jump toward the next allowed month.
             later = [m for m in sorted(fields.months) if m > candidate.month]
             if later:
                 month = later[0]
@@ -315,34 +342,45 @@ def _next_cron_run(fields: CronFields, tz: ZoneInfo, after_utc: datetime) -> dat
             else:
                 month = min(fields.months)
                 year = candidate.year + 1
-            candidate = datetime(year, month, 1, 0, 0)
+            candidate = _make_cron_candidate(start_local, year, month, 1)
             continue
         probe = candidate.replace(tzinfo=tz)
         if not _cron_day_matches(fields, probe):
-            candidate = datetime(candidate.year, candidate.month, candidate.day, 0, 0) + timedelta(days=1)
+            nxt = datetime(candidate.year, candidate.month, candidate.day, 0, 0) + timedelta(days=1)
+            candidate = _advance_cron_candidate(nxt, start_local)
             continue
         if candidate.hour not in fields.hours:
             later_hours = [h for h in sorted(fields.hours) if h > candidate.hour]
             if later_hours:
-                candidate = candidate.replace(hour=later_hours[0], minute=0)
+                candidate = _advance_cron_candidate(
+                    candidate.replace(hour=later_hours[0], minute=0),
+                    start_local,
+                )
             else:
-                candidate = datetime(candidate.year, candidate.month, candidate.day, 0, 0) + timedelta(days=1)
+                nxt = datetime(candidate.year, candidate.month, candidate.day, 0, 0) + timedelta(days=1)
+                candidate = _advance_cron_candidate(nxt, start_local)
             continue
         if candidate.minute not in fields.minutes:
             later_minutes = [m for m in sorted(fields.minutes) if m > candidate.minute]
             if later_minutes:
-                candidate = candidate.replace(minute=later_minutes[0])
+                candidate = _advance_cron_candidate(
+                    candidate.replace(minute=later_minutes[0]),
+                    start_local,
+                )
             else:
-                candidate = candidate.replace(minute=0) + timedelta(hours=1)
+                candidate = _advance_cron_candidate(
+                    candidate.replace(minute=0) + timedelta(hours=1),
+                    start_local,
+                )
             continue
         aware = _localize(candidate, tz)
         if aware is None:
-            candidate = candidate + timedelta(minutes=1)
+            candidate = _advance_cron_candidate(candidate + timedelta(minutes=1), start_local)
             continue
         utc_value = aware.astimezone(timezone.utc)
         if utc_value > after_utc:
             return utc_value
-        candidate = candidate + timedelta(minutes=1)
+        candidate = _advance_cron_candidate(candidate + timedelta(minutes=1), start_local)
     raise ScheduleValidationError("cron_expr has no matching run in the next 8 years")
 
 
@@ -766,16 +804,24 @@ def _claim_due_slot(
     new_next: Optional[str],
     now_iso: str,
 ) -> bool:
+    """Advance the due slot without clobbering an active ``running`` marker."""
     with get_db().connect() as conn:
         cur = conn.execute(
             """
             UPDATE task_schedules
-            SET next_run_at=?, last_status=?, updated_at=?
+            SET next_run_at=?, updated_at=?
             WHERE id=? AND tenant_id=? AND enabled=1 AND next_run_at=?
             """,
-            (new_next, STATUS_CLAIMED, now_iso, schedule_id, tenant_id, expected_next),
+            (new_next, now_iso, schedule_id, tenant_id, expected_next),
         )
         return cur.rowcount == 1
+
+
+def _schedule_run_is_active(tenant_id: str, row: Dict[str, Any]) -> bool:
+    last_status = str(row.get("last_status") or "")
+    if last_status == STATUS_RUNNING:
+        return True
+    return _task_is_active(tenant_id, row.get("last_task_id"))
 
 
 def _apply_run_result(
@@ -786,31 +832,38 @@ def _apply_run_result(
     task_id: Optional[str],
     status: str,
     increment: bool,
-    next_run_at: Optional[str],
-    enabled: Optional[int] = None,
+    claimed_next_run_at: Optional[str] = None,
+    cadence_next_run_at: Optional[str] = None,
+    write_cadence: bool = False,
+    preserve_running: bool = False,
 ) -> Dict[str, Any]:
     row = _fetch_schedule(tenant_id, schedule_id)
     if row is None:
         raise ScheduleNotFound(schedule_id)
     run_count = int(row.get("run_count") or 0) + (1 if increment else 0)
     max_runs = row.get("max_runs")
-    new_enabled = int(row.get("enabled") or 0) if enabled is None else int(enabled)
-    new_next = next_run_at
-    if max_runs is not None and run_count >= int(max_runs):
-        new_enabled = 0
-        new_next = None
-    payload = {
+    current_status = str(row.get("last_status") or "")
+    payload: Dict[str, Any] = {
         "run_count": run_count,
-        "last_run_at": now_iso if increment or status == STATUS_SKIPPED_OVERLAP else row.get("last_run_at"),
-        "last_status": status,
-        "enabled": new_enabled,
-        "next_run_at": new_next,
         "updated_at": now_iso,
     }
-    if task_id:
-        payload["last_task_id"] = task_id
+    if preserve_running and current_status == STATUS_RUNNING:
+        payload["last_status"] = STATUS_RUNNING
+    else:
+        payload["last_status"] = status
+    if increment or status == STATUS_SKIPPED_OVERLAP:
+        payload["last_run_at"] = now_iso if increment else row.get("last_run_at")
     if increment:
         payload["last_run_at"] = now_iso
+    if task_id:
+        payload["last_task_id"] = task_id
+    if max_runs is not None and run_count >= int(max_runs):
+        payload["enabled"] = 0
+        payload["next_run_at"] = None
+    elif write_cadence:
+        current_next = row.get("next_run_at")
+        if claimed_next_run_at is None or current_next == claimed_next_run_at:
+            payload["next_run_at"] = cadence_next_run_at
     get_db().update(
         "task_schedules",
         payload,
@@ -820,16 +873,66 @@ def _apply_run_result(
     return get_schedule(tenant_id, schedule_id)
 
 
-async def _launch_schedule_task(schedule: Dict[str, Any]) -> Dict[str, Any]:
+def _precreate_schedule_task(schedule: Dict[str, Any], *, now_iso: str) -> tuple[str, str]:
     from proagent_os.services import get_services
 
-    check_tenant_quota(str(schedule["tenant_id"]))
+    tenant_id = str(schedule["tenant_id"])
+    input_text = _compose_task_input(schedule)
+    conversation_id = get_services().orchestrator.memory.create_conversation(
+        tenant_id, title=input_text[:80]
+    )
+    task_id = new_id("task")
+    session_id = schedule.get("session_id") or ""
+    get_db().insert(
+        "tasks",
+        {
+            "id": task_id,
+            "tenant_id": tenant_id,
+            "conversation_id": conversation_id,
+            "session_id": session_id,
+            "status": "queued",
+            "input": input_text,
+            "plan_json": "[]",
+            "result": "",
+            "trace_json": "[]",
+            "output_schema_json": "",
+            "output_schema_name": "",
+            "structured_output_json": "",
+            "structured_output_valid": None,
+            "structured_output_error": "",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        },
+    )
+    get_db().update(
+        "task_schedules",
+        {
+            "last_task_id": task_id,
+            "last_status": STATUS_RUNNING,
+            "updated_at": now_iso,
+        },
+        "id=? AND tenant_id=?",
+        (schedule["id"], tenant_id),
+    )
+    return task_id, conversation_id
+
+
+async def _launch_schedule_task(
+    schedule: Dict[str, Any],
+    *,
+    task_id: str,
+    conversation_id: str,
+) -> Dict[str, Any]:
+    from proagent_os.services import get_services
+
     input_text = _compose_task_input(schedule)
     session_id = schedule.get("session_id") or None
     return await get_services().orchestrator.run_task(
         str(schedule["tenant_id"]),
         input_text,
+        conversation_id=conversation_id,
         session_id=session_id,
+        precreated_task_id=task_id,
     )
 
 
@@ -880,14 +983,15 @@ async def trigger_schedule(
         row = _fetch_schedule(tenant_id, schedule_id) or row
         public = _public_schedule(row)
 
+    claimed_next = row.get("next_run_at") if scheduled else None
     overlap_policy = str(row.get("overlap_policy") or OVERLAP_SKIP)
     last_task_id = row.get("last_task_id")
-    last_status = str(row.get("last_status") or "")
-    overlapping = _task_is_active(tenant_id, last_task_id) or last_status == STATUS_RUNNING
+    overlapping = _schedule_run_is_active(tenant_id, row)
     if overlapping and overlap_policy == OVERLAP_SKIP and not force:
-        next_run = row.get("next_run_at")
+        cadence_next = row.get("next_run_at")
+        write_cadence = False
         if not scheduled and int(row.get("enabled") or 0):
-            next_run = _iso_utc(
+            cadence_next = _iso_utc(
                 compute_next_run(
                     cron_expr=row.get("cron_expr"),
                     interval_seconds=row.get("interval_seconds"),
@@ -895,6 +999,7 @@ async def trigger_schedule(
                     after=now_utc,
                 )
             )
+            write_cadence = True
         updated = _apply_run_result(
             tenant_id=tenant_id,
             schedule_id=schedule_id,
@@ -902,7 +1007,10 @@ async def trigger_schedule(
             task_id=None,
             status=STATUS_SKIPPED_OVERLAP,
             increment=False,
-            next_run_at=next_run,
+            claimed_next_run_at=str(row.get("next_run_at") or "") or None,
+            cadence_next_run_at=cadence_next,
+            write_cadence=write_cadence,
+            preserve_running=True,
         )
         try:
             record_audit_event(
@@ -919,19 +1027,21 @@ async def trigger_schedule(
             "task_id": last_task_id,
         }
 
-    get_db().update(
-        "task_schedules",
-        {"last_status": STATUS_RUNNING, "updated_at": now_iso},
-        "id=? AND tenant_id=?",
-        (schedule_id, tenant_id),
-    )
     public = get_schedule(tenant_id, schedule_id)
     try:
-        result = await _launch_schedule_task(public)
+        check_tenant_quota(tenant_id)
+        task_id, conversation_id = _precreate_schedule_task(public, now_iso=now_iso)
+        public = get_schedule(tenant_id, schedule_id)
+        result = await _launch_schedule_task(
+            public,
+            task_id=task_id,
+            conversation_id=conversation_id,
+        )
     except TenantQuotaExceeded as exc:
-        next_run = public.get("next_run_at")
+        cadence_next = public.get("next_run_at")
+        write_cadence = False
         if not scheduled and public.get("enabled"):
-            next_run = _iso_utc(
+            cadence_next = _iso_utc(
                 compute_next_run(
                     cron_expr=public.get("cron_expr"),
                     interval_seconds=public.get("interval_seconds"),
@@ -939,6 +1049,7 @@ async def trigger_schedule(
                     after=now_utc,
                 )
             )
+            write_cadence = True
         updated = _apply_run_result(
             tenant_id=tenant_id,
             schedule_id=schedule_id,
@@ -946,7 +1057,9 @@ async def trigger_schedule(
             task_id=None,
             status=STATUS_QUOTA_EXCEEDED,
             increment=False,
-            next_run_at=next_run,
+            claimed_next_run_at=claimed_next,
+            cadence_next_run_at=cadence_next,
+            write_cadence=write_cadence,
         )
         return {
             "schedule": updated,
@@ -963,16 +1076,12 @@ async def trigger_schedule(
             task_id=None,
             status=STATUS_LAUNCH_FAILED,
             increment=False,
-            next_run_at=public.get("next_run_at"),
+            claimed_next_run_at=claimed_next,
         )
         return {"schedule": updated, "fired": False, "reason": STATUS_LAUNCH_FAILED}
 
-    task_id = str(result.get("task_id") or result.get("id") or "")
+    task_id = str(result.get("task_id") or result.get("id") or task_id)
     task_status = str(result.get("status") or "completed")
-    next_run = public.get("next_run_at")
-    if not scheduled and public.get("enabled"):
-        # Manual trigger leaves the cadence alone unless max_runs disables it.
-        next_run = public.get("next_run_at")
     updated = _apply_run_result(
         tenant_id=tenant_id,
         schedule_id=schedule_id,
@@ -980,7 +1089,7 @@ async def trigger_schedule(
         task_id=task_id or None,
         status=task_status,
         increment=True,
-        next_run_at=next_run,
+        claimed_next_run_at=claimed_next,
     )
     try:
         record_audit_event(
