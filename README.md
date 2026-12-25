@@ -38,13 +38,13 @@ These capabilities are on current `main`. Defaults stay conservative so mock dem
 
 | Pillar | Shipped on `main` |
 |--------|-------------------|
-| **1. Execution & Planning** | DAG topological execution in `proagent_os/harness/dag.py` (optional plan `id` / `depends_on`). Opt-in Kahn parallel waves: `PROAGENT_DAG_MAX_CONCURRENCY` (default `1` = sequential). Selective replan step reuse. Optional LLM sufficiency judge: `PROAGENT_REPLAN_JUDGE=llm` (default `heuristic`). Per-run token/cost budgets: `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` (default `0` / `0.0` = unlimited). Opt-in structured JSON Schema task output: `output_schema` on `POST /api/v1/tasks` and `POST /api/v1/tasks/stream`, with bounded repair (`PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES`, default 2). Stripe-style `Idempotency-Key` on `POST /api/v1/tasks` so a retry after timeout or 502 replays the original create response (`PROAGENT_IDEMPOTENCY_TTL_S`, default 86400). Boundary-aware per-tenant context compaction: `PROAGENT_CONTEXT_COMPACT_*` and `PUT /api/v1/tenants/{id}/context-policy`. Optional `tiktoken` counting falls back to the character heuristic. |
+| **1. Execution & Planning** | DAG topological execution in `proagent_os/harness/dag.py` (optional plan `id` / `depends_on`). Opt-in Kahn parallel waves: `PROAGENT_DAG_MAX_CONCURRENCY` (default `1` = sequential). Selective replan step reuse. Optional LLM sufficiency judge: `PROAGENT_REPLAN_JUDGE=llm` (default `heuristic`). Per-run token/cost budgets: `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` (default `0` / `0.0` = unlimited). Opt-in structured JSON Schema task output: `output_schema` on `POST /api/v1/tasks` and `POST /api/v1/tasks/stream`, with bounded repair (`PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES`, default 2). Stripe-style `Idempotency-Key` on `POST /api/v1/tasks` so a retry after timeout or 502 replays the original create response (`PROAGENT_IDEMPOTENCY_TTL_S`, default 86400). Opt-in LLM fallback chain with a per-target circuit breaker (`PROAGENT_LLM_FALLBACKS_JSON`, `PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`; empty JSON leaves the primary client unwrapped). Boundary-aware per-tenant context compaction: `PROAGENT_CONTEXT_COMPACT_*` and `PUT /api/v1/tenants/{id}/context-policy`. Optional `tiktoken` counting falls back to the character heuristic. |
 | **2. Enterprise HITL & Multi-Tenancy** | Per-tool and per-tenant approval policies: `PROAGENT_TOOL_APPROVAL_REQUIRED` and `tenant_approval_policies` via `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. Typed action dry-run previews (`ActionPreview`, `hitl_action_preview`). 3-tier approval grants on `POST /api/v1/tasks/{id}/resume`: `scope` `once` \| `run` \| `session`, with bounded TTL (`PROAGENT_HITL_SESSION_GRANT_TTL_S`) and revocation (`GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`). Full specialist message-history checkpoint/replay on resume (`specialist_messages` in `hitl_checkpoint_json`). Cross-process run leases and monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`). `task.decide` RBAC. Durable task and policy audit log (`task_audit_events`, `GET /api/v1/tasks/{id}/audit`, `GET /api/v1/tenants/{id}/audit`). Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, `GET`/`POST`/`DELETE /api/v1/tenants/{id}/webhooks`) for `task.completed`, `task.failed`, `hitl.paused`, `hitl.resumed`, and `hitl.rejected`. |
 | **3. Tool Safety & Guardrails** | OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`) and pre-invocation argument validation (`PROAGENT_TOOL_VALIDATE_ARGS`, also on when strict tools are enabled). Per-tool execution timeouts (`PROAGENT_TOOL_TIMEOUT_S`, `PROAGENT_TOOL_TIMEOUTS`). Per-tool/per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`). Pluggable pre/post tool guardrail hooks (`GuardrailEngine` in `proagent_os/harness/guardrails.py`): `PROAGENT_TOOL_DENY_PATTERNS`, `PROAGENT_TOOL_ARG_DENY_REGEX`, `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS`, `PROAGENT_TOOL_REDACT_SECRETS`. Mid-batch `deny` / `require_approval` interrupts reuse the HITL pause path. |
 | **4. MCP Integration** | Opt-in stdio and Streamable HTTP MCP client (`PROAGENT_MCP_ENABLED`, `PROAGENT_MCP_SERVERS`) with SSRF / DNS-rebinding defense. Per-tenant isolated Streamable HTTP MCP servers (`tenant_mcp_servers`, `GET /api/v1/tenants/{id}/mcp-servers`, `PUT`/`DELETE /api/v1/tenants/{id}/mcp-servers/{server_name}`). Private hosts stay blocked unless `PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS=true`. |
 | **5. Observability & Evaluation** | Structured run replay bundle export (`GET /api/v1/tasks/{id}/replay`) and offline tool-stub eval (`python -m proagent_os.harness.replay`, `proagent_os/harness/replay.py`). Real-time SSE task execution stream (`POST /api/v1/tasks/stream`, `text/event-stream`) with typed lifecycle events. Zero-dependency OpenTelemetry GenAI semantic-convention tracing (`invoke_agent`, `chat`, `execute_tool`, W3C `traceparent`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=otlp_http`, `PROAGENT_OTEL_ENDPOINT`) to collectors that accept JSON, including Jaeger, Grafana Tempo, and Langfuse. Phoenix's documented HTTP intake is protobuf; put an OpenTelemetry Collector in front. Optional SDK extra remains available. |
 
-CI on `main`: `pytest -q` with `PROAGENT_LLM_PROVIDER=mock` reports **501 passed, 2 skipped** on Python 3.11 and 3.12.
+CI on `main`: `pytest -q` with `PROAGENT_LLM_PROVIDER=mock` reports **549 passed, 2 skipped** on Python 3.11 and 3.12.
 
 ## Quick start (mock LLM)
 
@@ -98,13 +98,14 @@ Use the returned `api_key` as `Authorization: Bearer …` for tenant APIs.
 
 ## Copy-pasteable Production Snippets
 
-Five operator recipes, verified against `proagent_os/config.py` and the FastAPI routes. Full copy-paste blocks: [docs/RECIPES.md](docs/RECIPES.md).
+Six operator recipes, verified against `proagent_os/config.py` and the FastAPI routes. Full copy-paste blocks: [docs/RECIPES.md](docs/RECIPES.md).
 
 1. **Guardrails + 3-tier HITL** — `PROAGENT_TOOL_REDACT_SECRETS=true`, `PROAGENT_TOOL_APPROVAL_REQUIRED=clock` (mock-verifiable), then `POST /api/v1/tasks/{id}/resume` with `scope` `once` \| `run` \| `session`. Builtin `request_run_approval` is never granted.
 2. **Parallel DAG waves + per-run cost budgets** — `PROAGENT_DAG_MAX_CONCURRENCY`, `PROAGENT_RUN_MAX_TOKENS`, `PROAGENT_RUN_MAX_COST_USD`, optional `PROAGENT_REPLAN_JUDGE=llm`. Parallel waves need plan `id` / `depends_on`.
 3. **OTLP/HTTP JSON collector** — `PROAGENT_OTEL_EXPORTER=otlp_http` and `PROAGENT_OTEL_ENDPOINT` (full traces URL). No `otel` extra required.
 4. **Replay bundle + offline tool-stub eval** — `GET /api/v1/tasks/{id}/replay` then `python -m proagent_os.harness.replay bundle.json`. Use a completed ungated run; offline replay does not inject the original HITL resume.
 5. **Retry-safe task create** — send `Idempotency-Key` on `POST /api/v1/tasks`. A retry with the same key and body replays the original JSON (`X-Idempotency-Replayed: true`) and does not start a second run. TTL is `PROAGENT_IDEMPOTENCY_TTL_S` (default 86400).
+6. **LLM fallback chain** — set `PROAGENT_LLM_FALLBACKS_JSON` to an ordered array of backup targets. Retryable errors fail over; a per-target circuit breaker opens after `PROAGENT_LLM_CB_FAILURE_THRESHOLD` consecutive failures. Empty JSON keeps the primary client unwrapped.
 
 ## Positioning
 
@@ -192,6 +193,15 @@ export PROAGENT_MAX_TOOL_ROUNDS=8
 
 python scripts/demo_live.py   # prints multi-round tool traces
 ```
+
+Optional failover: set `PROAGENT_LLM_FALLBACKS_JSON` to an ordered JSON
+array of backup targets (`openai_compat` or `mock`). Retryable timeouts,
+connection errors, and HTTP 408 / 429 / 5xx move to the next target.
+A per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`,
+`PROAGENT_LLM_CB_COOLDOWN_S`) skips a target that keeps failing. Leave
+the JSON empty to keep the primary client unwrapped. Backup keys belong
+in the environment (`api_key_env`); never commit them. See
+[docs/RECIPES.md](docs/RECIPES.md).
 
 ## Docker Compose
 

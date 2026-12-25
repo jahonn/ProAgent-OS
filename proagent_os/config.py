@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,18 @@ class Settings(BaseSettings):
     # rewritten by ``to_strict_openai_tool``; free-form / MCP maps fall
     # back to non-strict for that tool only. See docs/TOOLS.md.
     llm_strict_tools: bool = False
+    # Opt-in ordered LLM fallback chain. Empty (default) leaves the primary
+    # client unwrapped. JSON array of target objects. Invalid JSON or a
+    # non-array value logs a warning and falls back to primary-only.
+    # Malformed entries are skipped at client-build time. API keys are never
+    # logged. See docs/ARCHITECTURE.md.
+    llm_fallbacks_json: str = ""
+    # Consecutive retryable failures before a fallback target's circuit opens.
+    # Default 3, clamped to [1, 100]. Invalid / empty falls back to 3.
+    llm_cb_failure_threshold: int = 3
+    # Seconds an open circuit stays open before one half-open probe.
+    # Default 30.0, clamped to [1.0, 3600.0]. Invalid / empty falls back to 30.0.
+    llm_cb_cooldown_s: float = 30.0
     host: str = "0.0.0.0"
     port: int = 8080
     skills_dirs: str = "./skills,./verticals/example/skills,./verticals/support_desk/skills,./verticals/ops_incident/skills"
@@ -635,6 +648,94 @@ class Settings(BaseSettings):
             return min_ttl
         if parsed > max_ttl:
             return max_ttl
+        return parsed
+
+    @field_validator("llm_fallbacks_json", mode="before")
+    @classmethod
+    def _coerce_llm_fallbacks_json(cls, value: object) -> object:
+        # Keep startup alive. Invalid JSON / non-array → primary-only ("").
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            try:
+                return json.dumps(list(value), ensure_ascii=False)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "invalid PROAGENT_LLM_FALLBACKS_JSON; falling back to primary-only"
+                )
+                return ""
+        text = str(value).strip() if not isinstance(value, str) else value.strip()
+        if not text:
+            return ""
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning(
+                "PROAGENT_LLM_FALLBACKS_JSON is not valid JSON; falling back to primary-only"
+            )
+            return ""
+        if not isinstance(parsed, list):
+            logger.warning(
+                "PROAGENT_LLM_FALLBACKS_JSON must be a JSON array; falling back to primary-only"
+            )
+            return ""
+        return text
+
+    @field_validator("llm_cb_failure_threshold", mode="before")
+    @classmethod
+    def _coerce_llm_cb_failure_threshold(cls, value: object) -> object:
+        default = 3
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return default
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return default
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed < 1:
+            return 1
+        if parsed > 100:
+            return 100
+        return parsed
+
+    @field_validator("llm_cb_cooldown_s", mode="before")
+    @classmethod
+    def _coerce_llm_cb_cooldown_s(cls, value: object) -> object:
+        default = 30.0
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return default
+            try:
+                value = float(text)
+            except ValueError:
+                return default
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed != parsed:
+            return default
+        if parsed < 1.0:
+            return 1.0
+        if parsed > 3600.0:
+            return 3600.0
         return parsed
 
     @field_validator("sse_heartbeat_s", mode="before")

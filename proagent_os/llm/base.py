@@ -75,6 +75,10 @@ class LLMProvider(ABC):
         raise NotImplementedError
 
 
+# Historical alias used by fallback routing and the sufficiency-judge chat path.
+LLMClient = LLMProvider
+
+
 def parse_tool_arguments(raw: Any) -> tuple[Dict[str, Any], str]:
     """Return (parsed_dict, raw_json_string)."""
     if raw is None:

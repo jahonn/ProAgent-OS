@@ -5,6 +5,13 @@ from typing import Any, Dict, List, Optional
 
 from proagent_os.config import get_settings
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolChoice
+from proagent_os.llm.fallback import (
+    FallbackLLMClient,
+    LLMTarget,
+    CircuitBreaker,
+    build_fallback_client,
+    parse_llm_fallback_targets,
+)
 from proagent_os.llm.mock import MockLLMProvider
 from proagent_os.llm.openai_compat import OpenAICompatProvider
 from proagent_os.metering import current_tenant_id, llm_token_quantity, record_usage
@@ -71,22 +78,61 @@ class ObservedLLMProvider(LLMProvider):
                 return response
 
 
-@lru_cache
-def get_llm() -> LLMProvider:
+def build_primary_llm_client() -> LLMProvider:
     settings = get_settings()
     if settings.llm_provider == "openai":
         if not settings.llm_api_key:
             # Fall back to mock when key missing so boot never hard-fails
-            inner: LLMProvider = MockLLMProvider()
-        else:
-            inner = OpenAICompatProvider(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key,
-                model=settings.llm_model,
+            return MockLLMProvider()
+        return OpenAICompatProvider(
+            base_url=settings.llm_base_url,
+            api_key=settings.llm_api_key,
+            model=settings.llm_model,
+        )
+    return MockLLMProvider()
+
+
+def build_llm_client() -> LLMProvider:
+    """Return the primary client, wrapped only when valid fallbacks exist."""
+    settings = get_settings()
+    primary = build_primary_llm_client()
+    specs = parse_llm_fallback_targets(settings.llm_fallbacks_json)
+    if not specs:
+        return primary
+    fallbacks: List[LLMTarget] = []
+    threshold = settings.llm_cb_failure_threshold
+    cooldown = settings.llm_cb_cooldown_s
+    for spec in specs:
+        client = build_fallback_client(spec)
+        fallbacks.append(
+            LLMTarget(
+                name=spec.name,
+                model=spec.model,
+                client=client,
+                breaker=CircuitBreaker(
+                    name=spec.name,
+                    model=spec.model,
+                    failure_threshold=threshold,
+                    cooldown_s=cooldown,
+                ),
             )
-    else:
-        inner = MockLLMProvider()
-    return ObservedLLMProvider(inner)
+        )
+    if not fallbacks:
+        return primary
+    primary_model = settings.llm_model or str(getattr(primary, "model", "") or "")
+    return FallbackLLMClient(
+        primary,
+        fallbacks,
+        primary_name="primary",
+        primary_model=primary_model,
+        failure_threshold=threshold,
+        cooldown_s=cooldown,
+    )
+
+
+@lru_cache
+def get_llm() -> LLMProvider:
+    return ObservedLLMProvider(build_llm_client())
 
 
 def reset_llm_cache() -> None:

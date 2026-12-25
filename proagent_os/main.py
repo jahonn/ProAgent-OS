@@ -71,12 +71,18 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict:
-        return {
+        body = {
             "status": "ok",
             "version": __version__,
             "llm": settings.llm_provider,
             "auth_mode": settings.auth_mode,
         }
+        from proagent_os.llm.fallback import llm_fallback_status
+
+        fallback = llm_fallback_status()
+        if fallback is not None:
+            body["llm_fallback"] = fallback
+        return body
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request) -> HTMLResponse:

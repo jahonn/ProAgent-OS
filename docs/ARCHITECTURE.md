@@ -705,6 +705,53 @@ State transitions:
 `POST /api/v1/tasks/{id}/resume` and `POST /api/v1/tasks/{id}/reject`
 refuse a `canceled` task with HTTP 409.
 
+## LLM provider fallback and circuit breaker
+
+`PROAGENT_LLM_FALLBACKS_JSON` is empty by default. The factory then
+returns the primary mock or OpenAI-compatible client unwrapped, so mock
+CI and demos pay no extra hop. When the value is a JSON array with at
+least one valid target, `build_llm_client()` wraps
+`[primary, *fallbacks]` in `FallbackLLMClient`
+(`proagent_os/llm/fallback.py`).
+
+Each target object may set `name`, `provider` (`openai_compat` or
+`mock`), `base_url`, `model`, `timeout_s`, and either `api_key` or
+`api_key_env`. `api_key_env` is resolved from the process environment
+at build time. Keys are never logged, never written to
+`snapshot()`, and never attached to health or span attributes.
+Invalid JSON or a non-array value logs a warning and stays
+primary-only. Malformed entries are skipped.
+
+Retryable failures fail over to the next target: HTTP `408`, `429`,
+`500`, `502`, `503`, `504`, timeouts, and connection / transport
+errors. `TaskCanceledError`, `asyncio.CancelledError`, and HTTP
+`400` / `401` / `403` / `404` / `422` propagate immediately and do
+not trip a breaker. The router calls `raise_if_current_canceled()`
+before each fallback target.
+
+Each target has its own circuit breaker
+(`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, default 3, clamped `[1, 100]`;
+`PROAGENT_LLM_CB_COOLDOWN_S`, default 30s, clamped `[1.0, 3600.0]`).
+After that many consecutive retryable failures the circuit opens and
+later calls skip the target. When the cooldown elapses the circuit
+becomes half-open and allows one probe: success resets to closed with
+zero consecutive failures; a retryable probe failure re-opens
+immediately.
+
+If every circuit is open, the router does not give up without a
+call. It probes the target whose cooldown is closest to expiring
+(chain order breaks ties). A successful probe resets that target.
+If the probe fails, the last error is raised.
+
+When a GenAI span is active, the router records
+`proagent.llm.target`, `proagent.llm.circuit_open`,
+`proagent.llm.fallback_from`, and `proagent.llm.fallback_to`.
+Tracing off means zero extra span work. The winning target's
+`LLMResponse` (model and usage) is returned unchanged so token and
+cost budgets still account for the model that actually answered.
+`GET /health` adds a non-sensitive `llm_fallback` object only when
+the chain is configured.
+
 ## Task create idempotency (`Idempotency-Key`)
 
 `POST /api/v1/tasks` accepts an optional Stripe-style `Idempotency-Key`
@@ -832,6 +879,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
 | Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
 | Cooperative task cancellation (`POST /api/v1/tasks/{id}/cancel`, `task_cancellations`, SSE / webhook / audit `task.canceled`) | Hard-kill of an in-flight LLM or tool call before the next safe boundary |
+| Opt-in LLM fallback chain (`PROAGENT_LLM_FALLBACKS_JSON`) with a per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`). Empty JSON leaves the primary client unwrapped | Cross-process / Redis shared breaker state |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -852,6 +900,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/structured_output.py` — output schema ingress checks, JSON extraction, validation, and repair prompts
 - `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
+- `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
