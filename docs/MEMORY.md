@@ -60,3 +60,4 @@ Default `PROAGENT_LLM_PROVIDER=mock` and `PROAGENT_COMPACTION_SUMMARIZER=extract
 - Code: `proagent_os/harness/compaction.py`, `proagent_os/harness/memory.py`
 - Loop phase: `LoopPhase.COMPACTION` in `proagent_os/harness/loop.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Specialist tool-loop pruning / folding (separate from this session stub): `proagent_os/harness/context_compaction.py` and `PROAGENT_CONTEXT_COMPACT_*` in [ARCHITECTURE.md](ARCHITECTURE.md)
