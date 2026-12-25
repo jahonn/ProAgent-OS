@@ -71,6 +71,9 @@ MAX_CUSTOM_NAME_LEN = 64
 MAX_CUSTOM_PATTERN_LEN = 256
 MAX_CUSTOM_REPLACEMENT_LEN = 128
 MAX_SCAN_CHARS = 200_000
+SCAN_OVERLAP_CHARS = 4096
+MAX_CUSTOM_MATCHES = 10_000
+MAX_BRACE_REPEAT = 256
 _CUSTOM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _NESTED_QUANTIFIER_RE = re.compile(
     r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]"
@@ -134,6 +137,10 @@ _audit_guard: ContextVar[bool] = ContextVar("proagent_dlp_audit_guard", default=
 
 class DlpError(ValueError):
     """Invalid DLP policy or custom rule."""
+
+
+class DlpScanLimitError(RuntimeError):
+    """Raised when a scan cannot finish without leaving unscanned matches."""
 
 
 class DlpBlockedError(RuntimeError):
@@ -333,22 +340,28 @@ def start_run_session(tenant_id: str) -> DlpSession:
 def load_policy(tenant_id: str, *, db: Any = None) -> DlpPolicy:
     """Return the stored policy or the default disabled policy.
 
-    Disabled / missing rows are cached so later harness calls skip scanning.
+    The SQLite row is re-read on every call so API and worker processes see
+    policy writes without sharing an in-memory cache. Compiled detectors are
+    reused only while ``updated_at`` is unchanged.
     """
     owner = str(tenant_id or "")
     if not owner:
         return default_policy("")
-    with _policy_lock:
-        cached = _policy_cache.get(owner)
-    if cached is not None:
-        return cached
     store = db if db is not None else get_db()
     try:
         row = store.fetchone("SELECT * FROM dlp_policies WHERE tenant_id=?", (owner,))
     except Exception:
         logger.exception("dlp policy lookup failed tenant_id=%s", owner)
         return default_policy(owner)
-    policy = _policy_from_row(owner, row) if row else default_policy(owner)
+    if not row:
+        invalidate_policy_cache(owner)
+        return default_policy(owner)
+    updated_at = str(row.get("updated_at") or "")
+    with _policy_lock:
+        cached = _policy_cache.get(owner)
+    if cached is not None and cached.updated_at == updated_at:
+        return cached
+    policy = _policy_from_row(owner, row)
     with _policy_lock:
         _policy_cache[owner] = policy
     return policy
@@ -495,7 +508,7 @@ def validate_custom_rules(rules: Sequence[Any]) -> List[CustomRule]:
             raise DlpError(
                 f"custom rule {name!r} replacement exceeds {MAX_CUSTOM_REPLACEMENT_LEN} characters"
             )
-        if _NESTED_QUANTIFIER_RE.search(pattern):
+        if _NESTED_QUANTIFIER_RE.search(pattern) or _custom_pattern_unsafe(pattern):
             raise DlpError(f"custom rule {name!r} pattern is not allowed")
         try:
             regex = re.compile(pattern)
@@ -528,24 +541,13 @@ def luhn_ok(digits: str) -> bool:
     return total % 10 == 0
 
 
-def scan_text(
-    text: str,
+def _scan_window(
+    raw: str,
+    enabled: Sequence[str],
+    rules: Sequence[CustomRule],
     *,
-    policy: Optional[DlpPolicy] = None,
-    detectors: Optional[Sequence[str]] = None,
-    custom_rules: Optional[Sequence[CustomRule]] = None,
+    offset: int,
 ) -> List[_Match]:
-    raw = "" if text is None else str(text)
-    if not raw:
-        return []
-    if len(raw) > MAX_SCAN_CHARS:
-        raw = raw[:MAX_SCAN_CHARS]
-    enabled = list(detectors) if detectors is not None else list(
-        policy.detectors if policy is not None else DEFAULT_DETECTORS
-    )
-    rules = list(custom_rules) if custom_rules is not None else list(
-        policy.custom_rules if policy is not None else ()
-    )
     matches: List[_Match] = []
     enabled_set = set(enabled)
     if DETECTOR_EMAIL in enabled_set:
@@ -563,6 +565,193 @@ def scan_text(
         matches.extend(_regex_matches(raw, _IPV4_RE, DETECTOR_IP_ADDRESS))
     for rule in rules:
         matches.extend(_custom_matches(raw, rule))
+    if not offset:
+        return matches
+    return [
+        _Match(
+            item.start + offset,
+            item.end + offset,
+            item.detector,
+            item.value,
+            replacement=item.replacement,
+        )
+        for item in matches
+    ]
+
+
+def _custom_pattern_unsafe(pattern: str) -> bool:
+    """Reject custom regex that can explode or hide matches.
+
+    Unbounded quantified groups, backreferences, open-ended braces, and
+    adjacent unbounded atom quantifiers are refused. ``ACCT-\\d{4}`` stays
+    valid.
+    """
+    try:
+        tokens = _tokenize_pattern(pattern)
+    except ValueError:
+        return True
+    last_unbounded = False
+    for kind, unbounded_group in tokens:
+        if kind == "group":
+            if unbounded_group:
+                return True
+            last_unbounded = False
+            continue
+        if kind == "unbounded":
+            if last_unbounded:
+                return True
+            last_unbounded = True
+            continue
+        last_unbounded = False
+    return False
+
+
+def _tokenize_pattern(pattern: str) -> List[Tuple[str, bool]]:
+    tokens: List[Tuple[str, bool]] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("trailing escape")
+            nxt = pattern[i + 1]
+            if nxt in "123456789" or pattern.startswith("\\g<", i):
+                raise ValueError("backreference")
+            i += 2
+            unbounded, i = _consume_quantifier(pattern, i)
+            tokens.append(("unbounded" if unbounded else "atom", False))
+            continue
+        if ch == "[":
+            i = _skip_char_class(pattern, i)
+            unbounded, i = _consume_quantifier(pattern, i)
+            tokens.append(("unbounded" if unbounded else "atom", False))
+            continue
+        if ch == "(":
+            i = _skip_group(pattern, i)
+            unbounded, i = _consume_quantifier(pattern, i)
+            tokens.append(("group", unbounded))
+            continue
+        if ch in ")|*+?{}":
+            if ch in "*+":
+                raise ValueError("dangling quantifier")
+            i += 1
+            tokens.append(("atom", False))
+            continue
+        i += 1
+        unbounded, i = _consume_quantifier(pattern, i)
+        tokens.append(("unbounded" if unbounded else "atom", False))
+    return tokens
+
+
+def _consume_quantifier(pattern: str, index: int) -> Tuple[bool, int]:
+    if index >= len(pattern):
+        return False, index
+    ch = pattern[index]
+    if ch in "*+":
+        index += 1
+        if index < len(pattern) and pattern[index] == "?":
+            index += 1
+        return True, index
+    if ch == "?":
+        index += 1
+        if index < len(pattern) and pattern[index] == "?":
+            index += 1
+        return False, index
+    if ch != "{":
+        return False, index
+    close = pattern.find("}", index + 1)
+    if close < 0:
+        return False, index
+    body = pattern[index + 1 : close]
+    index = close + 1
+    if index < len(pattern) and pattern[index] == "?":
+        index += 1
+    if not body:
+        return True, index
+    if "," not in body:
+        try:
+            count = int(body)
+        except ValueError:
+            return True, index
+        if count > MAX_BRACE_REPEAT:
+            return True, index
+        return False, index
+    left, right = body.split(",", 1)
+    if right.strip() == "":
+        return True, index
+    try:
+        upper = int(right)
+    except ValueError:
+        return True, index
+    if upper > MAX_BRACE_REPEAT:
+        return True, index
+    return False, index
+
+
+def _skip_char_class(pattern: str, index: int) -> int:
+    i = index + 1
+    if i < len(pattern) and pattern[i] == "^":
+        i += 1
+    if i < len(pattern) and pattern[i] == "]":
+        i += 1
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "]":
+            return i + 1
+        i += 1
+    raise ValueError("unterminated class")
+
+
+def _skip_group(pattern: str, index: int) -> int:
+    i = index + 1
+    depth = 1
+    while i < len(pattern) and depth:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            i = _skip_char_class(pattern, i)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    if depth:
+        raise ValueError("unterminated group")
+    return i
+
+
+def scan_text(
+    text: str,
+    *,
+    policy: Optional[DlpPolicy] = None,
+    detectors: Optional[Sequence[str]] = None,
+    custom_rules: Optional[Sequence[CustomRule]] = None,
+) -> List[_Match]:
+    raw = "" if text is None else str(text)
+    if not raw:
+        return []
+    enabled = list(detectors) if detectors is not None else list(
+        policy.detectors if policy is not None else DEFAULT_DETECTORS
+    )
+    rules = list(custom_rules) if custom_rules is not None else list(
+        policy.custom_rules if policy is not None else ()
+    )
+    if len(raw) <= MAX_SCAN_CHARS:
+        return _dedupe_matches(_scan_window(raw, enabled, rules, offset=0))
+    matches: List[_Match] = []
+    start = 0
+    while start < len(raw):
+        end = min(len(raw), start + MAX_SCAN_CHARS)
+        matches.extend(_scan_window(raw[start:end], enabled, rules, offset=start))
+        if end >= len(raw):
+            break
+        start = max(start + 1, end - SCAN_OVERLAP_CHARS)
     return _dedupe_matches(matches)
 
 
@@ -576,7 +765,17 @@ def scrub_text(
 ) -> Tuple[str, DlpScanResult]:
     raw = "" if text is None else str(text)
     chosen = _validate_mode(mode or policy.mode)
-    matches = scan_text(raw, policy=policy)
+    try:
+        matches = scan_text(raw, policy=policy)
+    except DlpScanLimitError:
+        matches = [_Match(0, len(raw), "scan_limit", raw)]
+        result = _result_from_matches(matches, mode=chosen, surface=surface)
+        if chosen == MODE_WARN:
+            return raw, result
+        if chosen == MODE_BLOCK:
+            result.blocked = True
+            return raw, result
+        return "[REDACTED:DLP]", result
     result = _result_from_matches(matches, mode=chosen, surface=surface)
     if not matches:
         return raw, result
@@ -996,8 +1195,10 @@ def _custom_matches(text: str, rule: CustomRule) -> List[_Match]:
         found.append(
             _Match(match.start(), match.end(), detector, value, replacement=replacement)
         )
-        if len(found) >= 256:
-            break
+        if len(found) > MAX_CUSTOM_MATCHES:
+            raise DlpScanLimitError(
+                f"custom rule {rule.name!r} exceeded {MAX_CUSTOM_MATCHES} matches"
+            )
     return found
 
 
@@ -1097,7 +1298,14 @@ def _scrub_any(
     collected: List[_Match],
 ) -> Any:
     if isinstance(value, str):
-        matches = scan_text(value, policy=policy)
+        try:
+            matches = scan_text(value, policy=policy)
+        except DlpScanLimitError:
+            overflow = _Match(0, len(value), "scan_limit", value)
+            collected.append(overflow)
+            if mode in {MODE_WARN, MODE_BLOCK}:
+                return value
+            return "[REDACTED:DLP]"
         collected.extend(matches)
         if not matches or mode in {MODE_WARN, MODE_BLOCK}:
             return value

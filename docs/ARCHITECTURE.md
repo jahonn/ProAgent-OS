@@ -1129,7 +1129,7 @@ Migration `0026_prompt_registry` stores immutable prompt versions and a per-name
 
 ## Per-tenant PII redaction (DLP)
 
-Migration `0027_dlp_policies` stores one opt-in policy per tenant. Default `enabled=0` means zero scanning. `proagent_os/harness/dlp.py` ships stdlib detectors for email, phone, Luhn-checked payment cards, US SSN, common API keys / PEM blocks, and optional IPv4. Custom regex rules are length-bounded and rejected when invalid. Modes are `redact`, `pseudonymize` (run-scoped placeholders), `warn`, and `block`.
+Migration `0027_dlp_policies` stores one opt-in policy per tenant. Default `enabled=0` means zero scanning. Policy rows are re-read from SQLite so API and worker processes observe later writes. `proagent_os/harness/dlp.py` ships stdlib detectors for email, phone, Luhn-checked payment cards, US SSN, common API keys / PEM blocks, and optional IPv4. Custom regex rules are length-bounded; unbounded quantified groups, backreferences, and adjacent unbounded quantifiers are rejected. Large payloads are scanned in overlapping windows, and a match overflow fails closed. Modes are `redact`, `pseudonymize` (run-scoped placeholders), `warn`, and `block`.
 
 When enabled, the orchestrator scrubs LLM inputs and tool observations. Audit rows and webhook payloads always use irreversible redact, including when the tenant mode is `pseudonymize`. Scan results, `dlp.detected` / `dlp.blocked` audit details, and OTel attributes (`proagent.dlp.mode`, `surface`, `match_count`, `detectors`) never store the matched secret. `GET/PUT/DELETE /api/v1/dlp/policy` and `POST /api/v1/dlp/test` require `dlp.read` / `dlp.write`.
 

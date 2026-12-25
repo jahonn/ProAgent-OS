@@ -20,6 +20,7 @@ from proagent_os.harness.dlp import (
     bind_dlp_session,
     dry_run_scan,
     invalidate_policy_cache,
+    load_policy,
     luhn_ok,
     scan_text,
     scrub_text,
@@ -269,6 +270,10 @@ def test_custom_rules_and_invalid_regex() -> None:
         validate_custom_rules([{"name": "long", "pattern": "a" * 300}])
     with pytest.raises(DlpError):
         validate_custom_rules([{"name": "redos", "pattern": "(a+)+"}])
+    with pytest.raises(DlpError):
+        validate_custom_rules([{"name": "alt", "pattern": "(a|aa)+$"}])
+    with pytest.raises(DlpError):
+        validate_custom_rules([{"name": "backref", "pattern": r"(ACCT)-\1"}])
 
 
 def test_modes_pseudonymize_warn_block_and_scrub_value() -> None:
@@ -635,6 +640,42 @@ async def test_warn_mode_and_otel_attributes(monkeypatch: pytest.MonkeyPatch) ->
             found = True
             break
     assert found
+
+
+def test_policy_reload_sees_cross_process_writes() -> None:
+    tenant_id = _insert_tenant("Reload DLP Co")
+    _enable(tenant_id, mode="redact")
+    first = load_policy(tenant_id)
+    assert first.enabled is True
+    get_db().execute(
+        "UPDATE dlp_policies SET enabled=0, updated_at=? WHERE tenant_id=?",
+        (utcnow(), tenant_id),
+    )
+    reloaded = load_policy(tenant_id)
+    assert reloaded.enabled is False
+
+
+def test_full_scan_and_custom_match_overflow() -> None:
+    rules = validate_custom_rules([{"name": "acct", "pattern": r"ACCT-\d{4}"}])
+    policy = DlpPolicy(
+        tenant_id="t",
+        enabled=True,
+        detectors=("email",),
+        custom_rules=tuple(rules),
+    )
+    blob = ("ACCT-1234 " * 257).strip()
+    redacted, result = scrub_text(blob, policy=policy, mode="redact")
+    assert "ACCT-1234" not in redacted
+    assert result.match_count == 257
+
+    prefix = "x" * 200_050
+    long_text = prefix + f" {EMAIL}"
+    scrubbed, scan = scrub_text(long_text, policy=policy, mode="redact")
+    assert EMAIL not in scrubbed
+    assert scan.match_count >= 1
+    blocked, blocked_scan = scrub_text(long_text, policy=policy, mode="block")
+    assert blocked_scan.blocked is True
+    assert blocked == long_text
 
 
 def test_dry_run_does_not_mutate_policy() -> None:
