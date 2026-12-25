@@ -130,6 +130,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_IDEMPOTENCY_TTL_S", "86400")
     monkeypatch.setenv("PROAGENT_BG_MAX_CONCURRENCY", "4")
     monkeypatch.setenv("PROAGENT_BG_MAX_QUEUE", "64")
+    # Durable background recovery stays off so leftover queued/running rows
+    # are not scanned at startup and mock CI keeps the in-process queue.
+    monkeypatch.setenv("PROAGENT_BG_RECOVERY_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_BG_RECOVERY_LEASE_TTL_S", "60")
     # Recurring task-schedule poller stays off so pytest does not fire due rows.
     monkeypatch.setenv("PROAGENT_SCHEDULER_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SCHEDULER_POLL_SECONDS", "15")

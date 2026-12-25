@@ -69,6 +69,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
         (32, "0032_event_triggers", "applied"),
+        (33, "0033_background_jobs", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -140,6 +141,9 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "idx_response_cache_entries_scope",
         "tenant_http_tools",
         "idx_tenant_http_tools_tenant",
+        "background_jobs",
+        "idx_background_jobs_status",
+        "idx_background_jobs_tenant",
     ):
         if required == "cached_input_tokens":
             ledger_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(tenant_usage_ledger)")}
@@ -325,6 +329,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
         (32, "0032_event_triggers", "applied"),
+        (33, "0033_background_jobs", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -421,6 +426,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (30, "applied"),
         (31, "applied"),
         (32, "applied"),
+        (33, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -431,7 +437,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -558,6 +564,7 @@ def test_version_2_database_applies_later_migrations():
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
         (32, "0032_event_triggers", "applied"),
+        (33, "0033_background_jobs", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -624,4 +631,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0030_response_cache" in out
     assert "0031_custom_http_tools" in out
     assert "0032_event_triggers" in out
+    assert "0033_background_jobs" in out
     assert str(get_db().path) in out

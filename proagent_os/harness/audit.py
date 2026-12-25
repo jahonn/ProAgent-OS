@@ -75,6 +75,9 @@ EVENT_HTTP_TOOL_CREATED = "http_tool.created"
 EVENT_HTTP_TOOL_UPDATED = "http_tool.updated"
 EVENT_HTTP_TOOL_DELETED = "http_tool.deleted"
 EVENT_HTTP_TOOL_IMPORTED = "http_tool.imported"
+EVENT_TASK_BACKGROUND_REQUEUED = "task.background_requeued"
+EVENT_TASK_BACKGROUND_FAILED_CLOSED = "task.background_failed_closed"
+EVENT_TASK_BACKGROUND_RECOVERY_SKIPPED = "task.background_recovery_skipped"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

@@ -256,6 +256,27 @@ def _json_obj_equal(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     )
 
 
+def _conversation_has_user_input(memory: Any, conversation_id: str, input_text: str) -> bool:
+    """True when this conversation already stored the same user turn.
+
+    Recovery re-enters a precreated task after a crash. The first attempt may
+    already have written the user message, so a second insert would duplicate
+    the turn. A missing conversation or a read error returns False so the
+    historical insert still happens.
+    """
+    if not conversation_id:
+        return False
+    try:
+        history = memory.history_all(conversation_id)
+    except Exception:
+        return False
+    wanted = str(input_text or "")
+    for row in history or []:
+        if str(row.get("role") or "") == "user" and str(row.get("content") or "") == wanted:
+            return True
+    return False
+
+
 def _open_gated_snapshot(pending: Any, checkpoint: Any) -> Optional[Dict[str, Any]]:
     """Gated call when pending and the checkpoint name the same tool and arguments.
 
@@ -971,6 +992,7 @@ class Orchestrator:
         delegation_depth: int = 0,
         run_budget: Optional[Any] = None,
         bypass_cache: bool = False,
+        skip_duplicate_user_message: bool = False,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
@@ -1030,6 +1052,7 @@ class Orchestrator:
                         root_task_id=root_task_id,
                         delegation_depth=delegation_depth,
                         run_budget=run_budget,
+                        skip_duplicate_user_message=skip_duplicate_user_message,
                     )
                 except TaskCanceledError as exc:
                     canceled_task_id = str(exc.task_id or "") or (
@@ -1108,6 +1131,7 @@ class Orchestrator:
         root_task_id: Optional[str] = None,
         delegation_depth: int = 0,
         run_budget: Optional[Any] = None,
+        skip_duplicate_user_message: bool = False,
     ) -> Dict[str, Any]:
         precreated_id = str(precreated_task_id or "").strip()
         if precreated_id:
@@ -1121,7 +1145,11 @@ class Orchestrator:
                 conversation_id = str(existing.get("conversation_id") or "") or None
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
-        self.memory.add_message(conversation_id, "user", input_text)
+        if not (
+            skip_duplicate_user_message
+            and _conversation_has_user_input(self.memory, conversation_id, input_text)
+        ):
+            self.memory.add_message(conversation_id, "user", input_text)
         stored_session_id = normalize_session_id(session_id)
         stored_schema = output_schema if isinstance(output_schema, dict) else None
         stored_schema_name = (output_schema_name or "") if stored_schema else ""
