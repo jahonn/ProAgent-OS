@@ -691,6 +691,8 @@ def invoke_agent_span(
     tenant_id: str = "",
     task_id: str = "",
     session_id: Optional[str] = None,
+    parent_task_id: Optional[str] = None,
+    delegation_depth: Optional[int] = None,
 ) -> Iterator[Any]:
     attributes: Dict[str, Any] = {
         "gen_ai.operation.name": OP_INVOKE_AGENT,
@@ -702,6 +704,10 @@ def invoke_agent_span(
         attributes["proagent.task_id"] = task_id
     if session_id:
         attributes["proagent.session_id"] = session_id
+    if parent_task_id:
+        attributes["proagent.parent_task_id"] = parent_task_id
+    if delegation_depth is not None:
+        attributes["proagent.delegation_depth"] = int(delegation_depth)
     with start_span(OP_INVOKE_AGENT, kind=1, attributes=attributes) as span:
         yield span
 

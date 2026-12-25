@@ -104,6 +104,14 @@ def _decode_task_row(row: dict) -> dict:
     structured_raw = row.pop("structured_output_json", "") or ""
     parsed = loads(structured_raw, None) if structured_raw else None
     row["structured_output"] = public_structured_output(parsed)
+    parent_id = row.get("parent_task_id")
+    row["parent_task_id"] = str(parent_id) if parent_id else None
+    root_id = row.get("root_task_id")
+    row["root_task_id"] = str(root_id) if root_id else None
+    try:
+        row["delegation_depth"] = int(row.get("delegation_depth") or 0)
+    except (TypeError, ValueError):
+        row["delegation_depth"] = 0
     valid_raw = row.get("structured_output_valid")
     if valid_raw is None or valid_raw == "":
         row["structured_output_valid"] = None
@@ -149,6 +157,14 @@ def _with_execute_receipts(rows: list[dict]) -> list[dict]:
             pending,
             status=str(item.get("status") or ""),
         )
+        parent_id = item.get("parent_task_id")
+        item["parent_task_id"] = str(parent_id) if parent_id else None
+        root_id = item.get("root_task_id")
+        item["root_task_id"] = str(root_id) if root_id else None
+        try:
+            item["delegation_depth"] = int(item.get("delegation_depth") or 0)
+        except (TypeError, ValueError):
+            item["delegation_depth"] = 0
         item.pop("hitl_checkpoint_json", None)
         item.pop("pending_action_json", None)
         enriched.append(item)
@@ -484,7 +500,12 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
 
 
 @router.get("", response_model=list[TaskListItem])
-def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
+def list_tasks(
+    tenant: TenantDep,
+    limit: int = 50,
+    parent_task_id: Optional[str] = None,
+    top_level_only: bool = False,
+) -> list:
     """List tasks for this tenant. Admin sees every tenant.
 
     Each item includes ``hitl_execute_receipts``: tool name, fingerprint
@@ -495,24 +516,76 @@ def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
     ``hitl_action_preview`` is the redacted gated-tool dry-run, or ``null``
     when the task is not awaiting a gated tool. Same read access as this
     list. Requires ``task.read``.
+
+    Optional ``parent_task_id`` returns only direct children of that task.
+    Optional ``top_level_only=true`` returns tasks with no parent.
     """
     enforce(tenant, Permission.TASK_READ)
     tid = tenant["id"]
-    if tenant.get("is_admin"):
-        rows = get_db().fetchall(
-            "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at, hitl_checkpoint_json, pending_action_json FROM tasks "
-            "ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        )
-    else:
-        rows = get_db().fetchall(
-            "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at, hitl_checkpoint_json, pending_action_json FROM tasks "
-            "WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
-            (tid, limit),
-        )
+    clauses: list[str] = []
+    params: list[Any] = []
+    if not tenant.get("is_admin"):
+        clauses.append("tenant_id=?")
+        params.append(tid)
+    parent_filter = str(parent_task_id or "").strip()
+    if parent_filter:
+        clauses.append("parent_task_id=?")
+        params.append(parent_filter)
+    elif top_level_only:
+        clauses.append("(parent_task_id IS NULL OR parent_task_id='')")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    rows = get_db().fetchall(
+        "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
+        "created_at, updated_at, hitl_checkpoint_json, pending_action_json, "
+        "parent_task_id, root_task_id, delegation_depth FROM tasks "
+        f"{where} ORDER BY created_at DESC LIMIT ?",
+        tuple(params),
+    )
     return _with_execute_receipts(rows)
+
+
+@router.get("/{task_id}/children")
+def list_task_children(task_id: str, tenant: TenantDep) -> dict:
+    """List direct child tasks spawned by ``delegate_subagent``.
+
+    Tenant-scoped. Requires ``task.read``. A missing parent, or a parent
+    that belongs to another tenant, returns 404. Works with scoped API keys
+    that include ``task.read``.
+    """
+    enforce(tenant, Permission.TASK_READ)
+    row = _get_owned_task(task_id, tenant)
+    children = get_db().fetchall(
+        """
+        SELECT id, tenant_id, status, input, parent_task_id, root_task_id,
+               delegation_depth, created_at, updated_at, result
+        FROM tasks
+        WHERE tenant_id=? AND parent_task_id=?
+        ORDER BY created_at ASC
+        """,
+        (str(row["tenant_id"]), str(row["id"])),
+    )
+    items = []
+    for child in children:
+        items.append(
+            {
+                "id": str(child["id"]),
+                "tenant_id": str(child["tenant_id"]),
+                "status": str(child.get("status") or ""),
+                "input": str(child.get("input") or ""),
+                "parent_task_id": str(child.get("parent_task_id") or "") or None,
+                "root_task_id": str(child.get("root_task_id") or "") or None,
+                "delegation_depth": int(child.get("delegation_depth") or 0),
+                "created_at": str(child.get("created_at") or ""),
+                "updated_at": str(child.get("updated_at") or ""),
+                "result": str(child.get("result") or ""),
+            }
+        )
+    return {
+        "task_id": str(row["id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "children": items,
+    }
 
 
 @router.get("/{task_id}", response_model=TaskRead)

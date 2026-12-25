@@ -129,6 +129,10 @@ def _isolate_db(tmp_path, monkeypatch):
     # Recurring task-schedule poller stays off so pytest does not fire due rows.
     monkeypatch.setenv("PROAGENT_SCHEDULER_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SCHEDULER_POLL_SECONDS", "15")
+    # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
+    monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")
+    monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_CHILDREN_PER_TASK", "8")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.

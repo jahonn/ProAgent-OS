@@ -238,7 +238,7 @@ def test_migration_0013_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 24
+    assert versions[-1] == 25
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=13")["name"]
         == "0013_tenant_mcp_servers"

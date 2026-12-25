@@ -1115,6 +1115,12 @@ In `hybrid` mode the FTS5 BM25 list and the existing vector/semantic list are fu
 
 Migration `0024_task_schedules` stores per-tenant cron or interval schedules. `proagent_os/proactive/scheduler.py` parses 5-field cron with the stdlib, evaluates the next run in the schedule timezone, and claims due rows with a conditional update. `POST /api/v1/schedules` creates a row; pause/resume/trigger manage it. The FastAPI lifespan starts the poller only when `PROAGENT_SCHEDULER_ENABLED=true`.
 
+## Context-isolated sub-agent delegation
+
+Opt-in `PROAGENT_SUBAGENT_ENABLED=true` registers builtin tool `delegate_subagent`. Default false leaves specialist tool lists unchanged. The parent passes a required `goal` and optional structured `context`, `role`, `max_tokens`, and `max_cost_usd`. The child starts a fresh conversation: it does not inherit the parent's message history. The parent receives a compact JSON observation (`child_task_id`, `status`, `summary`/`result`, `usage`, `delegation_depth`), not the child's scratchpad.
+
+`PROAGENT_SUBAGENT_MAX_DEPTH` (default 2, clamped `[1, 5]`) refuses a spawn when `parent.delegation_depth >= max_depth` with structured error `subagent_max_depth_exceeded`. `PROAGENT_SUBAGENT_MAX_CHILDREN_PER_TASK` (default 8, clamped `[1, 50]`) refuses with `subagent_max_children_exceeded`. Neither error crashes the parent run. The child inherits `tenant_id` and a `RunBudget` bounded by the parent's remaining tokens/cost; child usage rolls into the parent budget. Canceling the parent cooperatively cancels running children. HITL approval policies and guardrails apply to `delegate_subagent` and to the child's own tool calls. Audit events `subagent.delegated` / `subagent.completed` / `subagent.failed` / `subagent.rejected` record `parent_task_id`, `child_task_id`, `root_task_id`, and `delegation_depth`. `GET /api/v1/tasks/{id}/children` lists direct children (`task.read`). `GET /api/v1/tasks` accepts `parent_task_id` or `top_level_only=true`. Migration `0025_subagent_delegation` stores the parent/root/depth columns.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1123,6 +1129,7 @@ Migration `0024_task_schedules` stores per-tenant cron or interval schedules. `p
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
 - `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
 - `proagent_os/proactive/scheduler.py` — monitor poller plus per-tenant cron / interval task schedules
+- `proagent_os/harness/subagent.py` — opt-in `delegate_subagent` tool, depth/fan-out guards, budget rollup
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

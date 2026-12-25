@@ -43,6 +43,14 @@ class RunBudget:
         self.cached_input_tokens = 0
         self.cache_write_tokens = 0
         self.cost_usd = 0.0
+        # Child-run usage rolled into this budget for run caps. Tenant
+        # metering subtracts these so each task ledger row stays own-LLM only.
+        self.delegated_prompt_tokens = 0
+        self.delegated_completion_tokens = 0
+        self.delegated_total_tokens = 0
+        self.delegated_cached_input_tokens = 0
+        self.delegated_cache_write_tokens = 0
+        self.delegated_cost_usd = 0.0
 
     def record(
         self,
@@ -67,6 +75,84 @@ class RunBudget:
         self.cached_input_tokens += cached
         self.cache_write_tokens += write
         self.cost_usd += cost
+
+    def remaining_tokens(self) -> Optional[int]:
+        """Tokens left under ``max_tokens``. ``None`` means unlimited."""
+        if self.max_tokens <= 0:
+            return None
+        return max(0, int(self.max_tokens) - int(self.total_tokens or 0))
+
+    def remaining_cost_usd(self) -> Optional[float]:
+        """USD left under ``max_cost_usd``. ``None`` means unlimited."""
+        if self.max_cost_usd <= 0:
+            return None
+        return max(0.0, float(self.max_cost_usd) - float(self.cost_usd or 0.0))
+
+    def record_delegated_usage(
+        self,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        cost_usd: float = 0.0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+    ) -> None:
+        """Roll a child run into this budget and mark it as delegated."""
+        prompt = max(0, int(prompt_tokens or 0))
+        completion = max(0, int(completion_tokens or 0))
+        total = max(0, int(total_tokens or 0))
+        if total <= 0:
+            total = prompt + completion
+        elif prompt + completion == 0:
+            completion = total
+        cached = max(0, int(cached_input_tokens or 0))
+        write = max(0, int(cache_write_tokens or 0))
+        try:
+            cost = max(0.0, float(cost_usd or 0.0))
+        except (TypeError, ValueError):
+            cost = 0.0
+        self.record(
+            prompt,
+            completion,
+            cost,
+            cached_input_tokens=cached,
+            cache_write_tokens=write,
+        )
+        # ``record`` uses prompt+completion; keep totals aligned with the child.
+        if total > prompt + completion:
+            self.total_tokens += total - (prompt + completion)
+        self.delegated_prompt_tokens += prompt
+        self.delegated_completion_tokens += completion
+        self.delegated_total_tokens += total
+        self.delegated_cached_input_tokens += cached
+        self.delegated_cache_write_tokens += write
+        self.delegated_cost_usd += cost
+
+    def own_usage(self) -> Dict[str, Any]:
+        """Usage from this run's own LLM calls, excluding rolled-up children."""
+        prompt = max(0, int(self.prompt_tokens or 0) - int(self.delegated_prompt_tokens or 0))
+        completion = max(
+            0, int(self.completion_tokens or 0) - int(self.delegated_completion_tokens or 0)
+        )
+        total = max(0, int(self.total_tokens or 0) - int(self.delegated_total_tokens or 0))
+        cached = max(
+            0,
+            int(self.cached_input_tokens or 0) - int(self.delegated_cached_input_tokens or 0),
+        )
+        write = max(
+            0,
+            int(self.cache_write_tokens or 0) - int(self.delegated_cache_write_tokens or 0),
+        )
+        cost = max(0.0, float(self.cost_usd or 0.0) - float(self.delegated_cost_usd or 0.0))
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+            "cached_input_tokens": cached,
+            "cache_write_tokens": write,
+            "cost_usd": cost,
+        }
 
     def record_response(self, response: Any, messages: Any = None) -> None:
         """Add one LLM response using the shared metering helpers."""

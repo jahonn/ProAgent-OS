@@ -361,6 +361,9 @@ class TaskListItem(BaseModel):
     hitl_lease_active: bool = False
     hitl_approved_tools: List[str] = Field(default_factory=list)
     hitl_action_preview: Optional[HitlActionPreview] = None
+    parent_task_id: Optional[str] = None
+    root_task_id: Optional[str] = None
+    delegation_depth: int = 0
 
 
 class TaskRead(BaseModel):
@@ -397,4 +400,7 @@ class TaskRead(BaseModel):
     structured_output: Optional[Any] = None
     structured_output_valid: Optional[bool] = None
     structured_output_error: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    root_task_id: Optional[str] = None
+    delegation_depth: int = 0
 

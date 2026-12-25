@@ -770,6 +770,32 @@ def _migration_0024_task_schedules(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TASK_SCHEDULES_SQL)
 
 
+def _migration_0025_subagent_delegation(conn: sqlite3.Connection) -> None:
+    """Add parent/root/depth columns for opt-in sub-agent delegation.
+
+    Additive ALTERs skip columns that already exist so a partial retry is
+    safe. Existing rows stay top-level: ``parent_task_id`` / ``root_task_id``
+    NULL and ``delegation_depth`` 0.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if "parent_task_id" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
+    if "root_task_id" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN root_task_id TEXT")
+    if "delegation_depth" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN delegation_depth INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_parent_task "
+        "ON tasks(tenant_id, parent_task_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_root_task "
+        "ON tasks(tenant_id, root_task_id)"
+    )
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -795,6 +821,7 @@ MIGRATIONS: List[Migration] = [
     Migration(22, "0022_kb_fts5", _migration_0022_kb_fts5),
     Migration(23, "0023_tenant_api_keys", _migration_0023_tenant_api_keys),
     Migration(24, "0024_task_schedules", _migration_0024_task_schedules),
+    Migration(25, "0025_subagent_delegation", _migration_0025_subagent_delegation),
 ]
 
 

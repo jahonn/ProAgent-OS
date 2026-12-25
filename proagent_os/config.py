@@ -195,6 +195,14 @@ class Settings(BaseSettings):
     # See docs/RECIPES.md.
     scheduler_enabled: bool = False
     scheduler_poll_seconds: float = 15.0
+    # Opt-in context-isolated sub-agent delegation (``delegate_subagent``).
+    # Default false so existing runs and tests never register the tool.
+    # See docs/ARCHITECTURE.md.
+    subagent_enabled: bool = False
+    # Maximum child nesting. Top-level tasks are depth 0. Clamped to [1, 5].
+    subagent_max_depth: int = 2
+    # Maximum children a single parent task may spawn. Clamped to [1, 50].
+    subagent_max_children_per_task: int = 8
     # SSE task stream keepalives. Idle longer than this many seconds emits
     # ``: keepalive``. 0 disables heartbeats. Default 15s. Tests may lower it.
     sse_heartbeat_s: float = 15.0
@@ -872,6 +880,33 @@ class Settings(BaseSettings):
             if text in {"0", "false", "no", "off"}:
                 return False
         return value
+
+    @field_validator("subagent_enabled", mode="before")
+    @classmethod
+    def _coerce_subagent_enabled(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("subagent_max_depth", mode="before")
+    @classmethod
+    def _coerce_subagent_max_depth(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=2, minimum=1, maximum=5)
+
+    @field_validator("subagent_max_children_per_task", mode="before")
+    @classmethod
+    def _coerce_subagent_max_children_per_task(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=8, minimum=1, maximum=50)
 
     @field_validator("scheduler_poll_seconds", mode="before")
     @classmethod
