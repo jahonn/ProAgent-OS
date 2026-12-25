@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from proagent_os.config import get_settings
+from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.a2a import (
     extract_goal_from_a2a_params,
     map_task_state_to_a2a,
@@ -19,6 +20,7 @@ from proagent_os.harness.a2a import (
 )
 from proagent_os.llm.mock import MOCK_HITL_DEMO_MARKER
 from proagent_os.main import create_app
+from proagent_os.services import get_services
 
 ADMIN = {"Authorization": "Bearer test-admin-key"}
 HITL_PROMPT = "Pause this run for human approval before continuing. " + MOCK_HITL_DEMO_MARKER
@@ -131,6 +133,11 @@ def test_agent_card_schema_and_public_url_override(monkeypatch: pytest.MonkeyPat
             assert tenant["id"] not in dumped
             assert "securitySchemes" in card
             assert "authentication" in card
+            api_key_scheme = card["securitySchemes"]["apiKey"]
+            assert isinstance(api_key_scheme, dict)
+            assert api_key_scheme["type"] == "apiKey"
+            assert api_key_scheme["name"] == "X-API-Key"
+            assert card["security"][1]["apiKey"] == []
 
 
 def test_agent_card_falls_back_to_request_base_url(monkeypatch: pytest.MonkeyPatch):
@@ -391,6 +398,87 @@ def test_scoped_key_rbac_enforcement(monkeypatch: pytest.MonkeyPatch):
         assert denied_get.status_code in {200, 403}
         if denied_get.status_code == 200:
             assert denied_get.json()["error"]["code"] == -32003
+
+
+def test_follow_up_context_id_reuses_conversation(monkeypatch: pytest.MonkeyPatch):
+    _enable_a2a(monkeypatch)
+    with _client() as client:
+        tenant = _create_tenant(client)
+        first = _post_rpc(
+            client,
+            tenant["api_key"],
+            _rpc("message/send", {"message": _text_message("Summarize conversion risks")}),
+        )
+        assert first.status_code == 200, first.text
+        context_id = first.json()["result"]["contextId"]
+        first_id = first.json()["result"]["id"]
+        second = _post_rpc(
+            client,
+            tenant["api_key"],
+            _rpc(
+                "message/send",
+                {"message": _text_message("Continue the same brief", contextId=context_id)},
+            ),
+        )
+        assert second.status_code == 200, second.text
+        second_id = second.json()["result"]["id"]
+        assert second.json()["result"]["contextId"] == context_id
+        rows = get_db().fetchall(
+            "SELECT id, conversation_id FROM tasks WHERE id IN (?, ?)",
+            (first_id, second_id),
+        )
+        conv_ids = {str(row["conversation_id"]) for row in rows}
+        assert len(conv_ids) == 1
+        assert context_id in conv_ids or get_db().fetchone(
+            "SELECT id FROM conversations WHERE id=? AND tenant_id=?",
+            (next(iter(conv_ids)), tenant["id"]),
+        )
+
+
+def test_stream_failure_ends_with_failed_state(monkeypatch: pytest.MonkeyPatch):
+    _enable_a2a(monkeypatch)
+    with _client() as client:
+        tenant = _create_tenant(client)
+
+        async def _boom(*_args, **kwargs):
+            sink = kwargs.get("event_sink")
+            task_id = new_id("task")
+            conv = get_services().orchestrator.memory.create_conversation(
+                tenant["id"], title="boom"
+            )
+            now = utcnow()
+            get_db().insert(
+                "tasks",
+                {
+                    "id": task_id,
+                    "tenant_id": tenant["id"],
+                    "conversation_id": conv,
+                    "status": "running",
+                    "input": "fail please",
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+            if sink is not None:
+                sink.set_task_id(task_id)
+                await sink.emit("task.started", {"task_id": task_id}, task_id=task_id)
+            raise RuntimeError("planner exploded")
+
+        monkeypatch.setattr(get_services().orchestrator, "run_task", _boom)
+        resp = client.post(
+            "/api/v1/a2a",
+            headers=_auth(tenant["api_key"]),
+            json=_rpc("message/stream", {"message": _text_message("fail please")}),
+        )
+        assert resp.status_code == 200, resp.text
+        events = _parse_sse_rpc(resp.text)
+        assert events
+        final = events[-1]["result"]
+        assert final.get("kind") == "status-update"
+        assert final.get("final") is True
+        assert final["status"]["state"] == "failed"
+        text = final["status"]["message"]["parts"][0]["text"]
+        assert "planner exploded" in text or "RuntimeError" in text or "failed" in text.lower()
 
 
 def test_unauthenticated_rpc_is_401_when_enabled(monkeypatch: pytest.MonkeyPatch):

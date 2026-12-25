@@ -35,12 +35,15 @@ from proagent_os.harness.a2a import (
     artifact_update_event,
     build_agent_card,
     extract_goal_from_a2a_params,
+    force_failed_a2a_task,
     is_terminal_a2a_state,
     jsonrpc_error,
     jsonrpc_result,
     owned_task_row,
     parse_jsonrpc_body,
+    persist_failed_if_active,
     resolve_a2a_rpc_url,
+    resolve_run_context,
     status_update_event,
     task_to_a2a_object,
     validate_jsonrpc_envelope,
@@ -185,6 +188,7 @@ async def _run_blocking_task(
     extracted: Dict[str, Any],
 ) -> Dict[str, Any]:
     _enforce_quota(tenant)
+    extracted = resolve_run_context(str(tenant["id"]), extracted)
     result = await get_services().orchestrator.run_task(
         str(tenant["id"]),
         extracted["goal"],
@@ -201,6 +205,7 @@ async def _run_nonblocking_task(
     extracted: Dict[str, Any],
 ) -> Dict[str, Any]:
     _enforce_quota(tenant)
+    extracted = resolve_run_context(str(tenant["id"]), extracted)
     try:
         accepted = await get_services().background.submit(
             str(tenant["id"]),
@@ -305,6 +310,7 @@ async def _stream_task(
     request_id: Any,
 ) -> StreamingResponse:
     _enforce_quota(tenant)
+    extracted = resolve_run_context(str(tenant["id"]), extracted)
     settings = get_settings()
     emitter = EventEmitter(maxsize=settings.sse_queue_maxsize)
     heartbeat_s = float(settings.sse_heartbeat_s)
@@ -364,17 +370,38 @@ async def _stream_task(
                     yield frame
                     continue
                 event_name = ""
+                event_data: Dict[str, Any] = {}
+                data_lines = []
                 for line in frame.splitlines():
                     if line.startswith("event:"):
                         event_name = line.split(":", 1)[1].strip()
-                        break
-                task_id = str(emitter.task_id or "")
+                    elif line.startswith("data:"):
+                        data_lines.append(line.split(":", 1)[1].strip())
+                if data_lines:
+                    try:
+                        parsed = json.loads("\n".join(data_lines))
+                        if isinstance(parsed, dict):
+                            event_data = parsed
+                    except json.JSONDecodeError:
+                        event_data = {}
+                task_id = str(emitter.task_id or event_data.get("task_id") or "")
                 if not task_id:
                     continue
+                if event_name == EVENT_TASK_FAILED:
+                    persist_failed_if_active(
+                        tenant_id,
+                        task_id,
+                        str(event_data.get("error") or "Task failed"),
+                    )
                 try:
                     task = task_to_a2a_object(owned_task_row(task_id, tenant_id))
                 except A2AError:
                     continue
+                if event_name == EVENT_TASK_FAILED:
+                    task = force_failed_a2a_task(
+                        task,
+                        str(event_data.get("error") or "Task failed"),
+                    )
                 if not emitted_working:
                     working = dict(task)
                     status = dict(working.get("status") or {})

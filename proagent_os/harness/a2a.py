@@ -260,8 +260,13 @@ def build_agent_card(
         "defaultOutputModes": ["text/plain", "application/json"],
         "skills": skill_rows,
     }
-    redacted = redact_secrets(card)
-    return redacted if isinstance(redacted, dict) else card
+    # Do not run redact_secrets() over the whole card: the redactor treats the
+    # protocol key ``apiKey`` as a secret and would replace the security scheme
+    # object with "[redacted]". Skill text is still scrubbed field-by-field.
+    for skill in card["skills"]:
+        skill["name"] = _safe_text(skill.get("name") or "", limit=200)
+        skill["description"] = _safe_text(skill.get("description") or "", limit=500)
+    return card
 
 
 def _part_kind(part: Mapping[str, Any]) -> str:
@@ -339,7 +344,7 @@ def extract_goal_from_a2a_params(params: Any) -> Dict[str, Any]:
     blocking = True
     if "blocking" in configuration:
         blocking = bool(configuration.get("blocking"))
-    session_id = context_id
+    session_id = None
     conversation_id = None
     if isinstance(metadata, dict):
         raw_session = metadata.get("session_id") or metadata.get("sessionId")
@@ -543,6 +548,117 @@ def load_task_row(task_id: str) -> Optional[Dict[str, Any]]:
     parsed = loads(structured_raw, None) if structured_raw else None
     decoded["structured_output"] = public_structured_output(parsed)
     return decoded
+
+
+def _owned_conversation_id(tenant_id: str, conversation_id: Any) -> Optional[str]:
+    cid = str(conversation_id or "").strip()
+    if not cid or not tenant_id:
+        return None
+    row = get_db().fetchone(
+        "SELECT id FROM conversations WHERE id=? AND tenant_id=?",
+        (cid, tenant_id),
+    )
+    if row is None:
+        return None
+    return str(row["id"])
+
+
+def resolve_run_context(tenant_id: str, extracted: Mapping[str, Any]) -> Dict[str, Any]:
+    """Map an A2A ``contextId`` onto a tenant-owned conversation.
+
+    Follow-up messages reuse the prior conversation so planner/specialist
+    turns stay attached. A client-minted context that is not a conversation
+    id is stored as ``session_id`` and later lookups reuse that session's
+    conversation. Cross-tenant conversation ids are ignored.
+    """
+    resolved = dict(extracted)
+    tenant_id = str(tenant_id or "")
+    context_id = str(resolved.get("context_id") or "").strip()
+    session_id = str(resolved.get("session_id") or "").strip() or None
+    conversation_id = _owned_conversation_id(tenant_id, resolved.get("conversation_id"))
+
+    if conversation_id is None and context_id:
+        conversation_id = _owned_conversation_id(tenant_id, context_id)
+        if conversation_id is None:
+            prior = get_db().fetchone(
+                """
+                SELECT conversation_id, session_id FROM tasks
+                WHERE tenant_id=? AND (id=? OR conversation_id=? OR session_id=?)
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (tenant_id, context_id, context_id, context_id),
+            )
+            if prior is not None:
+                conversation_id = _owned_conversation_id(
+                    tenant_id, prior.get("conversation_id")
+                )
+                prior_session = str(prior.get("session_id") or "").strip()
+                if not session_id and prior_session:
+                    session_id = prior_session
+            elif not session_id:
+                session_id = context_id
+
+    if conversation_id is None and session_id:
+        prior = get_db().fetchone(
+            """
+            SELECT conversation_id FROM tasks
+            WHERE tenant_id=? AND session_id=?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (tenant_id, session_id),
+        )
+        if prior is not None:
+            conversation_id = _owned_conversation_id(
+                tenant_id, prior.get("conversation_id")
+            )
+
+    resolved["conversation_id"] = conversation_id
+    resolved["session_id"] = session_id
+    return resolved
+
+
+def persist_failed_if_active(tenant_id: str, task_id: str, error: str) -> None:
+    """Mark a still-active task failed so A2A get/stream agree after a crash."""
+    if not tenant_id or not task_id:
+        return
+    row = get_db().fetchone(
+        "SELECT status FROM tasks WHERE id=? AND tenant_id=?",
+        (task_id, tenant_id),
+    )
+    if row is None:
+        return
+    status = str(row.get("status") or "")
+    if status not in {"pending", "queued", "running", "in_progress"}:
+        return
+    get_db().update(
+        "tasks",
+        {
+            "status": "failed",
+            "result": _safe_text(error or "Task failed", limit=4000),
+            "updated_at": utcnow(),
+        },
+        "id=? AND tenant_id=?",
+        (task_id, tenant_id),
+    )
+
+
+def force_failed_a2a_task(task: Mapping[str, Any], error: str) -> Dict[str, Any]:
+    """Overlay a failed A2A status when the persisted row is still non-terminal."""
+    payload = dict(task)
+    status = dict(payload.get("status") or {})
+    status["state"] = "failed"
+    status["timestamp"] = utcnow()
+    message = dict(status.get("message") or {})
+    message["role"] = "agent"
+    message["parts"] = [{"kind": "text", "text": _safe_text(error or "Task failed")}]
+    message["kind"] = "message"
+    status["message"] = message
+    payload["status"] = status
+    payload["artifacts"] = []
+    metadata = dict(payload.get("metadata") or {})
+    metadata["proagent_status"] = "failed"
+    payload["metadata"] = metadata
+    return payload
 
 
 def owned_task_row(task_id: str, tenant_id: str) -> Dict[str, Any]:
