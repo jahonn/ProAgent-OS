@@ -140,6 +140,20 @@ class PromptResolveRequest(BaseModel):
     fallback: str = ""
 
 
+class TaskFeedbackCreate(BaseModel):
+    """POST body for ``/api/v1/tasks/{task_id}/feedback``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    thumbs: Optional[Literal[-1, 1]] = None
+    label: str = ""
+    comment: str = ""
+    expected_output: Optional[str] = None
+    source: Literal["human", "auto", "llm_judge"] = "human"
+    metadata: Optional[Dict[str, Any]] = None
+
+
 class TenantRoleUpdate(BaseModel):
     role: Literal[
         "tenant_operator",

@@ -58,6 +58,8 @@ EVENT_PROMPT_ROLLED_BACK = "prompt.rolled_back"
 EVENT_PROMPT_CANARY_UPDATED = "prompt.canary_updated"
 EVENT_PROMPT_DELETED = "prompt.deleted"
 EVENT_PROMPT_RESOLVED = "prompt.resolved"
+EVENT_TASK_FEEDBACK_RECORDED = "task.feedback.recorded"
+EVENT_TASK_FEEDBACK_DELETED = "task.feedback.deleted"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

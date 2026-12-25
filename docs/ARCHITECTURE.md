@@ -1133,6 +1133,10 @@ Migration `0027_dlp_policies` stores one opt-in policy per tenant. Default `enab
 
 When enabled, the orchestrator scrubs LLM inputs and tool observations. Audit rows and webhook payloads always use irreversible redact, including when the tenant mode is `pseudonymize`. Scan results, `dlp.detected` / `dlp.blocked` audit details, and OTel attributes (`proagent.dlp.mode`, `surface`, `match_count`, `detectors`) never store the matched secret. `GET/PUT/DELETE /api/v1/dlp/policy` and `POST /api/v1/dlp/test` require `dlp.read` / `dlp.write`.
 
+## Per-tenant task feedback and eval export
+
+Migration `0028_task_feedback` stores ratings, thumbs, labels, comments, and optional golden `expected_output` per tenant task. `proagent_os/harness/feedback.py` verifies the task belongs to the tenant, requires at least one signal, and snapshots `{name, version, channel}` from that task's `prompt.resolved` audit events so later prompt promotions or deletions cannot rewrite attribution. `GET /api/v1/feedback/summary` returns rating/thumbs aggregates plus `by_prompt` for active-vs-canary comparison. `GET /api/v1/feedback/export` streams `eval_jsonl`, `openai_sft`, or `dpo` JSONL. When the tenant DLP policy is enabled, export defaults to irreversible redaction of input, outputs, comments, and golden answers. Reads require `feedback.read`; writes require `feedback.write`. Named scoped keys must carry the matching permission. Recording writes `task.feedback.recorded` without raw comment or expected output and, when tracing is on, sets `proagent.feedback.rating`, `thumbs`, `label`, and `source`.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1146,6 +1150,8 @@ When enabled, the orchestrator scrubs LLM inputs and tool observations. Audit ro
 - `proagent_os/api/prompts.py` — tenant-scoped `/api/v1/prompts` registry routes
 - `proagent_os/harness/dlp.py` — opt-in per-tenant PII detectors, modes, and recursive scrubber
 - `proagent_os/api/dlp.py` — tenant-scoped `/api/v1/dlp` policy and dry-run routes
+- `proagent_os/harness/feedback.py` — task feedback store, prompt-quality summary, and DLP-safe dataset export
+- `proagent_os/api/feedback.py` — tenant-scoped `/api/v1/feedback` and `/api/v1/tasks/{id}/feedback` routes
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

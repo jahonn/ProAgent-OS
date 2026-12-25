@@ -859,6 +859,46 @@ def _migration_0027_dlp_policies(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _DLP_POLICIES_SQL)
 
 
+# Per-tenant task feedback for quality analytics and eval/SFT export.
+# ``prompt_versions_json`` snapshots resolved ``{name, version, channel}``
+# from ``task_audit_events`` ``prompt.resolved`` rows so later prompt
+# promotions or deletions cannot rewrite historical attribution.
+_TASK_FEEDBACK_SQL = """
+CREATE TABLE IF NOT EXISTS task_feedback (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    rating INTEGER,
+    thumbs INTEGER,
+    label TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    expected_output TEXT,
+    source TEXT NOT NULL DEFAULT 'human',
+    actor TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    prompt_versions_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5)),
+    CHECK (thumbs IS NULL OR thumbs IN (-1, 1)),
+    CHECK (source IN ('human', 'auto', 'llm_judge'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_feedback_tenant_task_created
+    ON task_feedback(tenant_id, task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_feedback_tenant_created
+    ON task_feedback(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_feedback_tenant_label
+    ON task_feedback(tenant_id, label);
+"""
+
+
+def _migration_0028_task_feedback(conn: sqlite3.Connection) -> None:
+    """Per-tenant task feedback, prompt-version snapshots, and eval export."""
+    _exec_script(conn, _TASK_FEEDBACK_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -887,6 +927,7 @@ MIGRATIONS: List[Migration] = [
     Migration(25, "0025_subagent_delegation", _migration_0025_subagent_delegation),
     Migration(26, "0026_prompt_registry", _migration_0026_prompt_registry),
     Migration(27, "0027_dlp_policies", _migration_0027_dlp_policies),
+    Migration(28, "0028_task_feedback", _migration_0028_task_feedback),
 ]
 
 
