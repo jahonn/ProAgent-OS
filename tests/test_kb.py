@@ -131,7 +131,7 @@ def test_bm25_search_ignores_missing_and_present_embeddings():
     assert [hit["content"] for hit in missing] == ["alpha alpha alpha beta", "alpha beta"]
     assert missing[0]["score"] == 1.1318
     assert missing[1]["score"] == 1.1059
-    assert list(missing[0]) == [
+    assert list(missing[0])[:7] == [
         "chunk_id",
         "document_id",
         "title",
@@ -140,6 +140,9 @@ def test_bm25_search_ignores_missing_and_present_embeddings():
         "score",
         "content",
     ]
+    assert missing[0]["doc_id"] == missing[0]["document_id"]
+    assert missing[0]["retrieval_methods"] == ["bm25"]
+    assert missing[0]["snippet"]
     kb.reindex_embeddings(tid)
     assert get_db().fetchone("SELECT COUNT(*) AS n FROM kb_chunk_embeddings")["n"] == 3
     assert kb.search(tid, "alpha beta", top_k=3) == missing
@@ -278,6 +281,8 @@ def test_retrieval_settings_defaults_and_validation(monkeypatch):
     assert settings.kb_embed_dims == 64
     assert settings.kb_hybrid_alpha == 0.5
     assert settings.kb_vector_store == "blob"
+    assert settings.kb_retrieval_mode == "hybrid"
+    assert settings.kb_rrf_k == 60
     assert settings.kb_embed_model == "text-embedding-3-small"
     assert settings.kb_embed_base_url == ""
     assert settings.kb_embed_api_key == ""

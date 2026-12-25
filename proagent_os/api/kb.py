@@ -40,7 +40,14 @@ def ingest_text(body: KbIngestText, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
     try:
-        return get_services().kb.ingest_text(tenant["id"], body.source, body.title, body.content)
+        return get_services().kb.ingest_text(
+            tenant["id"],
+            body.source,
+            body.title,
+            body.content,
+            metadata=body.metadata,
+            tags=body.tags,
+        )
     except EmbeddingsError as exc:
         raise _embed_unavailable(exc) from exc
 
@@ -73,7 +80,15 @@ def search(body: KbSearchQuery, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
     try:
-        hits = get_services().kb.search(tenant["id"], body.query, top_k=body.top_k)
+        hits = get_services().kb.search(
+            tenant["id"],
+            body.query,
+            top_k=body.top_k,
+            mode=body.mode,
+            filters=body.filters,
+        )
     except EmbeddingsError as exc:
         raise _embed_unavailable(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     return {"query": body.query, "hits": hits}

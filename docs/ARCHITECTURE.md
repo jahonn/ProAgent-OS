@@ -1098,6 +1098,14 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
 for fixture layout and matching rules.
 
+## Knowledge base hybrid retrieval
+
+Default search stays on `PROAGENT_KB_RETRIEVAL=bm25` (in-process BM25, no embeddings). Set `PROAGENT_KB_RETRIEVAL_MODE` to `hybrid`, `bm25`, or `vector` to use the FTS5 stack. When that variable is set, the default is `hybrid`.
+
+Migration `0022_kb_fts5` adds document `metadata_json` / `tags_json` and a tenant-aware FTS5 table over chunk text. Queries are tokenized (English words plus CJK unigrams and bigrams) and each token is quoted before `MATCH`, so `AND` / `OR` / `NOT` / `-` / `:` / `"` / `*` cannot raise `sqlite3.OperationalError`. BM25, vector, and hybrid branches all filter by `tenant_id`. Optional `filters` restrict `source`, `tags`, and metadata keys before ranking.
+
+In `hybrid` mode the FTS5 BM25 list and the existing vector/semantic list are fused with Reciprocal Rank Fusion: `score = sum(1 / (k + rank_i))` with `k = PROAGENT_KB_RRF_K` (default 60). Each hit keeps `chunk_id`, `document_id`, `title`, `source`, `chunk_index`, `score`, and `content`, and adds `doc_id`, `snippet`, and `retrieval_methods`.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1116,6 +1124,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/quotas.py` — opt-in per-tenant daily/monthly token, cost, and task quotas plus the usage ledger
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
+- `proagent_os/professional/kb/` — ingest, chunking, embeddings, FTS5 BM25 (`fts.py`), Reciprocal Rank Fusion, and vector stores
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/guardrails.py` — pre-tool / post-tool guardrail protocol, engine, and opt-in env builtins
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject

@@ -583,3 +583,28 @@ curl -s http://localhost:8080/api/v1/tenants/me/usage \
 ```
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 16. Knowledge base FTS5 BM25 and hybrid RRF
+
+Leave `PROAGENT_KB_RETRIEVAL_MODE` unset to keep the historical
+`PROAGENT_KB_RETRIEVAL=bm25` path. Set the new variable to rank with the
+SQLite FTS5 index and, in `hybrid`, Reciprocal Rank Fusion.
+
+```bash
+export PROAGENT_KB_RETRIEVAL_MODE=hybrid
+export PROAGENT_KB_RRF_K=60
+export PROAGENT_KB_EMBED_BACKEND=stub
+```
+
+```bash
+curl -s http://localhost:8080/api/v1/kb/search \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"conversion rate","top_k":5,"mode":"hybrid","filters":{"source":"manual","tags":["ops"]}}'
+```
+
+Each hit includes the historical fields plus `doc_id`, `snippet`, and
+`retrieval_methods` (for example `["bm25","vector"]`). `kb_search` accepts
+the same optional `mode` and `filters`. Details: [ARCHITECTURE.md](ARCHITECTURE.md)
+and [DATABASE.md](DATABASE.md).
+
