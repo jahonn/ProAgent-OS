@@ -47,7 +47,7 @@ and re-run offline against recorded tool stubs; see the replay section below.
 Matches the industry agentic tool loop:
 
 1. Call the model with tool schemas.
-2. If there are tool calls → run them → append observations → goto 1.
+2. If there are tool calls → optional pre-tool guardrails → run them → optional post-tool guardrails → append observations → goto 1.
 3. If there is a final text answer (no tool calls) → stop.
 4. Cap with `PROAGENT_MAX_TOOL_ROUNDS` (forced final text turn).
 
@@ -80,6 +80,16 @@ that tool only. `PROAGENT_TOOL_VALIDATE_ARGS` (default false; also on
 when strict tools are enabled) fails malformed arguments with
 `invalid_arguments` before rate-limit, timeout, or `run`. See
 [TOOLS.md](TOOLS.md).
+
+Optional `GuardrailEngine` hooks run around each call in a specialist
+tool batch (OpenAI Agents SDK tool guardrails / Anthropic
+`PreToolUse` and `PostToolUse`). Default env knobs are empty, so the
+loop is unchanged. Pre-tool `DENY` skips invoke and appends a paired
+`blocked_by_guardrail` observation. Pre-tool `REQUIRE_APPROVAL` reuses
+the existing HITL pause mid-batch and does not run later sibling calls.
+Post-tool `REDACT` or `DENY` rewrites the observation before it enters
+`specialist_messages`. A raising hook fails closed with `DENY`. See
+the guardrail section below.
 
 ## Proactive HITL loop (separate from task runs)
 
@@ -128,7 +138,7 @@ flowchart LR
 | Piece | Behavior now | Still planned |
 | --- | --- | --- |
 | Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Session-wide grants that outlive one task |
-| Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
+| Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or a pre-tool guardrail `REQUIRE_APPROVAL` decision, or `POST /api/v1/tasks/{id}/pause` | Richer policy engines beyond the built-in env hooks |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed, preview}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). `preview` is a redacted `ActionPreview` (`summary`, `risk_level`, `reversible`, `fields`, `source`) computed only at pause. Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution and no preview. | Session-wide action schemas |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, `gated_arguments` copied from the snapshot, optional `approved_tools` (sorted, deduplicated tool names granted with `scope="run"`), and a bounded `specialist_messages` window (role, content, name, `tool_call_id`, and `tool_calls` with `id` / `name` / `arguments`) captured at the gated pause | Session-wide grants that outlive one task |
 | Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Per-call argument previews on the grant |
@@ -562,6 +572,26 @@ python -m proagent_os.harness.replay path/to/bundle.json
 Exit 0 means the evaluation passed; exit 1 means a check failed. Default
 task-run behavior is unchanged: export and replay are read / offline paths.
 
+## Tool guardrails (pre-tool / post-tool)
+
+`proagent_os/harness/guardrails.py` is a stdlib-only hook layer around
+`Orchestrator._apply_specialist_tool_calls`. It matches OpenAI Agents SDK
+tool guardrails and Anthropic Claude Agent SDK `PreToolUse` /
+`PostToolUse` hooks. `Orchestrator(..., guardrails=)` defaults to
+`GuardrailEngine.from_env()`. With no knobs set the engine is a no-op.
+
+| Piece | Behavior |
+| --- | --- |
+| Protocol | `GuardrailAction` (`allow` / `deny` / `require_approval` / `redact`), `GuardrailDecision`, read-only `ToolGuardrailContext` (`tenant_id`, `task_id`, `agent_id`, `tool_name`, `tool_call_id`, `arguments`, `batch_index`, `batch_size`) |
+| Pre-tool | Ordered hooks. First non-`allow` wins. A raising hook fails closed with `deny` and a safe reason; the run does not crash and the observation does not include a traceback |
+| `deny` | Tool is not invoked. Trace records `guardrail_action=deny`, `guardrail_rule`, `guardrail_reason`, `tool_name`. The specialist sees a paired `tool` observation `{error: blocked_by_guardrail, rule, reason}` and the batch continues |
+| `require_approval` | Reuses the existing HITL gated-tool pause (`ActionPreview`, `pending_action_json`, `hitl_checkpoint_json` with `specialist_messages`, `task.paused` audit). Later sibling calls in the same batch are not executed. A run-scoped `approved_tools` grant skips the pause, matching existing HITL gating. Resume execute-on-approve runs the paused tool even when it is not otherwise `requires_human_approval` |
+| Post-tool | `redact` transforms apply in order and replace the observation before `specialist_messages`, trace, and replay. `deny` replaces the output with `{error: output_blocked_by_guardrail, rule, reason}` |
+| Env (opt-in, default off) | `PROAGENT_TOOL_DENY_PATTERNS` (comma-separated fnmatch names), `PROAGENT_TOOL_ARG_DENY_REGEX` (regex or JSON map of tool pattern → regex / `{regex, action}`), `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS`, `PROAGENT_TOOL_REDACT_SECRETS=true` (`SecretRedactionGuardrail` for common bearer / API-key shapes) |
+| Replay | `build_replay_bundle` copies guardrail trace fields and keeps `schema_version` `1.0`. Pre-tool deny rows are not turned into tool stubs |
+
+No migration and no new dependency. Package version stays `0.1.1`.
+
 ## Golden-task judge (optional)
 
 LangSmith and ADK can score a trajectory with an LLM judge. ProAgent’s default
@@ -583,7 +613,8 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | `tool_trajectory` / `summarize_run` helpers | Exact-match / ADK numeric trajectory scores |
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`), including redacted `hitl.specialist_messages` | Hosted trajectory dashboards |
-| Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
+| Docs mapping to platform patterns | Richer live policy dashboards |
+| Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Session-wide grants that outlive one task |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
@@ -605,6 +636,7 @@ for fixture layout and matching rules.
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
+- `proagent_os/harness/guardrails.py` — pre-tool / post-tool guardrail protocol, engine, and opt-in env builtins
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens

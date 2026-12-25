@@ -86,6 +86,13 @@ class Settings(BaseSettings):
     # pattern=max_calls/window_s. 0 or "off" disables a tool's built-in
     # default. Invalid entries are logged and skipped. See docs/TOOLS.md.
     tool_rate_limits: str = ""
+    # Opt-in pre-tool / post-tool guardrails. Empty / false (default) is a
+    # no-op so mock demos and CI keep the historical invoke path.
+    # See docs/ARCHITECTURE.md.
+    tool_deny_patterns: str = ""
+    tool_arg_deny_regex: str = ""
+    tool_output_redact_patterns: str = ""
+    tool_redact_secrets: bool = False
 
     # Opt-in MCP client. Default off: the adapter module is not imported,
     # no subprocess is started, no HTTP session is opened, and mock CI is
