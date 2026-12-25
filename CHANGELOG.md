@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Scoped tenant API keys now require matching write permissions on remaining mutating routes, and grace-period rotation keeps an earlier key expiry and rejects expired keys.
+
 ### Docs
 
 - README refresh for the production harness on `main`: value proposition, five-pillar capability table, copy-pasteable recipes in [docs/RECIPES.md](docs/RECIPES.md), and the current mock CI result (`451 passed, 2 skipped` on Python 3.11 and 3.12). Package version stays `0.1.1`.

@@ -317,6 +317,8 @@ def rotate_tenant_key_row(
         raise KeyError(key_id)
     if row.get("revoked_at"):
         raise TenantApiKeyError("cannot rotate a revoked key")
+    if key_status(row) == "expired":
+        raise TenantApiKeyError("cannot rotate an expired key")
     grace = clamp_grace_period_s(grace_period_s)
     current_scopes = parse_scopes(row.get("scopes_json") or "[]")
     next_scopes = list(scopes) if scopes is not None else current_scopes
@@ -335,7 +337,13 @@ def rotate_tenant_key_row(
             (now, key_id, tenant_id),
         )
     else:
-        expires = _iso(now_dt + timedelta(seconds=grace))
+        grace_deadline = now_dt + timedelta(seconds=grace)
+        existing_raw = str(row.get("expires_at") or "").strip()
+        existing_expires = _parse_iso_lenient(existing_raw or None)
+        if existing_expires is not None and existing_expires <= grace_deadline:
+            expires = existing_raw
+        else:
+            expires = _iso(grace_deadline)
         get_db().execute(
             "UPDATE tenant_api_keys SET expires_at=? WHERE id=? AND tenant_id=?",
             (expires, key_id, tenant_id),

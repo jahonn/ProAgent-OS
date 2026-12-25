@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from proagent_os.db import get_db
 from proagent_os.tenant_api_keys import MAX_GRACE_PERIOD_S, hash_api_key
 
@@ -416,3 +418,158 @@ def test_primary_tenant_key_still_works_unchanged():
         assert me.json()["api_key"] == tenant["api_key"]
         created = client.post("/api/v1/tasks", headers=headers, json={"input": "compat path"})
         assert created.status_code == 200, created.text
+
+
+def test_task_read_scoped_key_cannot_mutate_remaining_tenant_routes():
+    with _client() as client:
+        tenant = _create(client, "Scoped Mutate Co")
+        primary = tenant["api_key"]
+        primary_headers = _auth(primary)
+        reader = _create_key(client, primary, name="reader", scopes=["task.read"])
+        reader_headers = _auth(reader["api_key"])
+
+        created_monitor = client.post(
+            "/api/v1/monitors",
+            headers=primary_headers,
+            json={
+                "name": "Conv watch",
+                "kind": "metric_stub",
+                "config": {"metric": "conversion_rate", "current": 0.02, "target": 0.03},
+                "interval_seconds": 30,
+            },
+        )
+        assert created_monitor.status_code == 200, created_monitor.text
+        monitor_id = created_monitor.json()["id"]
+
+        mutating = (
+            ("patch", "/api/v1/tenants/me", {"tone": "direct"}),
+            (
+                "post",
+                "/api/v1/monitors",
+                {
+                    "name": "Blocked watch",
+                    "kind": "metric_stub",
+                    "config": {"metric": "conversion_rate"},
+                },
+            ),
+            ("post", f"/api/v1/monitors/{monitor_id}/enable?enabled=false", None),
+            ("post", f"/api/v1/monitors/{monitor_id}/run", None),
+            (
+                "post",
+                "/api/v1/metrics/outcomes",
+                {"action_id": "act_1", "metric_name": "lift", "value": 0.1},
+            ),
+            ("post", "/api/v1/skills/analyst/invoke", {"arguments": {"evidence": "kb"}}),
+        )
+        for method, path, body in mutating:
+            denied = getattr(client, method)(path, headers=reader_headers, json=body)
+            assert denied.status_code == 403, f"{method.upper()} {path}: {denied.text}"
+
+        branded = client.patch(
+            "/api/v1/tenants/me",
+            headers=primary_headers,
+            json={"tone": "direct"},
+        )
+        assert branded.status_code == 200, branded.text
+        assert branded.json()["tone"] == "direct"
+
+        enabled = client.post(
+            f"/api/v1/monitors/{monitor_id}/enable",
+            headers=primary_headers,
+            params={"enabled": False},
+        )
+        assert enabled.status_code == 200, enabled.text
+        ran = client.post(f"/api/v1/monitors/{monitor_id}/run", headers=primary_headers)
+        assert ran.status_code == 200, ran.text
+        outcome = client.post(
+            "/api/v1/metrics/outcomes",
+            headers=primary_headers,
+            json={"action_id": "act_1", "metric_name": "lift", "value": 0.1},
+        )
+        assert outcome.status_code == 200, outcome.text
+        invoked = client.post(
+            "/api/v1/skills/analyst/invoke",
+            headers=primary_headers,
+            json={"arguments": {"evidence": "kb"}},
+        )
+        assert invoked.status_code == 200, invoked.text
+
+
+def test_rotate_expired_key_is_rejected_and_secret_stays_unusable():
+    from proagent_os.tenant_api_keys import TenantApiKeyError, rotate_tenant_key_row
+
+    with _client() as client:
+        tenant = _create(client, "Expired Rotate Co")
+        primary = tenant["api_key"]
+        created = _create_key(
+            client,
+            primary,
+            name="short-lived",
+            scopes=["task.read"],
+            ttl_s=3600,
+        )
+        raw = created["api_key"]
+        past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        get_db().execute(
+            "UPDATE tenant_api_keys SET expires_at=? WHERE id=?",
+            (past, created["id"]),
+        )
+        assert client.get("/api/v1/tasks", headers=_auth(raw)).status_code == 401
+
+        with pytest.raises(TenantApiKeyError, match="expired"):
+            rotate_tenant_key_row(
+                tenant["id"],
+                created["id"],
+                grace_period_s=120,
+            )
+
+        rotated = client.post(
+            f"/api/v1/tenants/me/keys/{created['id']}/rotate",
+            headers=_auth(primary),
+            json={"grace_period_s": 120},
+        )
+        assert rotated.status_code in (400, 422), rotated.text
+        listed = client.get("/api/v1/tenants/me/keys", headers=_auth(primary))
+        assert listed.status_code == 200, listed.text
+        keys = listed.json()["keys"]
+        assert len(keys) == 1
+        assert keys[0]["id"] == created["id"]
+        assert keys[0]["status"] == "expired"
+        stored = get_db().fetchone(
+            "SELECT expires_at, revoked_at FROM tenant_api_keys WHERE id=?",
+            (created["id"],),
+        )
+        assert stored["expires_at"] == past
+        assert stored["revoked_at"] in (None, "")
+        assert client.get("/api/v1/tasks", headers=_auth(raw)).status_code == 401
+
+
+def test_rotate_preserves_earlier_expiry_when_grace_exceeds_remaining_ttl():
+    with _client() as client:
+        tenant = _create(client, "Grace TTL Co")
+        primary = tenant["api_key"]
+        created = _create_key(
+            client,
+            primary,
+            name="ttl-bound",
+            scopes=["task.read"],
+            ttl_s=90,
+        )
+        original_expires = created["expires_at"]
+        assert original_expires
+        rotated = client.post(
+            f"/api/v1/tenants/me/keys/{created['id']}/rotate",
+            headers=_auth(primary),
+            json={"grace_period_s": 3600},
+        )
+        assert rotated.status_code == 200, rotated.text
+        previous = rotated.json()["previous"]
+        assert previous["id"] == created["id"]
+        assert previous["expires_at"] == original_expires
+        stored = get_db().fetchone(
+            "SELECT expires_at FROM tenant_api_keys WHERE id=?",
+            (created["id"],),
+        )
+        assert stored["expires_at"] == original_expires
+        assert client.get("/api/v1/tasks", headers=_auth(created["api_key"])).status_code == 200
+        assert client.get("/api/v1/tasks", headers=_auth(rotated.json()["api_key"])).status_code == 200

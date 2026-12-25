@@ -55,6 +55,8 @@ class Permission(str, Enum):
     TASK_DECIDE = "task.decide"
     TENANT_POLICY_READ = "tenant.policy.read"
     TENANT_POLICY_WRITE = "tenant.policy.write"
+    TENANT_BRAND_WRITE = "tenant.brand.write"
+    MONITOR_WRITE = "monitor.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -89,6 +91,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_DECIDE,
             Permission.TENANT_POLICY_READ,
             Permission.TENANT_POLICY_WRITE,
+            Permission.TENANT_BRAND_WRITE,
+            Permission.MONITOR_WRITE,
         }
     ),
     Role.TENANT_RUNNER: frozenset(
