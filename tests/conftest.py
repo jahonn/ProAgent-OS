@@ -113,6 +113,8 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_SSE_QUEUE_MAXSIZE", "256")
     monkeypatch.setenv("PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES", "2")
     monkeypatch.setenv("PROAGENT_IDEMPOTENCY_TTL_S", "86400")
+    monkeypatch.setenv("PROAGENT_BG_MAX_CONCURRENCY", "4")
+    monkeypatch.setenv("PROAGENT_BG_MAX_QUEUE", "64")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.
@@ -153,6 +155,10 @@ def _isolate_db(tmp_path, monkeypatch):
     reset_rate_limiter()
     yield
     if get_services.cache_info().currsize:
+        try:
+            get_services().background.abort()
+        except Exception:
+            pass
         try:
             get_services().tools.close()
         except Exception:

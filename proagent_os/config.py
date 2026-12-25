@@ -163,6 +163,13 @@ class Settings(BaseSettings):
     # (24h). Clamped to [60, 604800]. Invalid or empty values fall back to
     # 86400. Omitting the header does zero extra DB I/O. See docs/ARCHITECTURE.md.
     idempotency_ttl_s: int = 86400
+    # Opt-in background task execution (`background: true` on POST /api/v1/tasks).
+    # Default create stays synchronous. Concurrent orchestrator runs are bounded
+    # by bg_max_concurrency (default 4, clamped [1, 64]). Queued + active
+    # submissions are bounded by bg_max_queue (default 64, clamped [1, 1000]).
+    # Invalid or empty values fall back to the defaults. See docs/ARCHITECTURE.md.
+    bg_max_concurrency: int = 4
+    bg_max_queue: int = 64
     # SSE task stream keepalives. Idle longer than this many seconds emits
     # ``: keepalive``. 0 disables heartbeats. Default 15s. Tests may lower it.
     sse_heartbeat_s: float = 15.0
@@ -618,6 +625,16 @@ class Settings(BaseSettings):
         # Invalid / empty → sequential default (1). Values < 1 clamp to 1.
         return _coerce_positive_int(value, default=1)
 
+    @field_validator("bg_max_concurrency", mode="before")
+    @classmethod
+    def _coerce_bg_max_concurrency(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=4, minimum=1, maximum=64)
+
+    @field_validator("bg_max_queue", mode="before")
+    @classmethod
+    def _coerce_bg_max_queue(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=64, minimum=1, maximum=1000)
+
     @field_validator("idempotency_ttl_s", mode="before")
     @classmethod
     def _coerce_idempotency_ttl_s(cls, value: object) -> object:
@@ -854,6 +871,36 @@ def _coerce_positive_int(value: object, *, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= 1 else 1
+
+
+def _coerce_clamped_int(
+    value: object, *, default: int, minimum: int, maximum: int
+) -> int:
+    """Parse an int env value; invalid / empty → default; then clamp."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            value = int(text)
+        except ValueError:
+            try:
+                value = int(float(text))
+            except ValueError:
+                return default
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if parsed < minimum:
+        return minimum
+    if parsed > maximum:
+        return maximum
+    return parsed
 
 
 @lru_cache

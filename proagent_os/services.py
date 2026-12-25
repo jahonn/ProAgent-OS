@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from proagent_os.config import get_settings
+from proagent_os.harness.background import BackgroundTaskRunner
 from proagent_os.harness.hitl import TaskHitlService
 from proagent_os.harness.orchestrator import Orchestrator
 from proagent_os.harness.registry import AgentRegistry
@@ -30,6 +31,7 @@ class AppServices:
         self.skills = SkillLoader(settings.skills_dir_list)
         self.llm = get_llm()
         self.orchestrator = Orchestrator(self.llm, self.agents, self.tools, self.skills)
+        self.background = BackgroundTaskRunner(self.orchestrator)
         self.kb = KnowledgeBase()
         self.monitors = MonitorService()
         self.recommendations = RecommendationService()
@@ -45,6 +47,12 @@ def get_services() -> AppServices:
 
 def reset_services() -> AppServices:
     if get_services.cache_info().currsize:
+        try:
+            get_services().background.abort()
+        except Exception:
+            logging.getLogger("proagent.services").exception(
+                "failed to abort background task runner"
+            )
         try:
             get_services().tools.close()
         except Exception:

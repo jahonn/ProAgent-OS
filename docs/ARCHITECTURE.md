@@ -45,6 +45,11 @@ and re-run offline against recorded tool stubs; see the replay section below.
 `POST /api/v1/tasks/stream` runs the same loop and returns
 `text/event-stream` lifecycle events. See the SSE section below.
 
+`POST /api/v1/tasks` stays synchronous HTTP 200 unless the body sets
+`"background": true`. That opt-in path returns HTTP 202 and runs the
+same loop on a bounded in-process queue. See the background section
+below.
+
 ## Inner loop (specialist tool rounds)
 
 Matches the industry agentic tool loop:
@@ -694,13 +699,15 @@ State transitions:
   `POST /api/v1/tasks/{id}/resume` or `POST .../reject` returns HTTP 409. The
   route writes `task.canceled` to the audit log and dispatches the
   `task.canceled` webhook when the tenant has one enabled.
-* Active (`running` / `pending` / `in_progress`): the request is
+* Active (`running` / `pending` / `in_progress` / `queued`): the request is
   persisted, the in-process event is set, `task.cancel_requested` is
   audited, and the response is HTTP 200 with the current status and
   `cancel_requested: true`. The orchestrator then stops at the next
   safe boundary, persists `status="canceled"` (not `failed`), emits
   SSE `task.canceled`, records the OTel span attribute, writes
-  `task.canceled` to the audit log, and dispatches the webhook.
+  `task.canceled` to the audit log, and dispatches the webhook. A
+  background task canceled while still `queued` never acquires a
+  runner slot and never calls the LLM or tools.
 
 `POST /api/v1/tasks/{id}/resume` and `POST /api/v1/tasks/{id}/reject`
 refuse a `canceled` task with HTTP 409.
@@ -766,7 +773,7 @@ The key is stripped, then must be 1..255 printable ASCII characters with
 no control characters or newlines. An invalid key returns HTTP 422.
 `request_hash` is the SHA-256 hex digest of canonical JSON for the
 normalized payload (`input`, `conversation_id`, `session_id`,
-`output_schema`, `output_schema_name`). Claims live in
+`output_schema`, `output_schema_name`, `background`). Claims live in
 `task_idempotency_keys` (migration `0017_task_idempotency`), keyed by
 `(tenant_id, idempotency_key)`.
 
@@ -789,11 +796,68 @@ Atomic claim flow:
 5. An unhandled exception before a response is produced deletes the
    `in_progress` claim so the client can retry the same key.
 
+The request hash also includes `background` (`true` / `false`). Reusing
+the same key with `"background": true` after a synchronous create, or
+the reverse, returns HTTP 409. A background create stores the HTTP 202
+payload (`http_status=202`) once the task is accepted, so a retry
+replays that 202 body and the same `task_id` without starting a second
+run.
+
 TTL is `PROAGENT_IDEMPOTENCY_TTL_S` (default 86400 seconds, clamped to
 `[60, 604800]`; invalid or empty values fall back to 86400). After
 expiry the same key may start a fresh task. Tenant B using the same key
 as tenant A runs independently. `POST /api/v1/tasks/stream` is unchanged.
 Code: `proagent_os/harness/idempotency.py`. No new dependency.
+
+## Background task execution (`background: true`)
+
+`POST /api/v1/tasks` accepts optional `"background": true`. The default
+(`false`, or omitted) keeps the historical synchronous path: the handler
+awaits `orchestrator.run_task` and returns HTTP 200 with the finished or
+paused payload. That path does not allocate a background queue.
+
+When `background` is true, the same auth, `task.write` RBAC,
+`session_id` normalization, and `output_schema` validation run first.
+The runner then inserts a `tasks` row with `status="queued"` and a
+stable `task_id` **before** the HTTP response, so an immediate
+`GET /api/v1/tasks/{task_id}` or `POST .../cancel` finds the task. The
+response is HTTP 202:
+
+```json
+{
+  "task_id": "<task_id>",
+  "id": "<task_id>",
+  "status": "queued",
+  "background": true,
+  "conversation_id": "...",
+  "poll_url": "/api/v1/tasks/<task_id>"
+}
+```
+
+`BackgroundTaskRunner` (`proagent_os/harness/background.py`) bounds
+active orchestrator runs with `asyncio.Semaphore(PROAGENT_BG_MAX_CONCURRENCY)`
+(default 4, clamped `[1, 64]`). Queued plus active submissions are
+capped by `PROAGENT_BG_MAX_QUEUE` (default 64, clamped `[1, 1000]`).
+Invalid or empty env values fall back to those defaults. A full queue
+returns HTTP 429 with detail `background task queue is full` and, when
+an `Idempotency-Key` was claimed, releases that claim so the client can
+retry.
+
+The worker checks `raise_if_canceled` before waiting for a slot and
+again after acquiring it. A task canceled while `queued` moves to
+`canceled` without calling the LLM or tools. The orchestrator is then
+invoked with `precreated_task_id`, which updates the existing row
+`queued` → `running` → `completed` / `awaiting_human` / `canceled` /
+`failed` instead of inserting a duplicate. Background exceptions are
+logged; if the row is not already finalized the runner sets
+`status="failed"`. FastAPI lifespan shutdown calls
+`await runner.shutdown(...)` so in-flight work is cooperatively
+canceled and drained.
+
+`POST /api/v1/tasks/stream` rejects `"background": true` with HTTP 422
+(`background=true is not supported on /tasks/stream`). HITL resume,
+webhooks, and cooperative cancel work on the polled task the same way
+as a synchronous run. No new dependency.
 
 ## Structured run replay and offline tool-stub eval
 
@@ -879,6 +943,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
 | Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
 | Cooperative task cancellation (`POST /api/v1/tasks/{id}/cancel`, `task_cancellations`, SSE / webhook / audit `task.canceled`) | Hard-kill of an in-flight LLM or tool call before the next safe boundary |
+| Opt-in background task execution (`"background": true` on `POST /api/v1/tasks` → HTTP 202, bounded queue, `PROAGENT_BG_MAX_CONCURRENCY` / `PROAGENT_BG_MAX_QUEUE`) | Distributed worker pools / multi-process background execution |
 | Opt-in LLM fallback chain (`PROAGENT_LLM_FALLBACKS_JSON`) with a per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`). Empty JSON leaves the primary client unwrapped | Cross-process / Redis shared breaker state |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
@@ -900,6 +965,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/structured_output.py` — output schema ingress checks, JSON extraction, validation, and repair prompts
 - `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
+- `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers

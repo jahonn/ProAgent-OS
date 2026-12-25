@@ -127,6 +127,7 @@ def canonical_request_payload(
     session_id: Optional[str],
     output_schema: Optional[Mapping[str, Any]],
     output_schema_name: Optional[str],
+    background: bool = False,
 ) -> Dict[str, Any]:
     """Normalized create-task fields that participate in the request hash."""
     schema = dict(output_schema) if isinstance(output_schema, Mapping) else None
@@ -139,6 +140,7 @@ def canonical_request_payload(
         "session_id": session_id,
         "output_schema": schema,
         "output_schema_name": name,
+        "background": bool(background),
     }
 
 
@@ -161,6 +163,7 @@ def hash_create_request(
     session_id: Optional[str],
     output_schema: Optional[Mapping[str, Any]],
     output_schema_name: Optional[str],
+    background: bool = False,
 ) -> str:
     return hash_request_payload(
         canonical_request_payload(
@@ -169,6 +172,7 @@ def hash_create_request(
             session_id=session_id,
             output_schema=output_schema,
             output_schema_name=output_schema_name,
+            background=background,
         )
     )
 
