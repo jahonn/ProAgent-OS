@@ -52,6 +52,19 @@ class Settings(BaseSettings):
     # unknown role, or a missing model raises ValueError. API keys are
     # never logged. See docs/ARCHITECTURE.md.
     llm_role_models_json: str = ""
+    # Opt-in prompt caching request hints. off (default) leaves chat
+    # payloads unchanged for strict OpenAI-compatible endpoints.
+    # openai_key attaches a deterministic prompt_cache_key.
+    # anthropic_ephemeral marks the system prefix and last tool with
+    # cache_control ephemeral. See docs/ARCHITECTURE.md.
+    prompt_cache_mode: Literal["off", "openai_key", "anthropic_ephemeral"] = "off"
+    prompt_cache_key_prefix: str = ""
+    # Cached-read discount vs full input price. Default 0.5 matches the
+    # OpenAI 50% cached-read discount. Anthropic users can set 0.1.
+    llm_cache_read_multiplier: float = 0.5
+    # Cache-write premium vs full input price. Default 1.0. Anthropic
+    # users can set 1.25.
+    llm_cache_write_multiplier: float = 1.0
     host: str = "0.0.0.0"
     port: int = 8080
     skills_dirs: str = "./skills,./verticals/example/skills,./verticals/support_desk/skills,./verticals/ops_incident/skills"
@@ -311,6 +324,7 @@ class Settings(BaseSettings):
         "compaction_summarizer",
         "eval_judge",
         "context_compact_tokenizer",
+        "prompt_cache_mode",
         mode="before",
     )
     @classmethod
@@ -711,6 +725,39 @@ class Settings(BaseSettings):
             return ""
         return text
 
+    @field_validator("prompt_cache_mode", mode="before")
+    @classmethod
+    def _coerce_prompt_cache_mode(cls, value: object) -> object:
+        if value is None or value == "":
+            return "off"
+        text = str(value).strip().lower()
+        if text in {"off", "openai_key", "anthropic_ephemeral"}:
+            return text
+        logger.warning(
+            "invalid PROAGENT_PROMPT_CACHE_MODE=%r; falling back to off",
+            value,
+        )
+        return "off"
+
+    @field_validator("prompt_cache_key_prefix", mode="before")
+    @classmethod
+    def _strip_prompt_cache_key_prefix(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return str(value).strip()
+
+    @field_validator("llm_cache_read_multiplier", mode="before")
+    @classmethod
+    def _coerce_llm_cache_read_multiplier(cls, value: object) -> object:
+        return _coerce_nonneg_float(value, default=0.5)
+
+    @field_validator("llm_cache_write_multiplier", mode="before")
+    @classmethod
+    def _coerce_llm_cache_write_multiplier(cls, value: object) -> object:
+        return _coerce_nonneg_float(value, default=1.0)
+
     @field_validator("llm_role_models_json", mode="before")
     @classmethod
     def _coerce_llm_role_models_json(cls, value: object) -> object:
@@ -908,6 +955,29 @@ class Settings(BaseSettings):
         p = Path(self.db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
+
+
+def _coerce_nonneg_float(value: object, *, default: float) -> float:
+    """Parse a non-negative float env value; invalid / empty → default."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            value = float(text)
+        except ValueError:
+            return default
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if parsed != parsed or parsed < 0:
+        return default
+    return parsed
 
 
 def _coerce_positive_int(value: object, *, default: int) -> int:

@@ -97,6 +97,11 @@ def create_app() -> FastAPI:
         routing = llm_role_routing_status()
         if routing is not None:
             body["llm_role_routing"] = routing
+        from proagent_os.llm.prompt_cache import prompt_cache_status
+
+        cache_status = prompt_cache_status()
+        if cache_status is not None:
+            body["prompt_cache"] = cache_status
         return body
 
     @app.get("/", response_class=HTMLResponse)

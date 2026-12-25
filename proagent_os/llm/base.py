@@ -55,6 +55,8 @@ class LLMResponse:
     usage: Dict[str, Any] = field(default_factory=dict)
     raw: Optional[Dict[str, Any]] = None
     tool_calls: List[ToolCall] = field(default_factory=list)
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 ToolChoice = Union[str, Dict[str, Any], None]

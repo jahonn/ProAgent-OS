@@ -12,6 +12,8 @@ from proagent_os.llm.base import (
     ToolChoice,
     parse_tool_arguments,
 )
+from proagent_os.llm.prompt_cache import apply_prompt_cache_hints
+from proagent_os.metering import normalize_provider_usage
 
 
 class OpenAICompatProvider(LLMProvider):
@@ -53,6 +55,7 @@ class OpenAICompatProvider(LLMProvider):
         elif isinstance(response_format, dict) and response_format:
             # json_schema / json_object only when the call is not a tool round.
             payload["response_format"] = response_format
+        apply_prompt_cache_hints(payload, messages, tools=tools)
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=self.timeout_s) as client:
@@ -74,10 +77,23 @@ class OpenAICompatProvider(LLMProvider):
                     raw_arguments=raw,
                 )
             )
+        usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        normalized = normalize_provider_usage(usage)
+        usage = dict(usage)
+        usage.setdefault("prompt_tokens", normalized["prompt_tokens"])
+        usage.setdefault("completion_tokens", normalized["completion_tokens"])
+        if usage.get("total_tokens") is None and normalized["total_tokens"]:
+            usage["total_tokens"] = normalized["total_tokens"]
+        usage["cached_input_tokens"] = normalized["cached_input_tokens"]
+        usage["cache_write_tokens"] = normalized["cache_write_tokens"]
         return LLMResponse(
             content=content,
             model=data.get("model", self.model),
-            usage=data.get("usage") or {},
+            usage=usage,
             raw=data,
             tool_calls=tool_calls,
+            cached_input_tokens=int(normalized["cached_input_tokens"]),
+            cache_write_tokens=int(normalized["cache_write_tokens"]),
         )

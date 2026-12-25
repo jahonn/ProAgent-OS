@@ -961,6 +961,41 @@ write `quota.updated` / `quota.deleted`. A non-null limit must be `> 0`
 (HTTP 422 otherwise). Code: `proagent_os/harness/quotas.py`. No new
 dependency.
 
+## Prompt caching and cached-token cost
+
+Prompt caching is opt-in. Default `PROAGENT_PROMPT_CACHE_MODE=off` leaves
+OpenAI-compatible chat payloads unchanged so strict third-party endpoints
+keep working. `openai_key` attaches a deterministic `prompt_cache_key`
+scoped to tenant + role/agent, with optional
+`PROAGENT_PROMPT_CACHE_KEY_PREFIX`. `anthropic_ephemeral` formats the
+stable system prefix (and the last tool definition when tools are
+present) with `cache_control: {"type": "ephemeral"}` for
+Anthropic-compatible / LiteLLM / OpenRouter proxies. Enabled modes sort
+serialized tool schemas and keep system-prefix bytes stable across turns.
+
+The OpenAI-compatible client records `cached_input_tokens` and
+`cache_write_tokens` on `LLMResponse`. Parsing accepts OpenAI
+`usage.prompt_tokens_details.cached_tokens` and Anthropic
+`usage.cache_read_input_tokens` / `usage.cache_creation_input_tokens`.
+Missing or malformed fields become `0`. Uncached input is
+`max(0, input_tokens - cached_input_tokens)`. Cached reads use
+`PROAGENT_LLM_CACHE_READ_MULTIPLIER` (default `0.5`, the OpenAI 50%
+discount; Anthropic users can set `0.1`). Cache writes use
+`PROAGENT_LLM_CACHE_WRITE_MULTIPLIER` (default `1.0`; Anthropic users
+can set `1.25`). When both cache counts are `0`, estimated USD matches
+the historical per-million formula. A provider `usage.cost_usd` still
+wins when present.
+
+Run budget snapshots, `GET /api/v1/tenants/me/usage`, OTel chat spans
+(`gen_ai.usage.cache_read.input_tokens`,
+`gen_ai.usage.cache_creation.input_tokens`), and replay `summary.usage`
+include `cached_input_tokens`, `cache_write_tokens`, and
+`cache_hit_rate` (`0.0` when input tokens are `0`). Migration
+`0021_usage_ledger_cache_tokens` adds the ledger columns. `GET /health`
+adds non-sensitive `prompt_cache` only when caching is enabled. Code:
+`proagent_os/llm/prompt_cache.py`, `proagent_os/metering.py`. No new
+dependency.
+
 ## Structured run replay and offline tool-stub eval
 
 A persisted task already has the plan, phase trace, HITL checkpoint /
@@ -1077,6 +1112,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
 - `proagent_os/harness/dag.py` — DAG step ordering, wave decomposition, fingerprints, and selective replan reuse
 - `proagent_os/harness/budget.py` — per-run token and cost budget helper
+- `proagent_os/llm/prompt_cache.py` — opt-in prompt cache request hints and prefix stabilization
 - `proagent_os/harness/quotas.py` — opt-in per-tenant daily/monthly token, cost, and task quotas plus the usage ledger
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI

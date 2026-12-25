@@ -57,6 +57,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (18, "0018_task_cancellation", "applied"),
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
+        (21, "0021_usage_ledger_cache_tokens", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -104,7 +105,13 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "idx_agent_memories_tenant_updated",
         "idx_agent_memories_expires",
         "idx_agent_memories_upsert_key",
+        "cached_input_tokens",
     ):
+        if required == "cached_input_tokens":
+            ledger_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(tenant_usage_ledger)")}
+            assert "cached_input_tokens" in ledger_cols
+            assert "cache_write_tokens" in ledger_cols
+            continue
         assert required in names
     assert "kb_vec_index" not in names
     assert "sqlite_vec" not in Path(sys.modules["proagent_os.migrations"].__file__).read_text()
@@ -255,6 +262,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (18, "0018_task_cancellation", "applied"),
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
+        (21, "0021_usage_ledger_cache_tokens", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -338,6 +346,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (18, "applied"),
         (19, "applied"),
         (20, "applied"),
+        (21, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -348,7 +357,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -463,6 +472,7 @@ def test_version_2_database_applies_later_migrations():
         (18, "0018_task_cancellation", "applied"),
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
+        (21, "0021_usage_ledger_cache_tokens", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -515,4 +525,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0018_task_cancellation" in out
     assert "0019_tenant_quotas" in out
     assert "0020_agent_memories" in out
+    assert "0021_usage_ledger_cache_tokens" in out
     assert str(get_db().path) in out

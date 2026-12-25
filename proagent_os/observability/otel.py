@@ -783,11 +783,21 @@ def record_chat_usage(
     breakdown = llm_usage_breakdown(response, messages=messages)
     span.set_attribute("gen_ai.usage.input_tokens", int(breakdown.get("prompt_tokens") or 0))
     span.set_attribute("gen_ai.usage.output_tokens", int(breakdown.get("completion_tokens") or 0))
+    span.set_attribute(
+        "gen_ai.usage.cache_read.input_tokens",
+        int(breakdown.get("cached_input_tokens") or 0),
+    )
+    span.set_attribute(
+        "gen_ai.usage.cache_creation.input_tokens",
+        int(breakdown.get("cache_write_tokens") or 0),
+    )
     usage = getattr(response, "usage", None) or {}
     cost = estimate_llm_cost_usd(
         int(breakdown.get("prompt_tokens") or 0),
         int(breakdown.get("completion_tokens") or 0),
         usage=usage if isinstance(usage, dict) else {},
+        cached_input_tokens=int(breakdown.get("cached_input_tokens") or 0),
+        cache_write_tokens=int(breakdown.get("cache_write_tokens") or 0),
     )
     span.set_attribute("proagent.cost_usd", float(cost))
     if capture_content_enabled():

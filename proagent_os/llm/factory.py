@@ -64,6 +64,14 @@ class ObservedLLMProvider(LLMProvider):
                     tool_choice=tool_choice,
                     response_format=response_format,
                 )
+                from proagent_os.metering import normalize_provider_usage
+
+                usage = getattr(response, "usage", None) or {}
+                normalized = normalize_provider_usage(usage)
+                if not getattr(response, "cached_input_tokens", 0):
+                    response.cached_input_tokens = int(normalized["cached_input_tokens"])
+                if not getattr(response, "cache_write_tokens", 0):
+                    response.cache_write_tokens = int(normalized["cache_write_tokens"])
                 quantity = llm_token_quantity(response)
                 if current is not None:
                     current.set_attribute("llm.model", response.model)

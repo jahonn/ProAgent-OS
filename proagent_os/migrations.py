@@ -651,6 +651,29 @@ def _migration_0020_agent_memories(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _AGENT_MEMORIES_SQL)
 
 
+def _migration_0021_usage_ledger_cache_tokens(conn: sqlite3.Connection) -> None:
+    """Add cached-token columns to the tenant usage ledger.
+
+    Additive ALTERs; skip columns already present so a partial retry is safe.
+    Existing rows default to 0, which keeps historical cost totals unchanged.
+    """
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "tenant_usage_ledger" not in tables:
+        _exec_script(conn, _TENANT_QUOTAS_SQL)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tenant_usage_ledger)")}
+    if "cached_input_tokens" not in cols:
+        conn.execute(
+            "ALTER TABLE tenant_usage_ledger ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0"
+        )
+    if "cache_write_tokens" not in cols:
+        conn.execute(
+            "ALTER TABLE tenant_usage_ledger ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -672,6 +695,7 @@ MIGRATIONS: List[Migration] = [
     Migration(18, "0018_task_cancellation", _migration_0018_task_cancellation),
     Migration(19, "0019_tenant_quotas", _migration_0019_tenant_quotas),
     Migration(20, "0020_agent_memories", _migration_0020_agent_memories),
+    Migration(21, "0021_usage_ledger_cache_tokens", _migration_0021_usage_ledger_cache_tokens),
 ]
 
 

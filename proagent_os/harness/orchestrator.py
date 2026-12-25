@@ -676,7 +676,16 @@ class Orchestrator:
     ) -> LLMResponse:
         """Call the configured LLM and record usage on the active run budget."""
         raise_if_current_canceled()
-        resp = await self._llm_for(role).chat(messages, **kwargs)
+        from proagent_os.llm.prompt_cache import (
+            bind_prompt_cache_role,
+            unbind_prompt_cache_role,
+        )
+
+        token = bind_prompt_cache_role(role or "")
+        try:
+            resp = await self._llm_for(role).chat(messages, **kwargs)
+        finally:
+            unbind_prompt_cache_role(token)
         record_run_usage(resp, messages=messages)
         raise_if_current_canceled()
         return resp
@@ -691,11 +700,14 @@ class Orchestrator:
         """Record this execution's token/cost delta. Never fails the task."""
         budget = current_run_budget()
         prompt = completion = total = 0
+        cached = write = 0
         cost = 0.0
         if budget is not None:
             prompt = int(budget.prompt_tokens or 0)
             completion = int(budget.completion_tokens or 0)
             total = int(budget.total_tokens or 0)
+            cached = int(getattr(budget, "cached_input_tokens", 0) or 0)
+            write = int(getattr(budget, "cache_write_tokens", 0) or 0)
             cost = float(budget.cost_usd or 0.0)
         record_run_usage_safe(
             tenant_id,
@@ -705,6 +717,8 @@ class Orchestrator:
             completion_tokens=completion,
             total_tokens=total,
             cost_usd=cost,
+            cached_input_tokens=cached,
+            cache_write_tokens=write,
         )
 
     def _note_budget_exceeded(
@@ -3303,8 +3317,16 @@ class Orchestrator:
         for name in sorted(tenant_mcp_tool_names(registry)):
             if name not in tools_allowed:
                 tools_allowed.append(name)
+        from proagent_os.llm.prompt_cache import prompt_cache_enabled
+
+        cache_on = prompt_cache_enabled()
+        if cache_on:
+            tools_allowed = sorted(tools_allowed)
         schemas = registry.openai_tools(tools_allowed)
-        skill_bits = "\n\n".join(s.prompt_snippet() for s in self.skills.list()[:5])
+        skill_source = list(self.skills.list())
+        if cache_on:
+            skill_source = sorted(skill_source, key=lambda skill: str(getattr(skill, "id", "") or ""))
+        skill_bits = "\n\n".join(s.prompt_snippet() for s in skill_source[:5])
         system = (spec.system_prompt if spec else "") or f"You are the {agent_id} specialist."
         system += (
             "\nUse the provided tools via native function calling when helpful. "

@@ -300,6 +300,8 @@ def record_task_usage(
     total_tokens: int = 0,
     cost_usd: float = 0.0,
     status: str = "",
+    cached_input_tokens: int = 0,
+    cache_write_tokens: int = 0,
 ) -> Dict[str, Any]:
     """Insert one execution-delta usage row for a finished task run."""
     if not tenant_id:
@@ -309,6 +311,8 @@ def record_task_usage(
     prompt = max(0, int(prompt_tokens or 0))
     completion = max(0, int(completion_tokens or 0))
     total = max(0, int(total_tokens or 0))
+    cached = max(0, int(cached_input_tokens or 0))
+    write = max(0, int(cache_write_tokens or 0))
     if total == 0:
         total = prompt + completion
     try:
@@ -323,8 +327,9 @@ def record_task_usage(
             """
             INSERT INTO tenant_usage_ledger (
                 tenant_id, task_id, prompt_tokens, completion_tokens,
-                total_tokens, cost_usd, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                total_tokens, cost_usd, status, created_at,
+                cached_input_tokens, cache_write_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tenant_id,
@@ -335,6 +340,8 @@ def record_task_usage(
                 cost,
                 str(status or ""),
                 created_at,
+                cached,
+                write,
             ),
         )
         row_id = int(cursor.lastrowid or 0)
@@ -345,6 +352,8 @@ def record_task_usage(
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": write,
         "cost_usd": cost,
         "status": str(status or ""),
         "created_at": created_at,
@@ -357,17 +366,24 @@ def _empty_window() -> Dict[str, Any]:
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "cached_input_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_hit_rate": 0.0,
         "cost_usd": 0.0,
     }
 
 
 def _aggregate_usage(tenant_id: str, since_iso: str) -> Dict[str, Any]:
+    from proagent_os.metering import cache_hit_rate
+
     row = get_db().fetchone(
         """
         SELECT COUNT(DISTINCT task_id) AS tasks,
                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+               COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
                COALESCE(SUM(cost_usd), 0.0) AS cost_usd
         FROM tenant_usage_ledger
         WHERE tenant_id=? AND created_at >= ?
@@ -376,11 +392,16 @@ def _aggregate_usage(tenant_id: str, since_iso: str) -> Dict[str, Any]:
     )
     if row is None:
         return _empty_window()
+    prompt = int(row.get("prompt_tokens") or 0)
+    cached = int(row.get("cached_input_tokens") or 0)
     return {
         "tasks": int(row.get("tasks") or 0),
-        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+        "prompt_tokens": prompt,
         "completion_tokens": int(row.get("completion_tokens") or 0),
         "total_tokens": int(row.get("total_tokens") or 0),
+        "cached_input_tokens": cached,
+        "cache_write_tokens": int(row.get("cache_write_tokens") or 0),
+        "cache_hit_rate": cache_hit_rate(cached, prompt),
         "cost_usd": float(row.get("cost_usd") or 0.0),
     }
 
@@ -538,6 +559,8 @@ def record_run_usage_safe(
     completion_tokens: int = 0,
     total_tokens: int = 0,
     cost_usd: float = 0.0,
+    cached_input_tokens: int = 0,
+    cache_write_tokens: int = 0,
 ) -> None:
     """Best-effort ledger write. Never raises into the task runner."""
     if not tenant_id or not task_id:
@@ -551,6 +574,8 @@ def record_run_usage_safe(
             total_tokens=total_tokens,
             cost_usd=cost_usd,
             status=status,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
         )
     except Exception:
         logger.exception(
