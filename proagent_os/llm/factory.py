@@ -8,7 +8,13 @@ from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolChoic
 from proagent_os.llm.mock import MockLLMProvider
 from proagent_os.llm.openai_compat import OpenAICompatProvider
 from proagent_os.metering import current_tenant_id, llm_token_quantity, record_usage
-from proagent_os.observability import SPAN_LLM_CHAT, span
+from proagent_os.observability import (
+    SPAN_LLM_CHAT,
+    chat_span,
+    record_chat_usage,
+    span,
+)
+from proagent_os.observability.otel import maybe_capture_content
 
 
 class ObservedLLMProvider(LLMProvider):
@@ -26,22 +32,41 @@ class ObservedLLMProvider(LLMProvider):
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: ToolChoice = None,
     ) -> LLMResponse:
+        settings = get_settings()
+        system = (settings.llm_provider or "mock").strip().lower() or "mock"
+        request_model = settings.llm_model or ""
         with span(SPAN_LLM_CHAT, {"llm.provider": type(self.inner).__name__}) as current:
-            response = await self.inner.chat(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                tools=tools,
-                tool_choice=tool_choice,
-            )
-            quantity = llm_token_quantity(response)
-            if current is not None:
-                current.set_attribute("llm.model", response.model)
-                current.set_attribute("llm.total_tokens", quantity)
-            tenant_id = current_tenant_id()
-            if tenant_id:
-                record_usage(tenant_id, "llm_tokens", quantity)
-            return response
+            with chat_span(system=system, model=request_model) as genai:
+                if messages:
+                    maybe_capture_content(
+                        genai,
+                        "gen_ai.prompt",
+                        "\n".join(
+                            (getattr(message, "content", None) or "")[:500]
+                            for message in messages[:8]
+                        ),
+                    )
+                response = await self.inner.chat(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                )
+                quantity = llm_token_quantity(response)
+                if current is not None:
+                    current.set_attribute("llm.model", response.model)
+                    current.set_attribute("llm.total_tokens", quantity)
+                record_chat_usage(
+                    genai,
+                    response,
+                    messages=messages,
+                    request_model=request_model,
+                )
+                tenant_id = current_tenant_id()
+                if tenant_id:
+                    record_usage(tenant_id, "llm_tokens", quantity)
+                return response
 
 
 @lru_cache

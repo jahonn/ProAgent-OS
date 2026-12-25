@@ -102,7 +102,7 @@ def _block_proagent_otel_import(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_otel_defaults_are_off():
     assert Settings.model_fields["otel_enabled"].default is False
-    assert Settings.model_fields["otel_exporter"].default == "console"
+    assert Settings.model_fields["otel_exporter"].default == "none"
 
 
 def test_disabled_path_does_not_import_opentelemetry(monkeypatch: pytest.MonkeyPatch):

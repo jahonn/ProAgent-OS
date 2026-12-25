@@ -221,14 +221,26 @@ class Settings(BaseSettings):
     rate_limit_requests: int = Field(default=120, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
 
-    # OpenTelemetry is off unless this flag is set. The SDK is imported only
-    # then, and only when the otel extra is installed. See observability.py.
+    # OpenTelemetry SDK path is off unless this flag is set. The SDK is imported
+    # only then, and only when the otel extra is installed. See observability/.
     otel_enabled: bool = False
     otel_service_name: str = "proagent-os"
-    # none: spans exist in-process and are not exported.
-    # console: print spans (demos). otlp: HTTP exporter, endpoint optional.
-    otel_exporter: Literal["none", "console", "otlp"] = "console"
+    # none: default, zero export I/O. console / otlp: optional SDK exporters
+    # (require PROAGENT_OTEL_ENABLED and the otel extra). memory / jsonl /
+    # otlp_http: zero-dependency GenAI tracer (no SDK). See observability/otel.py.
+    otel_exporter: Literal[
+        "none", "console", "otlp", "memory", "jsonl", "otlp_http"
+    ] = "none"
     otel_exporter_otlp_endpoint: str = ""
+    # OTLP/HTTP JSON collector URL for the zero-dependency exporter.
+    # Empty falls back to PROAGENT_OTEL_EXPORTER_OTLP_ENDPOINT.
+    otel_endpoint: str = ""
+    # Optional OTLP request headers, Key=Value pairs. Values are never logged.
+    otel_headers: str = ""
+    # JSONL exporter destination. Used when PROAGENT_OTEL_EXPORTER=jsonl.
+    otel_jsonl_path: str = ""
+    # When false (default), prompt and tool payloads stay off span attributes.
+    otel_capture_content: bool = False
 
     @field_validator(
         "kb_retrieval",
@@ -263,6 +275,30 @@ class Settings(BaseSettings):
     )
     @classmethod
     def _strip_tool_approval_required(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("otel_capture_content", mode="before")
+    @classmethod
+    def _coerce_otel_capture_content(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return False
+
+    @field_validator("otel_endpoint", "otel_headers", "otel_jsonl_path", mode="before")
+    @classmethod
+    def _strip_otel_strings(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip()
         return value

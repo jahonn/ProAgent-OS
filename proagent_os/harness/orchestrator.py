@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from proagent_os.config import get_settings
 from proagent_os.db import dumps, get_db, new_id, utcnow
+from proagent_os.observability import execute_tool_span, invoke_agent_span
+from proagent_os.observability.otel import maybe_capture_content
 from proagent_os.harness.audit import (
     EVENT_TASK_APPROVAL_BYPASSED,
     EVENT_TASK_PAUSED,
@@ -623,19 +625,26 @@ class Orchestrator:
         budget_noted = {"budget": False}
         follow_up_hint = ""
         try:
-            return await self._run_task_loop(
+            with invoke_agent_span(
+                agent_name="orchestrator",
                 tenant_id=tenant_id,
                 task_id=task_id,
-                conversation_id=conversation_id,
-                session_id=stored_session_id,
-                input_text=input_text,
-                brand_block=brand_block,
-                prior_block=prior_block,
-                trace=trace,
-                settings=settings,
-                budget_noted=budget_noted,
-                follow_up_hint=follow_up_hint,
-            )
+                session_id=stored_session_id or None,
+            ) as agent_span:
+                maybe_capture_content(agent_span, "gen_ai.prompt", input_text)
+                return await self._run_task_loop(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    conversation_id=conversation_id,
+                    session_id=stored_session_id,
+                    input_text=input_text,
+                    brand_block=brand_block,
+                    prior_block=prior_block,
+                    trace=trace,
+                    settings=settings,
+                    budget_noted=budget_noted,
+                    follow_up_hint=follow_up_hint,
+                )
         finally:
             unbind_run_budget(budget_token)
 
@@ -963,17 +972,29 @@ class Orchestrator:
                 raise KeyError("task not found")
             async with hold_hitl_lease_async(task_id) as lease:
                 with bind_tenant_mcp_tools(tenant_id, self.tools):
-                    return await self._resume_after_hitl(
-                        tenant_id,
-                        task_id,
-                        actor=actor,
-                        note=note,
-                        reexecute=reexecute,
-                        scope=scope,
-                        grant_ttl_s=grant_ttl_s,
-                        granted_by=granted_by,
-                        lease=lease,
-                    )
+                    session_id = ""
+                    try:
+                        row_for_span = hitl.get_task(tenant_id, task_id) or {}
+                        session_id = str(row_for_span.get("session_id") or "")
+                    except Exception:
+                        session_id = ""
+                    with invoke_agent_span(
+                        agent_name="orchestrator",
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        session_id=session_id or None,
+                    ):
+                        return await self._resume_after_hitl(
+                            tenant_id,
+                            task_id,
+                            actor=actor,
+                            note=note,
+                            reexecute=reexecute,
+                            scope=scope,
+                            grant_ttl_s=grant_ttl_s,
+                            granted_by=granted_by,
+                            lease=lease,
+                        )
         finally:
             unbind_run_budget(budget_token)
             unbind_tenant(token)
@@ -1845,171 +1866,179 @@ class Orchestrator:
                 receipt="reused",
             )
 
-        t0 = time.perf_counter()
-        pre = await self._evaluate_pre_tool_guardrail(
-            ctx=ctx,
-            agent_id=agent_id,
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            arguments=arguments,
-            batch_index=0,
-            batch_size=1,
-        )
-        if pre.action == GuardrailAction.DENY:
-            blocked = blocked_observation(
-                error="blocked_by_guardrail",
-                rule=pre.rule,
-                reason=pre.reason,
+        with execute_tool_span(tool_name=tool_name, tool_call_id=tool_call_id or "") as otel_tool:
+            maybe_capture_content(otel_tool, "proagent.tool.arguments", arguments)
+            t0 = time.perf_counter()
+            pre = await self._evaluate_pre_tool_guardrail(
+                ctx=ctx,
+                agent_id=agent_id,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                arguments=arguments,
+                batch_index=0,
+                batch_size=1,
             )
-            observation = blocked
+            if pre.action == GuardrailAction.DENY:
+                otel_tool.set_attribute("proagent.guardrail_action", "deny")
+                blocked = blocked_observation(
+                    error="blocked_by_guardrail",
+                    rule=pre.rule,
+                    reason=pre.reason,
+                )
+                observation = blocked
+                hitl_receipts.finish_execute_receipt(
+                    receipt_id,
+                    status=RECEIPT_FAILED,
+                    observation=observation,
+                    error="blocked_by_guardrail",
+                )
+                if not _already_traced():
+                    deny_event = event(
+                        LoopPhase.TOOL,
+                        agent=agent_id,
+                        id=tool_call_id,
+                        name=tool_name,
+                        args_summary=_args_summary(arguments),
+                        ok=False,
+                        error="blocked_by_guardrail",
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        hitl_executed=False,
+                        hitl_receipt="recorded",
+                        hitl_receipt_id=receipt_id,
+                        output_preview=None,
+                        tool_name=tool_name,
+                    )
+                    deny_event.update(pre.to_trace_fields())
+                    trace.append(deny_event)
+                return _pack(
+                    observation=observation,
+                    note=_note("The gated tool was blocked by a guardrail and was not executed."),
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    arguments=arguments,
+                    executed_flag=False,
+                    skip_reason="blocked_by_guardrail",
+                    receipt="recorded",
+                )
+            result = await self._run_tools().invoke(tool_name, arguments, ctx)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            schema_failed = (
+                isinstance(result.output, dict) and result.output.get("error") == "schema_validation_failed"
+            )
+            timed_out = isinstance(result.output, dict) and result.output.get("error") == "tool_timeout"
+            rate_limited = (
+                isinstance(result.output, dict) and result.output.get("error") == "tool_rate_limited"
+            )
+            post_ok, post_output, post_error, post_decision = await self._apply_post_tool_guardrail(
+                ctx=ctx,
+                agent_id=agent_id,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                arguments=arguments,
+                ok=result.ok,
+                output=result.output,
+                error=result.error,
+                batch_index=0,
+                batch_size=1,
+            )
+            observation = {"ok": post_ok, "output": post_output, "error": post_error}
+            if post_decision is not None and post_decision.action == GuardrailAction.DENY:
+                otel_tool.set_attribute("proagent.guardrail_action", "deny")
+            elif post_decision is not None and post_decision.action == GuardrailAction.REDACT:
+                otel_tool.set_attribute("proagent.guardrail_action", "redact")
+            maybe_capture_content(otel_tool, "proagent.tool.output", observation)
+            if timed_out:
+                # The side effect is indeterminate: invoke cancelled the waiter,
+                # but a worker may still finish or may not have sent. Leave the
+                # receipt started and the task awaiting_human. A plain retry is
+                # 409. reexecute is the explicit second attempt.
+                logger.warning(
+                    "hitl_execute_timeout task_id=%s tool=%s receipt_id=%s latency_ms=%s",
+                    ctx.task_id or "",
+                    tool_name,
+                    receipt_id,
+                    latency_ms,
+                )
+                raise HitlExecuteBlocked(
+                    f"Gated tool {tool_name!r} timed out ({receipt_id}). The side effect "
+                    "is indeterminate, so the execute receipt stays 'started' and the "
+                    "task stays awaiting_human. The tool is not marked failed. "
+                    'POST /resume with {"reexecute": true} to explicitly re-approve '
+                    "another attempt; that may duplicate the side effect. "
+                    "POST /reject cancels this run and does not execute.",
+                    receipt_id=receipt_id,
+                )
+            # Finish the receipt before returning. A crash after invoke and before
+            # this update leaves status=started, which a later resume will not re-run.
+            if schema_failed or not post_ok:
+                finish_status = RECEIPT_FAILED
+            else:
+                finish_status = RECEIPT_SUCCEEDED
             hitl_receipts.finish_execute_receipt(
                 receipt_id,
-                status=RECEIPT_FAILED,
+                status=finish_status,
                 observation=observation,
-                error="blocked_by_guardrail",
+                error=post_error or "",
             )
+            # Rate limit is checked inside invoke after schema and before tool.run,
+            # so the side effect did not happen. Unlike tool_timeout, that is
+            # definite: store failed and continue with the observation.
+            ran = not schema_failed and not rate_limited
             if not _already_traced():
-                deny_event = event(
+                executed_event = event(
                     LoopPhase.TOOL,
                     agent=agent_id,
                     id=tool_call_id,
                     name=tool_name,
                     args_summary=_args_summary(arguments),
-                    ok=False,
-                    error="blocked_by_guardrail",
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    hitl_executed=False,
+                    ok=post_ok,
+                    error=post_error,
+                    latency_ms=latency_ms,
+                    hitl_executed=ran,
                     hitl_receipt="recorded",
                     hitl_receipt_id=receipt_id,
-                    output_preview=None,
-                    tool_name=tool_name,
+                    schema_validation_failed=schema_failed,
+                    tool_rate_limited=rate_limited,
+                    output_preview=_args_summary({"output": post_output}, limit=400) if post_ok else None,
                 )
-                deny_event.update(pre.to_trace_fields())
-                trace.append(deny_event)
+                if post_decision is not None:
+                    executed_event.update(post_decision.to_trace_fields())
+                trace.append(executed_event)
+            if schema_failed:
+                extra = "The gated tool failed schema validation and was not executed."
+                skip = "schema_validation_failed"
+            elif rate_limited:
+                extra = (
+                    f"The gated tool `{tool_name}` was rate limited and was not executed."
+                )
+                skip = "tool_rate_limited"
+            elif post_decision is not None and post_decision.action == GuardrailAction.DENY:
+                extra = "The gated tool ran, but a post-tool guardrail blocked the output."
+                skip = "output_blocked_by_guardrail"
+            elif post_ok:
+                extra = f"The gated tool `{tool_name}` ran once through the tool registry."
+                skip = ""
+            else:
+                extra = f"The gated tool `{tool_name}` was invoked and returned an error."
+                skip = "tool_error"
+            logger.info(
+                "hitl_execute task_id=%s tool=%s ok=%s schema_failed=%s receipt_id=%s",
+                ctx.task_id or "",
+                tool_name,
+                result.ok,
+                schema_failed,
+                receipt_id,
+            )
             return _pack(
                 observation=observation,
-                note=_note("The gated tool was blocked by a guardrail and was not executed."),
+                note=_note(extra),
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 arguments=arguments,
-                executed_flag=False,
-                skip_reason="blocked_by_guardrail",
+                executed_flag=ran,
+                skip_reason=skip,
                 receipt="recorded",
             )
-        result = await self._run_tools().invoke(tool_name, arguments, ctx)
-        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        schema_failed = (
-            isinstance(result.output, dict) and result.output.get("error") == "schema_validation_failed"
-        )
-        timed_out = isinstance(result.output, dict) and result.output.get("error") == "tool_timeout"
-        rate_limited = (
-            isinstance(result.output, dict) and result.output.get("error") == "tool_rate_limited"
-        )
-        post_ok, post_output, post_error, post_decision = await self._apply_post_tool_guardrail(
-            ctx=ctx,
-            agent_id=agent_id,
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            arguments=arguments,
-            ok=result.ok,
-            output=result.output,
-            error=result.error,
-            batch_index=0,
-            batch_size=1,
-        )
-        observation = {"ok": post_ok, "output": post_output, "error": post_error}
-        if timed_out:
-            # The side effect is indeterminate: invoke cancelled the waiter,
-            # but a worker may still finish or may not have sent. Leave the
-            # receipt started and the task awaiting_human. A plain retry is
-            # 409. reexecute is the explicit second attempt.
-            logger.warning(
-                "hitl_execute_timeout task_id=%s tool=%s receipt_id=%s latency_ms=%s",
-                ctx.task_id or "",
-                tool_name,
-                receipt_id,
-                latency_ms,
-            )
-            raise HitlExecuteBlocked(
-                f"Gated tool {tool_name!r} timed out ({receipt_id}). The side effect "
-                "is indeterminate, so the execute receipt stays 'started' and the "
-                "task stays awaiting_human. The tool is not marked failed. "
-                'POST /resume with {"reexecute": true} to explicitly re-approve '
-                "another attempt; that may duplicate the side effect. "
-                "POST /reject cancels this run and does not execute.",
-                receipt_id=receipt_id,
-            )
-        # Finish the receipt before returning. A crash after invoke and before
-        # this update leaves status=started, which a later resume will not re-run.
-        if schema_failed or not post_ok:
-            finish_status = RECEIPT_FAILED
-        else:
-            finish_status = RECEIPT_SUCCEEDED
-        hitl_receipts.finish_execute_receipt(
-            receipt_id,
-            status=finish_status,
-            observation=observation,
-            error=post_error or "",
-        )
-        # Rate limit is checked inside invoke after schema and before tool.run,
-        # so the side effect did not happen. Unlike tool_timeout, that is
-        # definite: store failed and continue with the observation.
-        ran = not schema_failed and not rate_limited
-        if not _already_traced():
-            executed_event = event(
-                LoopPhase.TOOL,
-                agent=agent_id,
-                id=tool_call_id,
-                name=tool_name,
-                args_summary=_args_summary(arguments),
-                ok=post_ok,
-                error=post_error,
-                latency_ms=latency_ms,
-                hitl_executed=ran,
-                hitl_receipt="recorded",
-                hitl_receipt_id=receipt_id,
-                schema_validation_failed=schema_failed,
-                tool_rate_limited=rate_limited,
-                output_preview=_args_summary({"output": post_output}, limit=400) if post_ok else None,
-            )
-            if post_decision is not None:
-                executed_event.update(post_decision.to_trace_fields())
-            trace.append(executed_event)
-        if schema_failed:
-            extra = "The gated tool failed schema validation and was not executed."
-            skip = "schema_validation_failed"
-        elif rate_limited:
-            extra = (
-                f"The gated tool `{tool_name}` was rate limited and was not executed."
-            )
-            skip = "tool_rate_limited"
-        elif post_decision is not None and post_decision.action == GuardrailAction.DENY:
-            extra = "The gated tool ran, but a post-tool guardrail blocked the output."
-            skip = "output_blocked_by_guardrail"
-        elif post_ok:
-            extra = f"The gated tool `{tool_name}` ran once through the tool registry."
-            skip = ""
-        else:
-            extra = f"The gated tool `{tool_name}` was invoked and returned an error."
-            skip = "tool_error"
-        logger.info(
-            "hitl_execute task_id=%s tool=%s ok=%s schema_failed=%s receipt_id=%s",
-            ctx.task_id or "",
-            tool_name,
-            result.ok,
-            schema_failed,
-            receipt_id,
-        )
-        return _pack(
-            observation=observation,
-            note=_note(extra),
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            arguments=arguments,
-            executed_flag=ran,
-            skip_reason=skip,
-            receipt="recorded",
-        )
 
     async def _run_plan(
         self,
@@ -2905,45 +2934,146 @@ class Orchestrator:
         """
         batch_size = len(tool_calls)
         for batch_index, tc in enumerate(tool_calls):
-            allowed = self._tool_allowed_for_agent(agent_id, tc.name)
-            t0 = time.perf_counter()
-            tool_obj = registry.get(tc.name)
-            granted = approved_tools or []
-            session_id = ""
-            extras = getattr(ctx, "extras", None)
-            if isinstance(extras, dict):
-                session_id = normalize_session_id(extras.get("session_id"))
-            if not session_id and ctx.task_id:
-                session_id = task_session_id(ctx.tenant_id, str(ctx.task_id))
-            args = tc.arguments if isinstance(tc.arguments, dict) else {}
-            pre_decision = None
-            guardrail_needs_approval = False
-            if allowed:
-                pre_decision = await self._evaluate_pre_tool_guardrail(
-                    ctx=ctx,
-                    agent_id=agent_id,
-                    tool_name=tc.name,
-                    tool_call_id=tc.id or "",
-                    arguments=args,
-                    batch_index=batch_index,
-                    batch_size=batch_size,
-                )
-                if pre_decision.action == GuardrailAction.DENY:
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                    payload = blocked_observation(
-                        error="blocked_by_guardrail",
-                        rule=pre_decision.rule,
-                        reason=pre_decision.reason,
+            with execute_tool_span(tool_name=tc.name, tool_call_id=tc.id or "") as otel_tool:
+                maybe_capture_content(otel_tool, "proagent.tool.arguments", tc.arguments or {})
+                allowed = self._tool_allowed_for_agent(agent_id, tc.name)
+                t0 = time.perf_counter()
+                tool_obj = registry.get(tc.name)
+                granted = approved_tools or []
+                session_id = ""
+                extras = getattr(ctx, "extras", None)
+                if isinstance(extras, dict):
+                    session_id = normalize_session_id(extras.get("session_id"))
+                if not session_id and ctx.task_id:
+                    session_id = task_session_id(ctx.tenant_id, str(ctx.task_id))
+                args = tc.arguments if isinstance(tc.arguments, dict) else {}
+                pre_decision = None
+                guardrail_needs_approval = False
+                if allowed:
+                    pre_decision = await self._evaluate_pre_tool_guardrail(
+                        ctx=ctx,
+                        agent_id=agent_id,
+                        tool_name=tc.name,
+                        tool_call_id=tc.id or "",
+                        arguments=args,
+                        batch_index=batch_index,
+                        batch_size=batch_size,
                     )
-                    messages.append(
-                        LLMMessage(
-                            role="tool",
-                            content=json.dumps(payload, ensure_ascii=False, default=str),
-                            tool_call_id=tc.id,
-                            name=tc.name,
+                    if pre_decision.action == GuardrailAction.DENY:
+                        otel_tool.set_attribute("proagent.guardrail_action", "deny")
+                        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                        payload = blocked_observation(
+                            error="blocked_by_guardrail",
+                            rule=pre_decision.rule,
+                            reason=pre_decision.reason,
                         )
+                        messages.append(
+                            LLMMessage(
+                                role="tool",
+                                content=json.dumps(payload, ensure_ascii=False, default=str),
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                            )
+                        )
+                        deny_event = event(
+                            LoopPhase.TOOL,
+                            agent=agent_id,
+                            round=round_i,
+                            id=tc.id,
+                            name=tc.name,
+                            tool_name=tc.name,
+                            args_summary=_args_summary(args),
+                            ok=False,
+                            error="blocked_by_guardrail",
+                            latency_ms=latency_ms,
+                            output_preview=None,
+                        )
+                        deny_event.update(pre_decision.to_trace_fields())
+                        trace.append(deny_event)
+                        continue
+                    if pre_decision.action == GuardrailAction.REQUIRE_APPROVAL:
+                        guardrail_needs_approval = True
+                hitl_gated = (
+                    allowed
+                    and tool_obj is not None
+                    and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+                )
+                needs_approval = bool(hitl_gated or (allowed and tool_obj is not None and guardrail_needs_approval))
+                bypass_run_grant = (
+                    needs_approval
+                    and tool_obj is not None
+                    and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
+                    and run_grant_covers(tool_obj.name, granted)
+                )
+                bypass_session_grant = (
+                    needs_approval
+                    and not bypass_run_grant
+                    and tool_obj is not None
+                    and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
+                    and bool(session_id)
+                    and has_active_session_grant(
+                        tenant_id=ctx.tenant_id,
+                        session_id=session_id,
+                        tool_name=tool_obj.name,
                     )
-                    deny_event = event(
+                )
+                bypass_grant = bypass_run_grant or bypass_session_grant
+                if needs_approval and not bypass_grant:
+                    # Schema-harden before pause so bad args never become pending_action.
+                    schema_check = registry.validate(tc.name, args)
+                    if not schema_check.ok:
+                        ok, output, error = False, schema_check.output, schema_check.error
+                        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                        payload = {"ok": ok, "output": output, "error": error}
+                        messages.append(
+                            LLMMessage(
+                                role="tool",
+                                content=json.dumps(payload, ensure_ascii=False, default=str),
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                            )
+                        )
+                        trace.append(
+                            event(
+                                LoopPhase.TOOL,
+                                agent=agent_id,
+                                round=round_i,
+                                id=tc.id,
+                                name=tc.name,
+                                args_summary=_args_summary(args),
+                                ok=ok,
+                                error=error,
+                                latency_ms=latency_ms,
+                                schema_validation_failed=True,
+                                output_preview=None,
+                            )
+                        )
+                        continue
+                    if guardrail_needs_approval and pre_decision is not None and pre_decision.reason:
+                        reason = pre_decision.reason
+                    else:
+                        reason = str(args.get("reason") or f"approval required for tool {tc.name}")
+                    proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
+                    # Preview is computed only at pause. Resume re-invokes the
+                    # original ``arguments`` snapshot and must not rebuild or
+                    # mutate that object for the execute receipt fingerprint.
+                    preview = await build_action_preview(tool_obj, args, ctx)
+                    pending = build_gated_pending_action(
+                        tool_name=tc.name,
+                        tool_call_id=tc.id or "",
+                        arguments=args,
+                        proposed=proposed,
+                        preview=preview,
+                    )
+                    if guardrail_needs_approval and pre_decision is not None:
+                        pending["guardrail"] = {
+                            "action": GuardrailAction.REQUIRE_APPROVAL.value,
+                            "rule": pre_decision.rule,
+                            "reason": pre_decision.reason,
+                        }
+                        pending["guardrail_require_approval"] = True
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    pause_event = event(
                         LoopPhase.TOOL,
                         agent=agent_id,
                         round=round_i,
@@ -2951,204 +3081,113 @@ class Orchestrator:
                         name=tc.name,
                         tool_name=tc.name,
                         args_summary=_args_summary(args),
-                        ok=False,
-                        error="blocked_by_guardrail",
+                        ok=True,
+                        error=None,
                         latency_ms=latency_ms,
-                        output_preview=None,
+                        hitl_pause=True,
+                        output_preview="paused_for_human",
                     )
-                    deny_event.update(pre_decision.to_trace_fields())
-                    trace.append(deny_event)
-                    continue
-                if pre_decision.action == GuardrailAction.REQUIRE_APPROVAL:
-                    guardrail_needs_approval = True
-            hitl_gated = (
-                allowed
-                and tool_obj is not None
-                and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
-            )
-            needs_approval = bool(hitl_gated or (allowed and tool_obj is not None and guardrail_needs_approval))
-            bypass_run_grant = (
-                needs_approval
-                and tool_obj is not None
-                and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
-                and run_grant_covers(tool_obj.name, granted)
-            )
-            bypass_session_grant = (
-                needs_approval
-                and not bypass_run_grant
-                and tool_obj is not None
-                and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
-                and bool(session_id)
-                and has_active_session_grant(
-                    tenant_id=ctx.tenant_id,
-                    session_id=session_id,
-                    tool_name=tool_obj.name,
-                )
-            )
-            bypass_grant = bypass_run_grant or bypass_session_grant
-            if needs_approval and not bypass_grant:
-                # Schema-harden before pause so bad args never become pending_action.
-                schema_check = registry.validate(tc.name, args)
-                if not schema_check.ok:
-                    ok, output, error = False, schema_check.output, schema_check.error
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                    payload = {"ok": ok, "output": output, "error": error}
-                    messages.append(
-                        LLMMessage(
-                            role="tool",
-                            content=json.dumps(payload, ensure_ascii=False, default=str),
-                            tool_call_id=tc.id,
-                            name=tc.name,
-                        )
+                    if guardrail_needs_approval and pre_decision is not None:
+                        pause_event.update(pre_decision.to_trace_fields())
+                    trace.append(pause_event)
+                    otel_tool.set_attribute("proagent.hitl_paused", True)
+                    if guardrail_needs_approval:
+                        otel_tool.set_attribute("proagent.guardrail_action", "require_approval")
+                    raise RunPaused(
+                        reason=reason,
+                        pending_action=pending,
+                        agent_id=agent_id,
+                        tool_name=tc.name,
+                        tool_call_id=tc.id,
+                        step_index=step_index,
+                        step_goal=goal,
+                        specialist_messages=messages,
                     )
-                    trace.append(
-                        event(
-                            LoopPhase.TOOL,
-                            agent=agent_id,
-                            round=round_i,
-                            id=tc.id,
-                            name=tc.name,
-                            args_summary=_args_summary(args),
-                            ok=ok,
-                            error=error,
-                            latency_ms=latency_ms,
-                            schema_validation_failed=True,
-                            output_preview=None,
-                        )
-                    )
-                    continue
-                if guardrail_needs_approval and pre_decision is not None and pre_decision.reason:
-                    reason = pre_decision.reason
+                post_decision = None
+                if not allowed:
+                    ok, output, error = False, None, f"tool not allowed: {tc.name}"
                 else:
-                    reason = str(args.get("reason") or f"approval required for tool {tc.name}")
-                proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
-                # Preview is computed only at pause. Resume re-invokes the
-                # original ``arguments`` snapshot and must not rebuild or
-                # mutate that object for the execute receipt fingerprint.
-                preview = await build_action_preview(tool_obj, args, ctx)
-                pending = build_gated_pending_action(
-                    tool_name=tc.name,
-                    tool_call_id=tc.id or "",
-                    arguments=args,
-                    proposed=proposed,
-                    preview=preview,
-                )
-                if guardrail_needs_approval and pre_decision is not None:
-                    pending["guardrail"] = {
-                        "action": GuardrailAction.REQUIRE_APPROVAL.value,
-                        "rule": pre_decision.rule,
-                        "reason": pre_decision.reason,
-                    }
-                    pending["guardrail_require_approval"] = True
+                    result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
+                    ok, output, error = result.ok, result.output, result.error
+                    ok, output, error, post_decision = await self._apply_post_tool_guardrail(
+                        ctx=ctx,
+                        agent_id=agent_id,
+                        tool_name=tc.name,
+                        tool_call_id=tc.id or "",
+                        arguments=args,
+                        ok=ok,
+                        output=output,
+                        error=error,
+                        batch_index=batch_index,
+                        batch_size=batch_size,
+                    )
                 latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                pause_event = event(
+                schema_failed = (
+                    isinstance(output, dict) and output.get("error") == "schema_validation_failed"
+                )
+
+                if post_decision is not None and post_decision.action == GuardrailAction.DENY:
+                    otel_tool.set_attribute("proagent.guardrail_action", "deny")
+                    payload = blocked_observation(
+                        error="output_blocked_by_guardrail",
+                        rule=post_decision.rule,
+                        reason=post_decision.reason,
+                    )
+                else:
+                    if post_decision is not None and post_decision.action == GuardrailAction.REDACT:
+                        otel_tool.set_attribute("proagent.guardrail_action", "redact")
+                    payload = {
+                        "ok": ok,
+                        "output": output,
+                        "error": error,
+                    }
+                maybe_capture_content(otel_tool, "proagent.tool.output", payload)
+                messages.append(
+                    LLMMessage(
+                        role="tool",
+                        content=json.dumps(payload, ensure_ascii=False, default=str),
+                        tool_call_id=tc.id,
+                        name=tc.name,
+                    )
+                )
+                tool_event = event(
                     LoopPhase.TOOL,
                     agent=agent_id,
                     round=round_i,
                     id=tc.id,
                     name=tc.name,
-                    tool_name=tc.name,
-                    args_summary=_args_summary(args),
-                    ok=True,
-                    error=None,
-                    latency_ms=latency_ms,
-                    hitl_pause=True,
-                    output_preview="paused_for_human",
-                )
-                if guardrail_needs_approval and pre_decision is not None:
-                    pause_event.update(pre_decision.to_trace_fields())
-                trace.append(pause_event)
-                raise RunPaused(
-                    reason=reason,
-                    pending_action=pending,
-                    agent_id=agent_id,
-                    tool_name=tc.name,
-                    tool_call_id=tc.id,
-                    step_index=step_index,
-                    step_goal=goal,
-                    specialist_messages=messages,
-                )
-            post_decision = None
-            if not allowed:
-                ok, output, error = False, None, f"tool not allowed: {tc.name}"
-            else:
-                result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
-                ok, output, error = result.ok, result.output, result.error
-                ok, output, error, post_decision = await self._apply_post_tool_guardrail(
-                    ctx=ctx,
-                    agent_id=agent_id,
-                    tool_name=tc.name,
-                    tool_call_id=tc.id or "",
-                    arguments=args,
+                    args_summary=_args_summary(tc.arguments or {}),
                     ok=ok,
-                    output=output,
                     error=error,
-                    batch_index=batch_index,
-                    batch_size=batch_size,
+                    latency_ms=latency_ms,
+                    schema_validation_failed=schema_failed,
+                    tool_rate_limited=(
+                        isinstance(output, dict) and output.get("error") == "tool_rate_limited"
+                    ),
+                    output_preview=_args_summary({"output": output}, limit=400) if ok else None,
                 )
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            schema_failed = (
-                isinstance(output, dict) and output.get("error") == "schema_validation_failed"
-            )
-
-            if post_decision is not None and post_decision.action == GuardrailAction.DENY:
-                payload = blocked_observation(
-                    error="output_blocked_by_guardrail",
-                    rule=post_decision.rule,
-                    reason=post_decision.reason,
-                )
-            else:
-                payload = {
-                    "ok": ok,
-                    "output": output,
-                    "error": error,
-                }
-            messages.append(
-                LLMMessage(
-                    role="tool",
-                    content=json.dumps(payload, ensure_ascii=False, default=str),
-                    tool_call_id=tc.id,
-                    name=tc.name,
-                )
-            )
-            tool_event = event(
-                LoopPhase.TOOL,
-                agent=agent_id,
-                round=round_i,
-                id=tc.id,
-                name=tc.name,
-                args_summary=_args_summary(tc.arguments or {}),
-                ok=ok,
-                error=error,
-                latency_ms=latency_ms,
-                schema_validation_failed=schema_failed,
-                tool_rate_limited=(
-                    isinstance(output, dict) and output.get("error") == "tool_rate_limited"
-                ),
-                output_preview=_args_summary({"output": output}, limit=400) if ok else None,
-            )
-            if post_decision is not None:
-                tool_event.update(post_decision.to_trace_fields())
-                tool_event["tool_name"] = tc.name
-            if bypass_run_grant:
-                tool_event["approval_bypassed"] = "run_grant"
-                record_audit_event(
-                    ctx.tenant_id,
-                    EVENT_TASK_APPROVAL_BYPASSED,
-                    task_id=str(ctx.task_id or ""),
-                    actor="orchestrator",
-                    details={"tool": tc.name, "grant_scope": "run"},
-                )
-            elif bypass_session_grant:
-                tool_event["approval_bypassed"] = "session_grant"
-                record_audit_event(
-                    ctx.tenant_id,
-                    EVENT_TASK_APPROVAL_BYPASSED,
-                    task_id=str(ctx.task_id or ""),
-                    actor="orchestrator",
-                    details={"tool": tc.name, "grant_scope": "session"},
-                )
-            trace.append(tool_event)
+                if post_decision is not None:
+                    tool_event.update(post_decision.to_trace_fields())
+                    tool_event["tool_name"] = tc.name
+                if bypass_run_grant:
+                    tool_event["approval_bypassed"] = "run_grant"
+                    record_audit_event(
+                        ctx.tenant_id,
+                        EVENT_TASK_APPROVAL_BYPASSED,
+                        task_id=str(ctx.task_id or ""),
+                        actor="orchestrator",
+                        details={"tool": tc.name, "grant_scope": "run"},
+                    )
+                elif bypass_session_grant:
+                    tool_event["approval_bypassed"] = "session_grant"
+                    record_audit_event(
+                        ctx.tenant_id,
+                        EVENT_TASK_APPROVAL_BYPASSED,
+                        task_id=str(ctx.task_id or ""),
+                        actor="orchestrator",
+                        details={"tool": tc.name, "grant_scope": "session"},
+                    )
+                trace.append(tool_event)
 
     def _compact_specialist_messages(
         self,
