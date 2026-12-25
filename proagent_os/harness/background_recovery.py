@@ -262,6 +262,8 @@ def classify_interrupted_task(
 
     if lease_is_live(job) and job_owner and job_owner != current_owner_id:
         return RecoveryDecision(ACTION_SKIP_LIVE, "live_background_lease", JOB_SKIPPED_LIVE)
+    if lease_is_live(job) and job_owner and job_owner == current_owner_id:
+        return RecoveryDecision(ACTION_SKIP_LIVE, "owned_background_lease", JOB_SKIPPED_LIVE)
 
     if hitl_lease_live(task_id) and str(job.get("owner_id") or "") != current_owner_id:
         return RecoveryDecision(ACTION_SKIP_LIVE, "live_hitl_lease", JOB_SKIPPED_LIVE)
@@ -418,16 +420,27 @@ def release_background_job(
     status: str,
     recovery_action: str = "",
     recovery_reason: str = "",
-) -> None:
-    update_background_job(
-        task_id,
-        {
-            "status": status,
-            "lease_expires_at": "",
-            "recovery_action": recovery_action,
-            "recovery_reason": recovery_reason,
-        },
-    )
+    owner_id: str = "",
+    fence_token: int = 0,
+) -> bool:
+    """Release a job row. When owner/fence are set, only the holder may write."""
+    payload = {
+        "status": status,
+        "lease_expires_at": "",
+        "recovery_action": recovery_action,
+        "recovery_reason": recovery_reason,
+        "updated_at": utcnow(),
+    }
+    if owner_id:
+        updated = get_db().update(
+            "background_jobs",
+            payload,
+            "task_id=? AND owner_id=? AND fence_token=?",
+            (task_id, owner_id, int(fence_token)),
+        )
+        return bool(updated)
+    update_background_job(task_id, payload)
+    return True
 
 
 def list_interrupted_jobs() -> List[Dict[str, Any]]:

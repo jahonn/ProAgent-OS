@@ -1048,7 +1048,9 @@ lifespan then reclaims leftover job rows:
 * `running` tasks with no durable progress (empty plan and trace, no
   HITL execute receipts, no usage-ledger row, no assistant message) are
   reset to `queued` and requeued. Recovery skips a second user-message
-  insert when that turn is already stored.
+  insert only when a user row already carries this task's `meta.task_id`.
+  Matching historical text is not enough, so a later task that repeats an
+  earlier request still stores its own turn.
 * `running` tasks with a `succeeded` or `failed` execute receipt and an
   open `hitl_checkpoint_json` stay `running`. `POST .../resume` still
   re-injects the stored observation and does not invoke the gated tool
@@ -1060,6 +1062,11 @@ lifespan then reclaims leftover job rows:
 * A durable cancel request is honored and the task moves to `canceled`.
 * A live background or HITL lease whose owner process is still alive is
   skipped so another worker is not interrupted.
+* A refused lease claim does not run the orchestrator and does not
+  release the other owner's lease.
+* Lifespan starts a recovery retry loop so jobs skipped for an unexpired
+  remote lease, or a reused local pid, are reclaimed after that lease
+  expires. Live owners stay protected.
 
 `PROAGENT_BG_RECOVERY_LEASE_TTL_S` defaults to 60 seconds. A crashed
 owner on the same host is stolen immediately because the pid is gone.

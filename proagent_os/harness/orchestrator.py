@@ -256,23 +256,33 @@ def _json_obj_equal(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     )
 
 
-def _conversation_has_user_input(memory: Any, conversation_id: str, input_text: str) -> bool:
-    """True when this conversation already stored the same user turn.
+def _conversation_has_task_user_message(
+    memory: Any, conversation_id: str, task_id: str
+) -> bool:
+    """True when this task already stored its user turn.
 
-    Recovery re-enters a precreated task after a crash. The first attempt may
-    already have written the user message, so a second insert would duplicate
-    the turn. A missing conversation or a read error returns False so the
-    historical insert still happens.
+    Recovery re-enters a precreated task after a crash. Matching is by
+    ``meta.task_id``, not historical text, so a later task that repeats an
+    earlier request still inserts its own user message. A missing
+    conversation or a read error returns False so the insert still happens.
     """
-    if not conversation_id:
+    if not conversation_id or not task_id:
         return False
     try:
         history = memory.history_all(conversation_id)
     except Exception:
         return False
-    wanted = str(input_text or "")
+    wanted = str(task_id)
     for row in history or []:
-        if str(row.get("role") or "") == "user" and str(row.get("content") or "") == wanted:
+        if str(row.get("role") or "") != "user":
+            continue
+        meta = row.get("meta_json")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta) if meta else {}
+            except json.JSONDecodeError:
+                meta = {}
+        if isinstance(meta, dict) and str(meta.get("task_id") or "") == wanted:
             return True
     return False
 
@@ -1145,11 +1155,14 @@ class Orchestrator:
                 conversation_id = str(existing.get("conversation_id") or "") or None
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
+        task_id = precreated_id or new_id("task")
         if not (
             skip_duplicate_user_message
-            and _conversation_has_user_input(self.memory, conversation_id, input_text)
+            and _conversation_has_task_user_message(self.memory, conversation_id, task_id)
         ):
-            self.memory.add_message(conversation_id, "user", input_text)
+            self.memory.add_message(
+                conversation_id, "user", input_text, meta={"task_id": task_id}
+            )
         stored_session_id = normalize_session_id(session_id)
         stored_schema = output_schema if isinstance(output_schema, dict) else None
         stored_schema_name = (output_schema_name or "") if stored_schema else ""
@@ -1164,7 +1177,6 @@ class Orchestrator:
             tenant_id, input_text, stored_session_id, prior_block
         )
 
-        task_id = precreated_id or new_id("task")
         _webhook_task_id.set(task_id)
         now = utcnow()
         cancel_token = bind_cancel_scope(tenant_id, task_id)

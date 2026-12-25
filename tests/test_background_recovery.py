@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Dict, Optional
 
@@ -446,6 +447,122 @@ def test_enabled_submit_persists_job_and_completes(monkeypatch: pytest.MonkeyPat
         job = _job(task_id)
         assert job["status"] == "done"
         assert job["input_text"] == "Summarize conversion risks from the private KB"
+
+
+def test_refused_lease_claim_does_not_run_or_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_recovery(monkeypatch)
+    monkeypatch.setattr(
+        "proagent_os.harness.background_recovery.claim_background_job",
+        lambda *args, **kwargs: 0,
+    )
+    with TestClient(create_app()) as client:
+        tenant = _create_tenant(client, "Claim Refused Co")
+        headers = _headers(tenant["api_key"])
+        resp = client.post(
+            "/api/v1/tasks",
+            headers=headers,
+            json={
+                "input": "Summarize conversion risks from the private KB",
+                "background": True,
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        task_id = resp.json()["task_id"]
+        time.sleep(0.4)
+        fetched = client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json()["status"] == "queued"
+        job = _job(task_id)
+        assert job["status"] == "queued"
+        assert str(job.get("owner_id") or "") == ""
+        assert _task(task_id)["status"] == "queued"
+
+
+def test_recovery_retries_after_remote_lease_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    with TestClient(create_app()) as client:
+        tenant = _create_tenant(client, "Remote Lease Co")
+        headers = _headers(tenant["api_key"])
+        conversation_id = _insert_conversation(tenant["id"])
+        task_id = _insert_task(tenant["id"], status="queued", conversation_id=conversation_id)
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat()
+        _insert_job(
+            tenant["id"],
+            task_id,
+            conversation_id,
+            status="queued",
+            owner_id="other-host:4242:crashed",
+            lease_expires_at=expires,
+        )
+
+    monkeypatch.setenv("PROAGENT_BG_RECOVERY_LEASE_TTL_S", "1")
+    _enable_recovery(monkeypatch)
+    with TestClient(create_app()) as client:
+        first = client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["status"] == "queued"
+        body = _wait_for_status(
+            client, headers, task_id, {"completed", "failed"}, timeout_s=8.0
+        )
+        assert body["status"] == "completed"
+        assert "task.background_requeued" in _audit_types(task_id)
+
+
+def test_recovery_inserts_user_turn_when_conversation_repeats_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = "Summarize conversion risks from the private KB"
+    with TestClient(create_app()) as client:
+        tenant = _create_tenant(client, "Repeat Prompt Co")
+        headers = _headers(tenant["api_key"])
+        conversation_id = _insert_conversation(tenant["id"])
+        get_db().insert(
+            "messages",
+            {
+                "id": new_id("msg"),
+                "conversation_id": conversation_id,
+                "role": "user",
+                "content": prompt,
+                "meta_json": dumps({}),
+                "created_at": utcnow(),
+            },
+        )
+        task_id = _insert_task(
+            tenant["id"],
+            status="queued",
+            conversation_id=conversation_id,
+            input_text=prompt,
+        )
+        _insert_job(
+            tenant["id"],
+            task_id,
+            conversation_id,
+            status="queued",
+            input_text=prompt,
+        )
+
+    _enable_recovery(monkeypatch)
+    with TestClient(create_app()) as client:
+        body = _wait_for_status(client, headers, task_id, {"completed", "failed"})
+        assert body["status"] == "completed"
+        rows = get_db().fetchall(
+            "SELECT role, content, meta_json FROM messages WHERE conversation_id=? "
+            "ORDER BY created_at ASC",
+            (conversation_id,),
+        )
+        user_rows = [row for row in rows if row["role"] == "user" and row["content"] == prompt]
+        assert len(user_rows) == 2
+        stamped = []
+        for row in user_rows:
+            meta = json.loads(row["meta_json"] or "{}")
+            if str(meta.get("task_id") or "") == task_id:
+                stamped.append(row)
+        assert len(stamped) == 1
 
 
 def test_live_lease_is_not_stolen(monkeypatch: pytest.MonkeyPatch) -> None:

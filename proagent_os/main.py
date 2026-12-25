@@ -41,6 +41,12 @@ async def lifespan(_app: FastAPI):
             logging.getLogger("proagent").exception(
                 "background task recovery failed"
             )
+        try:
+            get_services().background.start_recovery_loop()
+        except Exception:
+            logging.getLogger("proagent").exception(
+                "background task recovery loop failed to start"
+            )
     if settings.scheduler_enabled:
         from proagent_os.proactive.scheduler import start_task_schedule_loop
 

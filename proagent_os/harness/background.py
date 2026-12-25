@@ -111,6 +111,7 @@ class BackgroundTaskRunner:
         self._idle = asyncio.Event()
         self._idle.set()
         self._closed = False
+        self._recovery_loop_task: Optional[asyncio.Task[Any]] = None
         self._owner_id = ""
         try:
             from proagent_os.harness.background_recovery import default_owner_id
@@ -298,6 +299,9 @@ class BackgroundTaskRunner:
         for job_row in jobs:
             tenant_id = str(job_row.get("tenant_id") or "")
             task_id = str(job_row.get("task_id") or "")
+            if task_id in self._jobs:
+                counts["skipped"] += 1
+                continue
             task = load_task_row(tenant_id, task_id)
             if task is None:
                 release_background_job(
@@ -312,9 +316,30 @@ class BackgroundTaskRunner:
                 task, job_row, current_owner_id=self._owner_id
             )
             if decision.action == ACTION_SKIP_LIVE:
-                record_skip(
-                    tenant_id, task_id, action=decision.action, reason=decision.reason
-                )
+                if str(job_row.get("recovery_reason") or "") != decision.reason:
+                    record_skip(
+                        tenant_id,
+                        task_id,
+                        action=decision.action,
+                        reason=decision.reason,
+                    )
+                    try:
+                        get_db().update(
+                            "background_jobs",
+                            {
+                                "recovery_action": decision.action,
+                                "recovery_reason": decision.reason,
+                                "updated_at": utcnow(),
+                            },
+                            "task_id=?",
+                            (task_id,),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "background recovery skip marker failed tenant_id=%s task_id=%s",
+                            tenant_id,
+                            task_id,
+                        )
                 counts["skipped"] += 1
                 continue
             if decision.action in {ACTION_MARK_DONE, ACTION_SKIP_AWAITING, ACTION_SKIP_HITL}:
@@ -383,6 +408,48 @@ class BackgroundTaskRunner:
             )
         return counts
 
+    def start_recovery_loop(self) -> None:
+        """Retry recovery after skipped leases expire. No-op when disabled."""
+        if not self._recovery_on() or self._closed:
+            return
+        if self._recovery_loop_task is not None and not self._recovery_loop_task.done():
+            return
+        try:
+            self._recovery_loop_task = asyncio.create_task(
+                self._recovery_retry_loop(),
+                name="proagent-bg-recovery-loop",
+            )
+        except Exception:
+            logger.exception("background recovery loop start failed")
+
+    async def stop_recovery_loop(self) -> None:
+        task = self._recovery_loop_task
+        self._recovery_loop_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("background recovery loop stop failed")
+
+    async def _recovery_retry_loop(self) -> None:
+        from proagent_os.harness.background_recovery import recovery_lease_ttl_s
+
+        while not self._closed:
+            interval = max(1.0, min(5.0, recovery_lease_ttl_s() / 3.0))
+            await asyncio.sleep(interval)
+            if self._closed or not self._recovery_on():
+                return
+            try:
+                await self.recover_interrupted()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("background recovery retry failed")
+
     async def _enqueue_recovered_job(
         self,
         job_row: Dict[str, Any],
@@ -423,6 +490,7 @@ class BackgroundTaskRunner:
 
     async def shutdown(self, timeout_s: float = 10.0) -> None:
         """Cooperatively cancel in-flight work and drain the runner."""
+        await self.stop_recovery_loop()
         async with self._lock:
             self._closed = True
             jobs = list(self._jobs.values())
@@ -464,6 +532,10 @@ class BackgroundTaskRunner:
     def abort(self) -> None:
         """Best-effort cancel of leftover tasks. Safe from sync test teardown."""
         self._closed = True
+        loop_task = self._recovery_loop_task
+        self._recovery_loop_task = None
+        if loop_task is not None and not loop_task.done():
+            loop_task.cancel()
         for job in list(self._jobs.values()):
             task = job.asyncio_task
             if task is not None and not task.done():
@@ -509,12 +581,21 @@ class BackgroundTaskRunner:
     async def _run_job(self, job: _BackgroundJob) -> None:
         cancel_event = register_active_task(job.tenant_id, job.task_id)
         acquired = False
+        claimed = False
         try:
             await self._acquire_slot(job.tenant_id, job.task_id, cancel_event)
             acquired = True
             job.state = "active"
             raise_if_canceled(job.tenant_id, job.task_id)
-            self._claim_job_if_enabled(job)
+            if self._recovery_on():
+                claimed = self._claim_job_if_enabled(job)
+                if not claimed:
+                    logger.info(
+                        "background lease claim refused tenant_id=%s task_id=%s",
+                        job.tenant_id,
+                        job.task_id,
+                    )
+                    return
             await self.orchestrator.run_task(
                 job.tenant_id,
                 job.input_text,
@@ -554,15 +635,16 @@ class BackgroundTaskRunner:
             self._ensure_failed(job, exc)
         finally:
             self._stop_heartbeat(job)
-            self._release_job_if_enabled(job)
+            if claimed:
+                self._release_job_if_enabled(job)
             if acquired:
                 self._semaphore.release()
             unregister_active_task(job.tenant_id, job.task_id)
             self._drop_job(job.task_id)
 
-    def _claim_job_if_enabled(self, job: _BackgroundJob) -> None:
+    def _claim_job_if_enabled(self, job: _BackgroundJob) -> bool:
         if not self._recovery_on():
-            return
+            return True
         from proagent_os.harness.background_recovery import (
             claim_background_job,
             recovery_lease_ttl_s,
@@ -572,7 +654,7 @@ class BackgroundTaskRunner:
         fence = claim_background_job(job.task_id, self._owner_id)
         job.fence_token = int(fence or 0)
         if job.fence_token <= 0:
-            return
+            return False
 
         async def _beat() -> None:
             interval = max(0.5, recovery_lease_ttl_s() / 3.0)
@@ -597,6 +679,7 @@ class BackgroundTaskRunner:
                 job.tenant_id,
                 job.task_id,
             )
+        return True
 
     def _stop_heartbeat(self, job: _BackgroundJob) -> None:
         heartbeat = job.heartbeat_task
@@ -626,7 +709,12 @@ class BackgroundTaskRunner:
         else:
             job_status = JOB_DONE
         try:
-            release_background_job(job.task_id, status=job_status)
+            release_background_job(
+                job.task_id,
+                status=job_status,
+                owner_id=self._owner_id,
+                fence_token=job.fence_token,
+            )
         except Exception:
             logger.exception(
                 "background job release failed tenant_id=%s task_id=%s",
