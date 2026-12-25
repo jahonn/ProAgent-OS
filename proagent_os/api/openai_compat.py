@@ -272,7 +272,12 @@ def _sanitize_session_candidate(raw: Any) -> str:
     return normalize_session_id(cleaned)
 
 
-def _resolve_session_id(request: Request, body: Mapping[str, Any]) -> str:
+def _caller_session_id(request: Request, body: Mapping[str, Any]) -> str:
+    """Return the caller-supplied session identity, or ``''`` when omitted.
+
+    Generated fallback ids stay out of this value so Idempotency-Key retries
+    hash a stable payload.
+    """
     header = str(request.headers.get("X-ProAgent-Session-Id") or "").strip()
     if header:
         normalized = normalize_session_id(header)
@@ -290,6 +295,13 @@ def _resolve_session_id(request: Request, body: Mapping[str, Any]) -> str:
         sanitized = _sanitize_session_candidate(user)
         if sanitized:
             return sanitized
+    return ""
+
+
+def _resolve_session_id(request: Request, body: Mapping[str, Any]) -> str:
+    supplied = _caller_session_id(request, body)
+    if supplied:
+        return supplied
     return f"sess_{uuid.uuid4().hex}"
 
 
@@ -621,7 +633,8 @@ async def chat_completions(request: Request) -> Any:
     stream = bool(body.get("stream"))
     stream_options = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
     include_usage = bool(stream_options.get("include_usage"))
-    session_id = _resolve_session_id(request, body)
+    caller_session_id = _caller_session_id(request, body)
+    session_id = caller_session_id or f"sess_{uuid.uuid4().hex}"
     conversation_id = _conversation_id_for_session(tenant_id, session_id)
     bypass_cache = _wants_bypass_cache(request, body)
     output_schema, output_schema_name = _output_schema_from_body(body)
@@ -637,7 +650,7 @@ async def chat_completions(request: Request) -> Any:
             {
                 "model": model,
                 "messages": messages,
-                "session_id": session_id,
+                "session_id": caller_session_id,
                 "stream": stream,
                 "bypass_cache": bypass_cache,
                 "output_schema": output_schema,

@@ -437,6 +437,20 @@ def test_validation_errors_use_openai_envelope(monkeypatch: pytest.MonkeyPatch):
         _assert_openai_error(bad_json, 400)
 
 
+def test_idempotency_retry_without_session_replays(monkeypatch: pytest.MonkeyPatch):
+    _enable(monkeypatch)
+    with _client() as client:
+        tenant = _create_tenant(client, "Idem OpenAI Co")
+        headers = {**_auth(tenant["api_key"]), "Idempotency-Key": "chat-retry-1"}
+        first = client.post("/v1/chat/completions", headers=headers, json=_chat_body())
+        assert first.status_code == 200, first.text
+        second = client.post("/v1/chat/completions", headers=headers, json=_chat_body())
+        assert second.status_code == 200, second.text
+        assert second.headers.get("X-Idempotency-Replayed") == "true"
+        assert second.json()["id"] == first.json()["id"]
+        assert second.headers["X-ProAgent-Task-Id"] == first.headers["X-ProAgent-Task-Id"]
+
+
 def test_dlp_block_uses_openai_envelope(monkeypatch: pytest.MonkeyPatch):
     _enable(monkeypatch)
     with _client() as client:
