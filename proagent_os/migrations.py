@@ -508,6 +508,35 @@ def _migration_0016_tenant_webhooks(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_WEBHOOKS_SQL)
 
 
+# Stripe-style request deduplication for POST /api/v1/tasks. A row is claimed
+# as ``in_progress`` before the orchestrator runs and updated to ``completed``
+# with the public JSON response. ``request_hash`` is the SHA-256 of the
+# canonical normalized create payload. ``expires_at`` is ISO-8601 UTC.
+# Expired rows are deleted opportunistically on the next claim for that key.
+_TASK_IDEMPOTENCY_SQL = """
+CREATE TABLE IF NOT EXISTS task_idempotency_keys (
+    tenant_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('in_progress', 'completed')),
+    task_id TEXT NOT NULL DEFAULT '',
+    http_status INTEGER NOT NULL DEFAULT 200,
+    response_json TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_idempotency_keys_expires_at
+    ON task_idempotency_keys(expires_at);
+"""
+
+
+def _migration_0017_task_idempotency(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TASK_IDEMPOTENCY_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -525,6 +554,7 @@ MIGRATIONS: List[Migration] = [
     Migration(14, "0014_session_tool_grants", _migration_0014_session_tool_grants),
     Migration(15, "0015_task_structured_output", _migration_0015_task_structured_output),
     Migration(16, "0016_tenant_webhooks", _migration_0016_tenant_webhooks),
+    Migration(17, "0017_task_idempotency", _migration_0017_task_idempotency),
 ]
 
 

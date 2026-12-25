@@ -333,3 +333,30 @@ attempts at
 `GET /api/v1/tenants/{id}/webhooks/{webhook_id}/deliveries`.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 8. Retry-safe task create (`Idempotency-Key`)
+
+Send a stable `Idempotency-Key` when creating a task. A retry with the
+same key and the same body returns the original JSON and does not start
+a second run. The same key with a different `input` or `output_schema`
+returns HTTP 409. A still-running first attempt also returns 409.
+Omitting the header keeps the historical non-deduplicated create.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_IDEMPOTENCY_TTL_S=86400
+
+curl -s -D - -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: acme-create-2026-001" \
+  -d '{"input":"Summarize conversion risks from the private KB"}'
+```
+
+The first response includes `X-Idempotency-Replayed: false`. Repeat the
+same curl: the body matches, `task_id` is unchanged, and
+`X-Idempotency-Replayed` is `true`. Keys are 1..255 printable ASCII
+characters after trimming. TTL defaults to 24 hours and is clamped to
+`[60, 604800]`.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).

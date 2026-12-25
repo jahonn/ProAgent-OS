@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from typing import Any, Optional
+
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from proagent_os.auth import TenantDep, enforce
 from proagent_os.config import get_settings
@@ -23,6 +25,16 @@ from proagent_os.harness.audit import (
     list_task_audit_events,
     record_principal_audit_event,
     resolve_audit_actor,
+)
+from proagent_os.harness.idempotency import (
+    IdempotencyConflict,
+    IdempotencyKeyError,
+    claim_idempotency_key,
+    complete_idempotency_key,
+    hash_create_request,
+    public_idempotent_payload,
+    release_idempotency_key,
+    validate_idempotency_key,
 )
 from proagent_os.harness.hitl import (
     APPROVAL_SCOPE_SESSION,
@@ -171,21 +183,86 @@ def _normalized_output_schema(body: TaskCreate) -> tuple[dict | None, str | None
     return schema, name
 
 
+def _idempotency_headers(key: str, *, replayed: bool) -> dict[str, str]:
+    return {
+        "Idempotency-Key": key,
+        "X-Idempotency-Replayed": "true" if replayed else "false",
+    }
+
+
 @router.post("")
-async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
+async def create_task(
+    body: TaskCreate,
+    tenant: TenantDep,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Any:
     _require_task_writer(tenant)
     svc = get_services()
     session_id = _normalized_create_session_id(body)
     output_schema, output_schema_name = _normalized_output_schema(body)
-    result = await svc.orchestrator.run_task(
-        tenant["id"],
-        body.input,
+    stored_session_id = session_id or None
+    # Header omitted: historical path, zero extra idempotency DB I/O.
+    if idempotency_key is None:
+        return await svc.orchestrator.run_task(
+            tenant["id"],
+            body.input,
+            conversation_id=body.conversation_id,
+            session_id=stored_session_id,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+        )
+
+    try:
+        key = validate_idempotency_key(idempotency_key)
+    except IdempotencyKeyError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    tenant_id = str(tenant["id"])
+    request_hash = hash_create_request(
+        input_text=body.input,
         conversation_id=body.conversation_id,
-        session_id=session_id or None,
+        session_id=stored_session_id,
         output_schema=output_schema,
         output_schema_name=output_schema_name,
     )
-    return result
+    try:
+        claim = claim_idempotency_key(tenant_id, key, request_hash)
+    except IdempotencyConflict as exc:
+        raise HTTPException(409, exc.detail) from None
+
+    if claim.replayed:
+        return JSONResponse(
+            content=claim.response or {},
+            status_code=claim.http_status,
+            headers=_idempotency_headers(key, replayed=True),
+        )
+
+    try:
+        result = await svc.orchestrator.run_task(
+            tenant_id,
+            body.input,
+            conversation_id=body.conversation_id,
+            session_id=stored_session_id,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+        )
+    except Exception:
+        release_idempotency_key(tenant_id, key)
+        raise
+
+    public = public_idempotent_payload(result)
+    complete_idempotency_key(
+        tenant_id,
+        key,
+        task_id=str(public.get("task_id") or result.get("task_id") or ""),
+        response=public,
+        http_status=200,
+    )
+    return JSONResponse(
+        content=public,
+        status_code=200,
+        headers=_idempotency_headers(key, replayed=False),
+    )
 
 
 @router.post("/stream")
