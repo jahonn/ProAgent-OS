@@ -91,6 +91,8 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_REPLAN_JUDGE", "heuristic")
     monkeypatch.setenv("PROAGENT_RUN_MAX_TOKENS", "0")
     monkeypatch.setenv("PROAGENT_RUN_MAX_COST_USD", "0")
+    # Parallel DAG waves stay off unless a dedicated test opts in.
+    monkeypatch.setenv("PROAGENT_DAG_MAX_CONCURRENCY", "1")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.

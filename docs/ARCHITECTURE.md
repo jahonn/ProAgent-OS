@@ -465,8 +465,10 @@ flowchart LR
 | Trace | `LoopPhase.REPLAN` decision event + planner output (`replan: true`). LLM path records `judge` (`llm` or `heuristic_fallback`) and `reason` |
 | Budgets | `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` default `0` (unlimited). A positive cap stops extra specialist tool rounds and outer replans, writes `LoopPhase.BUDGET` with `status=budget_exceeded`, and still aggregates the best partial answer |
 | DAG order | Optional step `id` and `depends_on`. `order_plan_steps` runs a deterministic topological sort (original index ties). Cycles, duplicate ids, or unknown deps fall back to sequential order |
+| DAG waves | `group_plan_waves` splits a valid DAG into Kahn levels. Wave 0 is every step with no unsatisfied deps; wave k is every step whose deps all landed earlier. Independent steps in a wave keep original plan index order. Flat plans without `depends_on`, and invalid DAGs, stay sequential single-step waves |
+| Parallel waves | `PROAGENT_DAG_MAX_CONCURRENCY` default **1** (sequential, zero extra tasks). A value `> 1` runs ready non-reused steps in a multi-step wave concurrently via `asyncio.gather`, bounded by `asyncio.Semaphore`. Sibling steps see a read-only snapshot of upstream `completed_steps`. After the wave, outputs and trace rows merge in deterministic wave order. Reused replan siblings inject cached results without taking a semaphore slot or calling a specialist. If the run budget is already exhausted before a wave, the harness writes `LoopPhase.BUDGET` and stops further specialist work. A HITL pause waits for sibling tasks to settle, keeps completed siblings on the checkpoint, and resume skips those finished steps |
 | Reuse | On replan, unchanged succeeded steps are skipped (`reused: true` on the specialist trace). Named steps match by `id`; unnamed steps match by normalized `(agent, goal)`. Dependents re-run if any upstream step is new, edited, failed, or re-executed. Reused steps spend no extra `RunBudget` tokens or cost |
-| Scope | Whole-plan re-call, then DAG-ordered execution with selective reuse of succeeded steps |
+| Scope | Whole-plan re-call, then DAG-ordered execution with selective reuse of succeeded steps. Parallel specialist execution of independent DAG nodes is opt-in |
 
 Code: `proagent_os/harness/replan.py`, `proagent_os/harness/budget.py`,
 `proagent_os/harness/dag.py`, hooks in `orchestrator.py`. HITL pause still
@@ -482,6 +484,9 @@ steps and writes a specialist trace row with `reused: true`, `step_id`, and
 original sequential order; on replan, unchanged succeeded steps can be
 skipped while newly added or edited steps run. Replay bundles keep
 `schema_version: "1.0"` and copy `reused` / `step_id` / `replan_round`.
+When a valid DAG wave runs with `parallel_wave_size > 1`, specialist
+trace rows also carry `wave_index` and `parallel_wave_size`; replay
+copies those fields and still keeps `schema_version: "1.0"`.
 
 ## Tool schema hardening
 
@@ -633,7 +638,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
-| Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps | Parallel specialist execution of independent DAG nodes |
+| Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
@@ -644,7 +649,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
-- `proagent_os/harness/dag.py` — DAG step ordering, fingerprints, and selective replan reuse
+- `proagent_os/harness/dag.py` — DAG step ordering, wave decomposition, fingerprints, and selective replan reuse
 - `proagent_os/harness/budget.py` — per-run token and cost budget helper
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
