@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Literal
+from typing import Any, List, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     agents_config: str = "./config/agents.yaml"
     fixtures_dir: str = "./fixtures"
     max_tool_rounds: int = 8  # specialist tool-calling loop limit
+    # Opt-in specialist-loop context compaction. 0 (default) disables the pass
+    # so mock demos and CI keep the full in-memory tool history. A positive
+    # character budget prunes old bulky tool results and, if still over budget,
+    # folds older atomic tool-call groups. See docs/ARCHITECTURE.md.
+    context_compact_max_chars: int = 0
+    context_compact_keep_recent_groups: int = 4
+    context_compact_max_tool_result_chars: int = 2000
+    context_compact_preview_chars: int = 240
     # Validate tool arguments against each tool's JSON schema before run
     # (OpenAI FunctionTool / Anthropic tool_use style). On failure the tool
     # does not execute; the specialist sees a structured observation.
@@ -199,6 +207,46 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
+    @field_validator("context_compact_max_chars", mode="before")
+    @classmethod
+    def _coerce_context_compact_max_chars(cls, value: object) -> object:
+        # Invalid / negative / empty → disabled (0). Keep startup alive.
+        if value is None or value == "":
+            return 0
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 0
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 0
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
+
+    @field_validator("context_compact_keep_recent_groups", mode="before")
+    @classmethod
+    def _coerce_context_compact_keep_recent_groups(cls, value: object) -> object:
+        return _coerce_positive_int(value, default=4)
+
+    @field_validator("context_compact_max_tool_result_chars", mode="before")
+    @classmethod
+    def _coerce_context_compact_max_tool_result_chars(cls, value: object) -> object:
+        return _coerce_positive_int(value, default=2000)
+
+    @field_validator("context_compact_preview_chars", mode="before")
+    @classmethod
+    def _coerce_context_compact_preview_chars(cls, value: object) -> object:
+        return _coerce_positive_int(value, default=240)
+
     @field_validator("tool_timeout_s", mode="before")
     @classmethod
     def _coerce_tool_timeout_s(cls, value: object) -> object:
@@ -226,6 +274,30 @@ class Settings(BaseSettings):
         p = Path(self.db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
+
+
+def _coerce_positive_int(value: object, *, default: int) -> int:
+    """Parse a positive int env value; invalid / empty → default; < 1 → 1."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            value = int(text)
+        except ValueError:
+            try:
+                value = int(float(text))
+            except ValueError:
+                return default
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 1 else 1
 
 
 @lru_cache

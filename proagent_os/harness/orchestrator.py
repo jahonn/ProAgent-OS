@@ -20,6 +20,11 @@ from proagent_os.harness.hitl import (
     checkpoint_is_resumable,
     parse_gated_tool_call,
 )
+from proagent_os.harness.context_compaction import (
+    compact_llm_messages,
+    log_compaction_stats,
+    policy_from_settings,
+)
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
 from proagent_os.harness.registry import AgentRegistry
@@ -1431,7 +1436,10 @@ class Orchestrator:
 
         answer = ""
         for round_i in range(self.max_tool_rounds):
-            resp = await self.llm.chat(messages, tools=schemas or None, tool_choice="auto" if schemas else None)
+            wire = self._compact_specialist_messages(
+                messages, trace, agent_id=agent_id, round_i=round_i
+            )
+            resp = await self.llm.chat(wire, tools=schemas or None, tool_choice="auto" if schemas else None)
             tool_calls = list(resp.tool_calls or [])
             legacy_answer: Optional[str] = None
 
@@ -1584,9 +1592,17 @@ class Orchestrator:
                 )
         else:
             # Max rounds exhausted — ask once more without tools for a final answer
+            final_messages = messages + [
+                LLMMessage(role="user", content="Max tool rounds reached. Provide your final answer now.")
+            ]
+            wire = self._compact_specialist_messages(
+                final_messages,
+                trace,
+                agent_id=agent_id,
+                round_i=self.max_tool_rounds,
+            )
             resp = await self.llm.chat(
-                messages
-                + [LLMMessage(role="user", content="Max tool rounds reached. Provide your final answer now.")],
+                wire,
                 tools=None,
                 tool_choice=None,
             )
@@ -1613,6 +1629,42 @@ class Orchestrator:
                 "no textual final answer."
             )
         return answer
+
+    def _compact_specialist_messages(
+        self,
+        messages: List[LLMMessage],
+        trace: List[Dict[str, Any]],
+        *,
+        agent_id: str,
+        round_i: int,
+    ) -> List[LLMMessage]:
+        """Return the LLM window for this specialist turn.
+
+        The in-memory ``messages`` list stays complete so later rounds can
+        append tool results. Compaction is a pure view: default
+        ``PROAGENT_CONTEXT_COMPACT_MAX_CHARS=0`` is a no-op.
+        """
+        policy = policy_from_settings(get_settings())
+        if not policy.enabled:
+            return messages
+        compacted, stats = compact_llm_messages(messages, policy)
+        if stats.compacted:
+            log_compaction_stats(stats, agent=agent_id, round_i=round_i)
+            trace.append(
+                event(
+                    LoopPhase.COMPACTION,
+                    kind="context",
+                    agent=agent_id,
+                    round=round_i,
+                    compacted=True,
+                    pruned_tool_results=stats.pruned_tool_results,
+                    compacted_groups=stats.compacted_groups,
+                    chars_before=stats.chars_before,
+                    chars_after=stats.chars_after,
+                    chars_saved=stats.chars_saved,
+                )
+            )
+        return compacted
 
     async def _aggregate(
         self,
