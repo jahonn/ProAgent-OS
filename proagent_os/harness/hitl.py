@@ -21,7 +21,9 @@ validated arguments). Approve may re-invoke that tool through ``ToolRegistry``
 only — never by interpreting free text as a URL or shell command.
 
 ``hitl_checkpoint_json`` is orchestrator resume state (plan, completed steps,
-pause locus, argument snapshot). Also opaque — never URL/shell.
+pause locus, argument snapshot, and the specialist message window at pause).
+Also opaque — never URL/shell. Older checkpoints without
+``specialist_messages`` still resume through the seed-observation path.
 
 **Resume:** when ``PROAGENT_HITL_RESUME_CONTINUE`` is true (default) and a
 checkpoint exists, approve re-opens the task to ``running``. If
@@ -132,9 +134,18 @@ _MAX_APPROVED_TOOLS = 64
 
 _MAX_REASON_LEN = 2000
 _MAX_PAYLOAD_CHARS = 16_000
-_MAX_CHECKPOINT_CHARS = 48_000
+# Raised so a bounded specialist window can sit beside the existing checkpoint
+# fields. Oversized windows are compacted first; the whole row is not dropped.
+_MAX_CHECKPOINT_CHARS = 96_000
 _MAX_OBSERVATION_CHARS = 8_000
 _MAX_RECEIPT_ERROR_CHARS = 500
+
+# Bound the specialist ReAct window stored on ``hitl_checkpoint_json``.
+SPECIALIST_MESSAGES_MAX_COUNT = 48
+SPECIALIST_MESSAGE_CONTENT_MAX_CHARS = 4_000
+SPECIALIST_MESSAGES_MAX_TOTAL_CHARS = 32_000
+SPECIALIST_TOOL_CALL_ARGS_MAX_CHARS = 2_000
+_SPECIALIST_MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
 # hitl_execute_receipts.status. ``started`` is claimed before invoke.
 # ``succeeded`` / ``failed`` mean the outcome was stored. Do not add a status
@@ -440,6 +451,306 @@ def public_hitl_action_preview(
     return normalize_action_preview(stored, default_source=str(stored.get("source") or "schema"))
 
 
+def _clip_text(text: str, *, limit: int) -> str:
+    if len(text) > limit:
+        return text[: max(0, limit - 3)] + "..."
+    return text
+
+
+def _clip_jsonish(value: Any, *, limit: int) -> Any:
+    """Keep JSON-serializable data; clip oversized strings."""
+    if isinstance(value, str):
+        return _clip_text(value, limit=limit)
+    if isinstance(value, dict):
+        clipped: Dict[str, Any] = {}
+        for key, item in value.items():
+            clipped[str(key)] = _clip_jsonish(item, limit=limit)
+        return clipped
+    if isinstance(value, list):
+        return [_clip_jsonish(item, limit=limit) for item in value[:64]]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _clip_text(str(value), limit=limit)
+
+
+def _serialize_tool_call(raw: Any, *, index: int = 0) -> Optional[Dict[str, Any]]:
+    """Normalize one tool call to ``{id, name, arguments}``."""
+    if raw is None:
+        return None
+    call_id = ""
+    name = ""
+    arguments: Any = {}
+    if isinstance(raw, dict):
+        call_id = str(raw.get("id") or "")
+        fn = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+        name = str((fn.get("name") if fn else None) or raw.get("name") or "")
+        if fn and "arguments" in fn:
+            arguments = fn.get("arguments")
+        elif "arguments" in raw:
+            arguments = raw.get("arguments")
+    else:
+        call_id = str(getattr(raw, "id", "") or "")
+        name = str(getattr(raw, "name", "") or "")
+        arguments = getattr(raw, "arguments", {})
+        raw_arguments = getattr(raw, "raw_arguments", "") or ""
+        if (not isinstance(arguments, dict) or not arguments) and raw_arguments:
+            arguments = raw_arguments
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments) if arguments.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"_raw": arguments}
+        arguments = parsed if isinstance(parsed, dict) else {"value": parsed}
+    if not isinstance(arguments, dict):
+        arguments = {"value": arguments}
+    arguments = _clip_jsonish(arguments, limit=SPECIALIST_TOOL_CALL_ARGS_MAX_CHARS)
+    if not isinstance(arguments, dict):
+        arguments = {}
+    encoded_args = json.dumps(arguments, ensure_ascii=False, default=str)
+    if len(encoded_args) > SPECIALIST_TOOL_CALL_ARGS_MAX_CHARS:
+        arguments = {
+            "_truncated": True,
+            "preview": encoded_args[: SPECIALIST_TOOL_CALL_ARGS_MAX_CHARS - 32] + "...",
+        }
+    if not call_id:
+        call_id = f"call_{index}"
+    return {"id": call_id[:128], "name": name[:64], "arguments": arguments}
+
+
+def serialize_specialist_message(raw: Any) -> Optional[Dict[str, Any]]:
+    """Copy one specialist message into a bounded JSON dict.
+
+    Preserves ``role``, ``content``, ``name``, ``tool_call_id``, and
+    ``tool_calls`` (``id`` / ``name`` / ``arguments``). Unknown roles are dropped.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        role = str(raw.get("role") or "")
+        content = raw.get("content")
+        name = raw.get("name")
+        tool_call_id = raw.get("tool_call_id")
+        tool_calls = raw.get("tool_calls")
+    else:
+        role = str(getattr(raw, "role", "") or "")
+        content = getattr(raw, "content", None)
+        name = getattr(raw, "name", None)
+        tool_call_id = getattr(raw, "tool_call_id", None)
+        tool_calls = getattr(raw, "tool_calls", None)
+    if role not in _SPECIALIST_MESSAGE_ROLES:
+        return None
+    row: Dict[str, Any] = {"role": role}
+    if content is None:
+        row["content"] = None
+    else:
+        row["content"] = _clip_text(str(content), limit=SPECIALIST_MESSAGE_CONTENT_MAX_CHARS)
+    if isinstance(name, str) and name:
+        row["name"] = name[:64]
+    if isinstance(tool_call_id, str) and tool_call_id:
+        row["tool_call_id"] = tool_call_id[:128]
+    if isinstance(tool_calls, list) and tool_calls:
+        serialized_calls: List[Dict[str, Any]] = []
+        for index, call in enumerate(tool_calls):
+            item = _serialize_tool_call(call, index=index)
+            if item is not None:
+                serialized_calls.append(item)
+        if serialized_calls:
+            row["tool_calls"] = serialized_calls
+    return row
+
+
+def _message_window_chars(messages: List[Dict[str, Any]]) -> int:
+    try:
+        return len(json.dumps(messages, ensure_ascii=False, default=str))
+    except TypeError:
+        return SPECIALIST_MESSAGES_MAX_TOTAL_CHARS + 1
+
+
+def _assistant_call_ids(message: Dict[str, Any]) -> List[str]:
+    ids: List[str] = []
+    for call in message.get("tool_calls") or []:
+        if isinstance(call, dict) and call.get("id"):
+            ids.append(str(call["id"]))
+    return ids
+
+
+def _group_specialist_messages(
+    messages: List[Dict[str, Any]],
+) -> List[List[Dict[str, Any]]]:
+    """Keep assistant tool-call turns with their following tool observations."""
+    groups: List[List[Dict[str, Any]]] = []
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        call_ids = _assistant_call_ids(message) if message.get("role") == "assistant" else []
+        if call_ids:
+            group = [message]
+            index += 1
+            pending = set(call_ids)
+            while index < total and messages[index].get("role") == "tool":
+                tool_id = str(messages[index].get("tool_call_id") or "")
+                group.append(messages[index])
+                if tool_id in pending:
+                    pending.discard(tool_id)
+                index += 1
+                if not pending:
+                    break
+            groups.append(group)
+            continue
+        groups.append([message])
+        index += 1
+    return groups
+
+
+def _flatten_groups(groups: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for group in groups:
+        out.extend(group)
+    return out
+
+
+def _compact_specialist_window(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Prune bulky observations and fold older groups without splitting pairs."""
+    from proagent_os.harness.context_compaction import (
+        ContextCompactionPolicy,
+        compact_messages,
+        dicts_to_llm_messages,
+    )
+
+    wire = []
+    for row in messages:
+        item = dict(row)
+        calls = item.get("tool_calls")
+        if isinstance(calls, list):
+            openai_calls = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                openai_calls.append(
+                    {
+                        "id": call.get("id") or "",
+                        "type": "function",
+                        "function": {
+                            "name": call.get("name") or "",
+                            "arguments": json.dumps(args, ensure_ascii=False, default=str),
+                        },
+                    }
+                )
+            item["tool_calls"] = openai_calls
+        wire.append(item)
+    policy = ContextCompactionPolicy(
+        max_context_chars=SPECIALIST_MESSAGES_MAX_TOTAL_CHARS,
+        keep_recent_groups=4,
+        max_tool_result_chars=SPECIALIST_MESSAGE_CONTENT_MAX_CHARS,
+        preview_chars=240,
+        enabled_override=True,
+    )
+    compacted, _stats = compact_messages(wire, policy)
+    restored = []
+    for message in dicts_to_llm_messages(compacted):
+        serialized = serialize_specialist_message(message)
+        if serialized is not None:
+            restored.append(serialized)
+    return restored or messages
+
+
+def bound_specialist_messages(raw: Any) -> List[Dict[str, Any]]:
+    """Return a bounded specialist window that keeps ``tool_call_id`` pairing.
+
+    Caps message count and per-message content. When the window is still too
+    large, reuse boundary-aware compaction so assistant tool-call turns stay
+    with their tool observations. The trailing pause turn may still have
+    unpaired ``tool_calls``; resume injects those observations.
+    """
+    if not isinstance(raw, list):
+        return []
+    messages: List[Dict[str, Any]] = []
+    for item in raw:
+        serialized = serialize_specialist_message(item)
+        if serialized is not None:
+            messages.append(serialized)
+    if not messages:
+        return []
+    if (
+        len(messages) > SPECIALIST_MESSAGES_MAX_COUNT
+        or _message_window_chars(messages) > SPECIALIST_MESSAGES_MAX_TOTAL_CHARS
+    ):
+        messages = _compact_specialist_window(messages)
+    if len(messages) > SPECIALIST_MESSAGES_MAX_COUNT:
+        groups = _group_specialist_messages(messages)
+        prefix: List[List[Dict[str, Any]]] = []
+        rest = list(groups)
+        if rest and rest[0] and rest[0][0].get("role") == "system":
+            prefix.append(rest.pop(0))
+        if rest and rest[0] and rest[0][0].get("role") == "user":
+            prefix.append(rest.pop(0))
+        kept_tail: List[List[Dict[str, Any]]] = []
+        budget = SPECIALIST_MESSAGES_MAX_COUNT - sum(len(group) for group in prefix)
+        while rest and budget > 0:
+            group = rest.pop()
+            if len(group) > budget and kept_tail:
+                break
+            kept_tail.append(group)
+            budget -= len(group)
+        kept_tail.reverse()
+        messages = _flatten_groups(prefix + kept_tail)
+        if len(messages) > SPECIALIST_MESSAGES_MAX_COUNT:
+            messages = messages[-SPECIALIST_MESSAGES_MAX_COUNT:]
+    if _message_window_chars(messages) > SPECIALIST_MESSAGES_MAX_TOTAL_CHARS:
+        messages = _compact_specialist_window(messages)
+    return messages
+
+
+def serialize_specialist_messages(raw: Any) -> List[Dict[str, Any]]:
+    """Serialize and bound a live specialist ``LLMMessage`` window."""
+    return bound_specialist_messages(raw if isinstance(raw, list) else [])
+
+
+def deserialize_specialist_messages(raw: Any) -> List[Any]:
+    """Rebuild ``LLMMessage`` objects from a stored specialist window."""
+    from proagent_os.llm.base import LLMMessage, ToolCall, parse_tool_arguments
+
+    bounded = bound_specialist_messages(raw)
+    out: List[Any] = []
+    for row in bounded:
+        tool_calls = None
+        raw_calls = row.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            tool_calls = []
+            for index, call in enumerate(raw_calls):
+                if not isinstance(call, dict):
+                    continue
+                args, raw_args = parse_tool_arguments(call.get("arguments"))
+                tool_calls.append(
+                    ToolCall(
+                        id=str(call.get("id") or f"call_{index}"),
+                        name=str(call.get("name") or ""),
+                        arguments=args,
+                        raw_arguments=raw_args,
+                    )
+                )
+        content = row.get("content")
+        out.append(
+            LLMMessage(
+                role=str(row.get("role") or "user"),
+                content=None if content is None else str(content),
+                tool_calls=tool_calls,
+                tool_call_id=str(row["tool_call_id"]) if row.get("tool_call_id") else None,
+                name=str(row["name"]) if row.get("name") else None,
+            )
+        )
+    return out
+
+
+def specialist_messages_from_checkpoint(checkpoint: Any) -> List[Dict[str, Any]]:
+    """Read a bounded ``specialist_messages`` window from a checkpoint."""
+    if not isinstance(checkpoint, dict):
+        return []
+    return bound_specialist_messages(checkpoint.get("specialist_messages"))
+
+
 def sanitize_checkpoint(raw: Any) -> Dict[str, Any]:
     """Validate / clip orchestrator checkpoint JSON. Never interpret as code."""
     if raw is None:
@@ -450,10 +761,34 @@ def sanitize_checkpoint(raw: Any) -> Dict[str, Any]:
         encoded = json.dumps(raw, ensure_ascii=False, default=str)
     except TypeError:
         return {}
-    if len(encoded) > _MAX_CHECKPOINT_CHARS:
-        return {"v": CHECKPOINT_VERSION, "_truncated": True}
     parsed = json.loads(encoded)
-    return parsed if isinstance(parsed, dict) else {}
+    if not isinstance(parsed, dict):
+        return {}
+    if "specialist_messages" in parsed:
+        bounded = bound_specialist_messages(parsed.get("specialist_messages"))
+        if bounded:
+            parsed["specialist_messages"] = bounded
+        else:
+            parsed.pop("specialist_messages", None)
+        try:
+            encoded = json.dumps(parsed, ensure_ascii=False, default=str)
+        except TypeError:
+            parsed.pop("specialist_messages", None)
+            try:
+                encoded = json.dumps(parsed, ensure_ascii=False, default=str)
+            except TypeError:
+                return {}
+    if len(encoded) > _MAX_CHECKPOINT_CHARS:
+        # Prefer dropping the optional window over destroying resume state.
+        if "specialist_messages" in parsed:
+            parsed.pop("specialist_messages", None)
+            try:
+                encoded = json.dumps(parsed, ensure_ascii=False, default=str)
+            except TypeError:
+                return {"v": CHECKPOINT_VERSION, "_truncated": True}
+        if len(encoded) > _MAX_CHECKPOINT_CHARS:
+            return {"v": CHECKPOINT_VERSION, "_truncated": True}
+    return parsed
 
 
 def normalize_approval_scope(raw: Any) -> str:
@@ -1360,6 +1695,7 @@ class RunPaused(Exception):
         tool_call_id: str = "",
         step_index: int = 0,
         step_goal: str = "",
+        specialist_messages: Optional[List[Any]] = None,
     ) -> None:
         self.reason = reason
         self.pending_action = pending_action
@@ -1368,4 +1704,5 @@ class RunPaused(Exception):
         self.tool_call_id = tool_call_id
         self.step_index = step_index
         self.step_goal = step_goal
+        self.specialist_messages = list(specialist_messages or [])
         super().__init__(reason)

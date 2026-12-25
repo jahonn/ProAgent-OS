@@ -149,6 +149,14 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _checkpoint_specialist_messages(checkpoint: Dict[str, Any]) -> Optional[List[Any]]:
+    """Return stored specialist window, or ``None`` when the checkpoint has none."""
+    raw = checkpoint.get("specialist_messages")
+    if not isinstance(raw, list):
+        return None
+    return list(raw)
+
+
 def _as_list(value: Any) -> List[Any]:
     return value if isinstance(value, list) else []
 
@@ -506,6 +514,7 @@ def build_replay_bundle(
             "action_preview": public_hitl_action_preview(
                 pending, status=str(task.get("status") or "")
             ),
+            "specialist_messages": _checkpoint_specialist_messages(checkpoint),
         },
         "summary": {
             "event_count": len(timeline),
