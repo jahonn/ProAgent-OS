@@ -60,6 +60,39 @@ class TenantScopedKeyRotate(BaseModel):
     scopes: Optional[List[str]] = None
 
 
+class DlpCustomRule(BaseModel):
+    """One tenant custom DLP regex rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    pattern: str
+    replacement: Optional[str] = None
+
+
+class DlpPolicyUpdate(BaseModel):
+    """PUT body for ``/api/v1/dlp/policy``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Optional[bool] = None
+    mode: Optional[str] = None
+    detectors: Optional[List[str]] = None
+    custom_rules: Optional[List[DlpCustomRule]] = None
+    scopes: Optional[List[str]] = None
+
+
+class DlpTestRequest(BaseModel):
+    """POST body for ``/api/v1/dlp/test``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    mode: Optional[str] = None
+    detectors: Optional[List[str]] = None
+    custom_rules: Optional[List[DlpCustomRule]] = None
+
+
 class PromptVersionCreate(BaseModel):
     """POST body for ``/api/v1/prompts/{name}/versions``."""
 

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -80,8 +80,14 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # /api/v1 includes tenant prompt registry routes from proagent_os.api.prompts.
+    # /api/v1 includes tenant prompt registry and DLP policy routes.
     app.include_router(api_router)
+
+    from proagent_os.harness.dlp import DlpBlockedError
+
+    @app.exception_handler(DlpBlockedError)
+    async def _dlp_blocked_handler(_request: Request, exc: DlpBlockedError) -> JSONResponse:
+        return JSONResponse(status_code=400, content=exc.public_detail())
     # Last added middleware runs first. Tracing wraps the rate limit so a 429
     # is still a span when OpenTelemetry is enabled. Disabled, this is a no-op
     # and does not import opentelemetry.

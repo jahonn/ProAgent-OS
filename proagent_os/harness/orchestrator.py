@@ -18,6 +18,15 @@ from proagent_os.harness.audit import (
     EVENT_TASK_PAUSED,
     record_audit_event,
 )
+from proagent_os.harness.dlp import (
+    DlpBlockedError,
+    bind_dlp_session,
+    current_dlp_session,
+    scrub_llm_messages,
+    scrub_tool_output,
+    start_run_session,
+    unbind_dlp_session,
+)
 from proagent_os.harness.cancellation import (
     STATUS_CANCELED,
     TaskCanceledError,
@@ -690,6 +699,14 @@ class Orchestrator:
             unbind_prompt_cache_role,
         )
 
+        tenant_id = current_tenant_id() or ""
+        if tenant_id:
+            messages = scrub_llm_messages(
+                messages,
+                tenant_id=tenant_id,
+                session=current_dlp_session(),
+                task_id=_webhook_task_id.get(),
+            )
         token = bind_prompt_cache_role(role or "")
         try:
             resp = await self._llm_for(role).chat(messages, **kwargs)
@@ -698,6 +715,47 @@ class Orchestrator:
         record_run_usage(resp, messages=messages)
         raise_if_current_canceled()
         return resp
+
+    def _persist_dlp_block(
+        self, tenant_id: str, task_id: str, exc: DlpBlockedError
+    ) -> None:
+        """Mark the task failed with a detector summary and no raw PII."""
+        if not task_id:
+            return
+        try:
+            self.db.update(
+                "tasks",
+                {
+                    "status": "failed",
+                    "result": str(exc),
+                    "updated_at": utcnow(),
+                },
+                "id=? AND tenant_id=?",
+                (task_id, tenant_id),
+            )
+        except Exception:
+            logger.exception(
+                "dlp block persist failed tenant_id=%s task_id=%s",
+                tenant_id,
+                task_id,
+            )
+
+    def _dlp_tool_payload(self, payload: Any, ctx: Optional[ToolContext] = None) -> Any:
+        tenant_id = ""
+        task_id = ""
+        if ctx is not None:
+            tenant_id = str(ctx.tenant_id or "")
+            task_id = str(ctx.task_id or "")
+        if not tenant_id:
+            tenant_id = current_tenant_id() or ""
+        if not tenant_id:
+            return payload
+        return scrub_tool_output(
+            payload,
+            tenant_id=tenant_id,
+            session=current_dlp_session(),
+            task_id=task_id or _webhook_task_id.get(),
+        )
 
     def _budget_snapshot(self) -> Dict[str, Any]:
         budget = current_run_budget()
@@ -818,6 +876,7 @@ class Orchestrator:
         token = bind_tenant(tenant_id)
         sink_token = bind_event_sink(sink)
         task_token = _webhook_task_id.set("")
+        dlp_token = bind_dlp_session(start_run_session(tenant_id))
         try:
             with bind_tenant_mcp_tools(tenant_id, self.tools):
                 try:
@@ -846,6 +905,22 @@ class Orchestrator:
                         exc,
                         sink=sink,
                     )
+                except DlpBlockedError as exc:
+                    failed_task_id = str(getattr(sink, "task_id", "") or "") if sink is not None else ""
+                    if not failed_task_id:
+                        failed_task_id = _webhook_task_id.get()
+                    self._persist_dlp_block(tenant_id, failed_task_id, exc)
+                    _dispatch_webhook_task_failed(tenant_id, failed_task_id, exc)
+                    if sink is not None and not getattr(sink, "terminal", False):
+                        await sink.emit(
+                            EVENT_TASK_FAILED,
+                            {
+                                "task_id": failed_task_id,
+                                "error": sanitize_error_message(exc),
+                            },
+                            task_id=failed_task_id or None,
+                        )
+                    raise
                 except Exception as exc:
                     failed_task_id = str(getattr(sink, "task_id", "") or "") if sink is not None else ""
                     if not failed_task_id:
@@ -862,6 +937,7 @@ class Orchestrator:
                         )
                     raise
         finally:
+            unbind_dlp_session(dlp_token)
             _webhook_task_id.reset(task_token)
             unbind_event_sink(sink_token)
             unbind_tenant(token)
@@ -1586,6 +1662,7 @@ class Orchestrator:
         """
         token = bind_tenant(tenant_id)
         budget_token = bind_run_budget(budget_from_settings(get_settings()))
+        dlp_token = bind_dlp_session(start_run_session(tenant_id))
         try:
             hitl = TaskHitlService()
             row = hitl.get_task(tenant_id, task_id)
@@ -1632,6 +1709,11 @@ class Orchestrator:
                             )
                             self._meter_finished_run(tenant_id, task_id, "canceled")
                             return result
+                        except DlpBlockedError as exc:
+                            self._persist_dlp_block(tenant_id, task_id, exc)
+                            self._meter_finished_run(tenant_id, task_id, "failed")
+                            _dispatch_webhook_task_failed(tenant_id, task_id, exc)
+                            raise
                         except Exception as exc:
                             if not isinstance(
                                 exc,
@@ -1643,6 +1725,7 @@ class Orchestrator:
                         finally:
                             _webhook_task_id.reset(token_task)
         finally:
+            unbind_dlp_session(dlp_token)
             unbind_run_budget(budget_token)
             unbind_tenant(token)
 
@@ -2681,7 +2764,15 @@ class Orchestrator:
                 batch_index=0,
                 batch_size=1,
             )
-            observation = {"ok": post_ok, "output": post_output, "error": post_error}
+            observation = self._dlp_tool_payload(
+                {"ok": post_ok, "output": post_output, "error": post_error},
+                ctx,
+            )
+            if not isinstance(observation, dict):
+                observation = {"ok": post_ok, "output": post_output, "error": post_error}
+            post_ok = bool(observation.get("ok"))
+            post_output = observation.get("output")
+            post_error = observation.get("error")
             if post_decision is not None and post_decision.action == GuardrailAction.DENY:
                 otel_tool.set_attribute("proagent.guardrail_action", "deny")
             elif post_decision is not None and post_decision.action == GuardrailAction.REDACT:
@@ -3473,7 +3564,9 @@ class Orchestrator:
                         LLMMessage(
                             role="tool",
                             content=json.dumps(
-                                hitl_approval_observation, ensure_ascii=False, default=str
+                                self._dlp_tool_payload(hitl_approval_observation, ctx),
+                                ensure_ascii=False,
+                                default=str,
                             ),
                             tool_call_id=seed_id,
                             name=seed_name,
@@ -3530,7 +3623,9 @@ class Orchestrator:
                     LLMMessage(
                         role="tool",
                         content=json.dumps(
-                            hitl_approval_observation, ensure_ascii=False, default=str
+                            self._dlp_tool_payload(hitl_approval_observation, ctx),
+                            ensure_ascii=False,
+                            default=str,
                         ),
                         tool_call_id=seed_id,
                         name=seed_name,
@@ -3823,10 +3918,13 @@ class Orchestrator:
                     if pre_decision.action == GuardrailAction.DENY:
                         otel_tool.set_attribute("proagent.guardrail_action", "deny")
                         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                        payload = blocked_observation(
-                            error="blocked_by_guardrail",
-                            rule=pre_decision.rule,
-                            reason=pre_decision.reason,
+                        payload = self._dlp_tool_payload(
+                            blocked_observation(
+                                error="blocked_by_guardrail",
+                                rule=pre_decision.rule,
+                                reason=pre_decision.reason,
+                            ),
+                            ctx,
                         )
                         messages.append(
                             LLMMessage(
@@ -3909,7 +4007,10 @@ class Orchestrator:
                     if not schema_check.ok:
                         ok, output, error = False, schema_check.output, schema_check.error
                         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                        payload = {"ok": ok, "output": output, "error": error}
+                        payload = self._dlp_tool_payload(
+                            {"ok": ok, "output": output, "error": error},
+                            ctx,
+                        )
                         messages.append(
                             LLMMessage(
                                 role="tool",
@@ -4054,19 +4155,25 @@ class Orchestrator:
                             },
                             task_id=task_id,
                         )
-                    payload = blocked_observation(
-                        error="output_blocked_by_guardrail",
-                        rule=post_decision.rule,
-                        reason=post_decision.reason,
+                    payload = self._dlp_tool_payload(
+                        blocked_observation(
+                            error="output_blocked_by_guardrail",
+                            rule=post_decision.rule,
+                            reason=post_decision.reason,
+                        ),
+                        ctx,
                     )
                 else:
                     if post_decision is not None and post_decision.action == GuardrailAction.REDACT:
                         otel_tool.set_attribute("proagent.guardrail_action", "redact")
-                    payload = {
-                        "ok": ok,
-                        "output": output,
-                        "error": error,
-                    }
+                    payload = self._dlp_tool_payload(
+                        {
+                            "ok": ok,
+                            "output": output,
+                            "error": error,
+                        },
+                        ctx,
+                    )
                 maybe_capture_content(otel_tool, "proagent.tool.output", payload)
                 messages.append(
                     LLMMessage(

@@ -202,7 +202,7 @@ def test_migration_0025_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 26
+    assert versions[-1] == 27
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=25")["name"]
         == "0025_subagent_delegation"

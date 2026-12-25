@@ -744,4 +744,28 @@ curl -s -X DELETE http://localhost:8080/api/v1/prompts/planner \
 
 Harness roles that resolve overrides: `planner`, `specialist`, `replan_judge`, `synthesizer`. A task run uses `task_id` as the canary seed. `{{var}}` placeholders are substituted; JSON `{...}` in the template is left unchanged. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
+## 21. Per-tenant PII redaction (DLP)
+
+Leave the policy disabled (the default) for historical behavior. Enable it, dry-run a sample, then reset. Reads require `dlp.read`; writes require `dlp.write`. `ip_address` is off unless listed in `detectors`.
+
+```bash
+curl -s http://localhost:8080/api/v1/dlp/policy \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X PUT http://localhost:8080/api/v1/dlp/policy \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"mode":"redact","detectors":["email","phone","credit_card","ssn","api_key"],"scopes":["llm_input","tool_output","audit_log","webhook"]}'
+
+curl -s -X POST http://localhost:8080/api/v1/dlp/test \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Contact alice@example.com or 4111111111111111"}'
+
+curl -s -X DELETE http://localhost:8080/api/v1/dlp/policy \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Modes: `redact`, `pseudonymize`, `warn`, `block`. Audit and webhook surfaces always persist or send irreversible redaction. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
 

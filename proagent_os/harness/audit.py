@@ -161,6 +161,16 @@ def record_audit_event(
     event_id = new_id("aud")
     created_at = utcnow()
     safe = _safe_details(details)
+    try:
+        from proagent_os.harness.dlp import scrub_audit_details
+
+        scrubbed = scrub_audit_details(
+            safe, tenant_id=str(tenant_id or ""), event_type=str(event_type or "")
+        )
+        if isinstance(scrubbed, dict):
+            safe = scrubbed
+    except Exception:
+        logger.exception("dlp audit scrub failed tenant_id=%s", tenant_id)
     row = {
         "id": event_id,
         "tenant_id": str(tenant_id or ""),
