@@ -140,6 +140,54 @@ class PromptResolveRequest(BaseModel):
     fallback: str = ""
 
 
+class EvalSuiteCreate(BaseModel):
+    """POST body for ``/api/v1/evals/suites``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str = ""
+    prompt_key: str = ""
+    graders: Optional[List[Dict[str, Any]]] = None
+    thresholds: Optional[Dict[str, Any]] = None
+
+
+class EvalCaseCreate(BaseModel):
+    """POST body for ``/api/v1/evals/suites/{suite_id}/cases``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: str
+    expected_output: Optional[str] = None
+    expected_tools: Optional[List[str]] = None
+    assertions: Optional[List[Dict[str, Any]]] = None
+    metadata: Optional[Dict[str, Any]] = None
+    source_task_id: Optional[str] = None
+
+
+class EvalImportFromFeedback(BaseModel):
+    """POST body for ``/api/v1/evals/suites/{suite_id}/cases/import-from-feedback``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_rating: Optional[int] = Field(default=None, ge=1, le=5)
+    max_rating: Optional[int] = Field(default=None, ge=1, le=5)
+    thumbs: Optional[Literal[-1, 1]] = None
+    label: Optional[str] = None
+    only_with_expected_output: bool = False
+    since: Optional[str] = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class EvalRunCreate(BaseModel):
+    """POST body for ``/api/v1/evals/suites/{suite_id}/runs``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_version: Optional[int] = Field(default=None, ge=1)
+    baseline_run_id: Optional[str] = None
+
+
 class TaskFeedbackCreate(BaseModel):
     """POST body for ``/api/v1/tasks/{task_id}/feedback``."""
 

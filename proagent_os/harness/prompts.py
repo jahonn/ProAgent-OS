@@ -17,9 +17,10 @@ import json
 import logging
 import re
 import sqlite3
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from proagent_os.db import dumps, get_db, loads, new_id, utcnow
 from proagent_os.harness.audit import (
@@ -42,6 +43,10 @@ HARNESS_PROMPT_NAMES = ("planner", "specialist", "replan_judge", "synthesizer")
 
 _prompt_resolutions: ContextVar[Optional[Dict[str, "ResolvedPrompt"]]] = ContextVar(
     "proagent_prompt_resolutions",
+    default=None,
+)
+_prompt_pins: ContextVar[Optional[Dict[str, int]]] = ContextVar(
+    "proagent_prompt_pins",
     default=None,
 )
 
@@ -672,6 +677,15 @@ def resolve_prompt(
             channel="default",
             text=rendered_fallback,
         )
+    pinned = (_prompt_pins.get() or {}).get(prompt_name)
+    if pinned is not None:
+        return _resolve_pinned_prompt(
+            tenant,
+            prompt_name,
+            int(pinned),
+            fallback=rendered_fallback,
+            variables=variables,
+        )
     db = get_db()
     deployment = db.fetchone(
         """
@@ -725,6 +739,59 @@ def resolve_prompt(
         channel=channel,
         text=render_template(str(row.get("template") or ""), variables),
     )
+
+
+def _resolve_pinned_prompt(
+    tenant_id: str,
+    name: str,
+    version: int,
+    *,
+    fallback: str,
+    variables: Optional[Mapping[str, Any]] = None,
+) -> ResolvedPrompt:
+    """Load one immutable version. Does not read or write canary weights."""
+    row = get_db().fetchone(
+        """
+        SELECT template FROM prompt_versions
+        WHERE tenant_id=? AND name=? AND version=?
+        """,
+        (tenant_id, name, int(version)),
+    )
+    if row is None:
+        return ResolvedPrompt(
+            source="default",
+            name=name,
+            version=None,
+            channel="default",
+            text=fallback,
+        )
+    return ResolvedPrompt(
+        source="registry",
+        name=name,
+        version=int(version),
+        channel="pinned",
+        text=render_template(str(row.get("template") or ""), variables),
+    )
+
+
+@contextmanager
+def pinned_prompt_versions(pins: Optional[Mapping[str, int]]) -> Iterator[None]:
+    """Pin prompt versions for the current context without changing deployments."""
+    cleaned: Dict[str, int] = {}
+    for raw_name, raw_version in dict(pins or {}).items():
+        name = validate_prompt_name(str(raw_name))
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError) as exc:
+            raise PromptRegistryError("pinned version must be an integer") from exc
+        if version < 1:
+            raise PromptRegistryError("pinned version must be >= 1")
+        cleaned[name] = version
+    token = _prompt_pins.set(cleaned or None)
+    try:
+        yield
+    finally:
+        _prompt_pins.reset(token)
 
 
 def annotate_prompt_span(resolved: ResolvedPrompt) -> None:

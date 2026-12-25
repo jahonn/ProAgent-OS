@@ -793,7 +793,43 @@ curl -s "http://localhost:8080/api/v1/feedback/export?format=dpo" \
 
 `eval_jsonl` rows include `task_id`, `goal`/`input`, `actual_output`, `expected_output`, scores, and the prompt-version snapshot. `openai_sft` uses `expected_output` when present, otherwise the task result. `dpo` keeps only rows that have both a golden answer and an actual output. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
-## 23. Opt-in A2A protocol server
+## 23. Automated eval runner and prompt regression gate
+
+Create a suite, add or import cases, run it against a pinned prompt version, then compare with a baseline. Reads require `eval.read`; writes require `eval.write`. Mock LLM needs no API key.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/evals/suites \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"planner regression","prompt_key":"planner","graders":[{"type":"contains","value":"MockLLM"},{"type":"tool_called","tool":"kb_search"}],"thresholds":{"min_pass_rate":0.8,"max_pass_rate_drop":0.05,"max_score_drop":0.05,"max_cost_increase_ratio":1.25}}'
+
+curl -s -X POST http://localhost:8080/api/v1/evals/suites/${SUITE_ID}/cases \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"goal":"Summarize conversion","expected_output":"MockLLM","expected_tools":["kb_search"]}'
+
+curl -s -X POST http://localhost:8080/api/v1/evals/suites/${SUITE_ID}/cases/import-from-feedback \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"min_rating":4,"only_with_expected_output":true}'
+
+curl -s -X POST http://localhost:8080/api/v1/evals/suites/${SUITE_ID}/runs \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt_version":2}'
+
+curl -s -X POST http://localhost:8080/api/v1/evals/suites/${SUITE_ID}/runs \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt_version":3,"baseline_run_id":"'${BASELINE_RUN_ID}'"}'
+
+curl -s http://localhost:8080/api/v1/evals/runs/${RUN_ID}/compare/${BASELINE_RUN_ID} \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+`prompt_version` pins `suite.prompt_key` for that run only and does not change live canary weights. Import applies outbound DLP scrubbing when the tenant policy is enabled. `regression_gate_passed` is false when pass rate, score, or cost miss the suite thresholds versus the baseline. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
+## 24. Opt-in A2A protocol server
 
 Leave `PROAGENT_A2A_ENABLED=false` (default) to keep discovery and `/api/v1/a2a` at HTTP 404. When enabled, any A2A client can fetch the public Agent Card and send JSON-RPC with a tenant key.
 
@@ -814,7 +850,7 @@ curl -s -X POST http://localhost:8080/api/v1/a2a \
 
 `message/send` blocks until the task completes, pauses for HITL (`status.state` `input-required`), or fails. Set `"configuration":{"blocking":false}` to return immediately and poll with `tasks/get`. `message/stream` returns `text/event-stream` JSON-RPC events. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
 
-## 24. Opt-in MCP Streamable HTTP server
+## 25. Opt-in MCP Streamable HTTP server
 
 Leave `PROAGENT_MCP_SERVER_ENABLED=false` (default) to keep `POST /api/v1/mcp` at HTTP 404. When enabled, Cursor, Claude Desktop, Claude Code, Windsurf, or a custom orchestrator can attach with a tenant key.
 
