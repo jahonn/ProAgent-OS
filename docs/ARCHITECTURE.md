@@ -759,6 +759,58 @@ cost budgets still account for the model that actually answered.
 `GET /health` adds a non-sensitive `llm_fallback` object only when
 the chain is configured.
 
+## Role-based LLM routing
+
+`PROAGENT_LLM_ROLE_MODELS_JSON` is empty by default. The factory then
+does not build a router, and planner, specialist, judge, and
+synthesizer calls all use the single default client (primary, or the
+fallback chain when that is configured). Mock CI and demos pay no
+extra hop.
+
+When the value is a JSON object with at least one role,
+`build_llm_router()` returns a `RoleLLMRouter`
+(`proagent_os/llm/router.py`). Supported roles:
+
+| Role | Harness stage |
+| --- | --- |
+| `planner` | Planning and replanning |
+| `specialist` | Specialist tool-calling loop, including the forced final turn |
+| `judge` | Optional LLM replan sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) |
+| `synthesizer` | Aggregator final answer, structured-output repair, and optional session LLM compaction (`PROAGENT_COMPACTION_SUMMARIZER=llm`) |
+
+Specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`) is a
+local prune/fold pass and does not call a model. The golden-task eval
+judge (`PROAGENT_EVAL_JUDGE=llm`) stays on the default client.
+
+Each role value is either a model-id string (`"gpt-4.1-mini"`), which
+clones the primary provider, `base_url`, and API key, or an object
+`{"model", "provider", "base_url", "api_key_env", "timeout_s"}`.
+Unspecified object fields inherit from the primary settings.
+`provider` is `openai_compat` or `mock`. A mock primary (or openai
+without a key) builds `MockLLMProvider(model=...)` so tests and local
+dev stay offline. Unconfigured roles use `default`.
+
+Invalid JSON, a non-object value, an unknown role name, or a missing
+`model` raises `ValueError`. `api_key_env` is resolved from the
+process environment at parse/build time. Inline keys, if present, are
+used only to construct the client. Keys are never logged, never
+written to `snapshot()`, and never returned by `GET /health`.
+
+When `PROAGENT_LLM_FALLBACKS_JSON` is also set, each role override is
+wrapped as `FallbackLLMClient([role_target, default])`. A retryable
+role failure fails over to the existing default chain. Circuit
+breaker logic stays in `FallbackLLMClient`. Unconfigured roles keep
+using `default` directly.
+
+`RoleLLMRouter.for_role(role)` returns the override or `default`.
+`snapshot()` returns `{role: {"provider", "model"}}` for all four
+roles. `close()` tears down any underlying client that holds
+resources. `GET /health` adds non-sensitive `llm_role_routing` only
+when role routing is configured.
+
+`Orchestrator(llm=custom_llm)` without a router still uses
+`custom_llm` for every role.
+
 ## Task create idempotency (`Idempotency-Key`)
 
 `POST /api/v1/tasks` accepts an optional Stripe-style `Idempotency-Key`
@@ -992,6 +1044,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Opt-in background task execution (`"background": true` on `POST /api/v1/tasks` → HTTP 202, bounded queue, `PROAGENT_BG_MAX_CONCURRENCY` / `PROAGENT_BG_MAX_QUEUE`) | Distributed worker pools / multi-process background execution |
 | Opt-in per-tenant daily/monthly token, USD, and task quotas (`tenant_quotas`, `tenant_usage_ledger`, `GET /api/v1/tenants/me/usage`, `GET`/`PUT`/`DELETE /api/v1/tenants/me/quota`) with HTTP 429 + `Retry-After` on create/stream | Shared multi-process quota service / payment-provider billing |
 | Opt-in LLM fallback chain (`PROAGENT_LLM_FALLBACKS_JSON`) with a per-target circuit breaker (`PROAGENT_LLM_CB_FAILURE_THRESHOLD`, `PROAGENT_LLM_CB_COOLDOWN_S`). Empty JSON leaves the primary client unwrapped | Cross-process / Redis shared breaker state |
+| Opt-in role-based LLM routing (`PROAGENT_LLM_ROLE_MODELS_JSON`) for `planner` / `specialist` / `judge` / `synthesizer`. Empty JSON leaves every stage on the default client | Per-tenant role maps / hosted model catalogs |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -1014,6 +1067,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
 - `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
+- `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge

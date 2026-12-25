@@ -454,7 +454,44 @@ export PROAGENT_LLM_FALLBACKS_JSON='[{"name":"local-mock","provider":"mock"}]'
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## 12. Per-tenant daily/monthly spend quotas
+## 12. Role-based LLM routing
+
+Leave `PROAGENT_LLM_ROLE_MODELS_JSON` empty (the default) to keep
+planner, specialist, judge, and synthesizer on the primary client.
+To send planning and judging to a cheaper or stronger model, set a
+JSON object. A string value clones the primary provider settings.
+An object can point a role at another OpenAI-compatible endpoint.
+Put keys in the process environment and name them with `api_key_env`.
+Do not commit keys.
+
+```bash
+export PROAGENT_LLM_PROVIDER=openai
+export PROAGENT_LLM_BASE_URL=https://api.openai.com/v1
+export PROAGENT_LLM_API_KEY=sk-...
+export PROAGENT_LLM_MODEL=gpt-4o-mini
+export PROAGENT_LLM_ROLE_MODELS_JSON='{"planner":"gpt-4.1-mini","specialist":"gpt-4.1-mini","judge":{"model":"gpt-4.1-nano","timeout_s":30},"synthesizer":"gpt-4.1"}'
+
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+Unconfigured roles use the default client. Invalid JSON, an unknown
+role, or a missing `model` raises `ValueError`. `GET /health`
+includes `llm_role_routing` with provider and model per role only
+when routing is configured. Snapshots never include API keys.
+
+Role routing composes with the fallback chain: when both are set, a
+retryable role-target failure fails over to the default client.
+
+A mock map is valid for local drills:
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_LLM_ROLE_MODELS_JSON='{"planner":"mock-planner","judge":"mock-judge"}'
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 13. Per-tenant daily/monthly spend quotas
 
 Quotas are opt-in. A tenant with no quota row stays unlimited, and
 `GET /api/v1/tenants/me/usage` still meters finished runs. Set only the

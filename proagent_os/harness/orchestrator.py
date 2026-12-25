@@ -552,8 +552,12 @@ class Orchestrator:
         guardrails: Optional[GuardrailEngine] = None,
         dag_max_concurrency: Optional[int] = None,
         event_sink: Optional[Any] = None,
+        llm_router: Optional[Any] = None,
     ) -> None:
         self.llm = llm
+        # None keeps every harness stage on ``llm`` so tests that construct
+        # Orchestrator(llm=custom_llm) stay backwards compatible.
+        self.llm_router = llm_router
         self.agents = agents
         self.tools = tools
         self.skills = skills
@@ -642,16 +646,28 @@ class Orchestrator:
         **kwargs: Any,
     ) -> LLMResponse:
         """LLMClient-shaped alias so the sufficiency judge records run usage."""
-        return await self._chat(messages, **kwargs)
+        return await self._chat(messages, role="judge", **kwargs)
+
+    def _llm_for(self, role: Optional[str] = None) -> LLMProvider:
+        router = self.llm_router
+        if router is None or not role:
+            return self.llm
+        getter = getattr(router, "for_role", None)
+        if not callable(getter):
+            return self.llm
+        client = getter(role)
+        return client if client is not None else self.llm
 
     async def _chat(
         self,
         messages: List[LLMMessage],
+        *,
+        role: Optional[str] = None,
         **kwargs: Any,
     ) -> LLMResponse:
         """Call the configured LLM and record usage on the active run budget."""
         raise_if_current_canceled()
-        resp = await self.llm.chat(messages, **kwargs)
+        resp = await self._llm_for(role).chat(messages, **kwargs)
         record_run_usage(resp, messages=messages)
         raise_if_current_canceled()
         return resp
@@ -3202,7 +3218,7 @@ class Orchestrator:
             LLMMessage(role="user", content=user_content),
         ]
         raise_if_current_canceled()
-        resp = await self._chat(messages)
+        resp = await self._chat(messages, role="planner")
         parsed = _extract_json(resp.content) or {
             "steps": [
                 {"agent": "researcher", "goal": task, "tools": ["kb_search", "clock"]},
@@ -3390,7 +3406,12 @@ class Orchestrator:
                 round_i=round_i,
                 tenant_id=ctx.tenant_id,
             )
-            resp = await self._chat(wire, tools=schemas or None, tool_choice="auto" if schemas else None)
+            resp = await self._chat(
+                wire,
+                role="specialist",
+                tools=schemas or None,
+                tool_choice="auto" if schemas else None,
+            )
             if resp.content:
                 last_content = str(resp.content).strip()
             tool_calls = list(resp.tool_calls or [])
@@ -3469,6 +3490,7 @@ class Orchestrator:
                 )
                 resp = await self._chat(
                     wire,
+                    role="specialist",
                     tools=None,
                     tool_choice=None,
                 )
@@ -4198,6 +4220,7 @@ class Orchestrator:
         ]
         resp = await self._chat(
             messages,
+            role="synthesizer",
             response_format=openai_response_format(
                 output_schema, name=output_schema_name
             ),
@@ -4233,7 +4256,7 @@ class Orchestrator:
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(role="user", content=user),
         ]
-        resp = await self._chat(messages, **chat_kwargs)
+        resp = await self._chat(messages, role="synthesizer", **chat_kwargs)
         raw = resp.content or ""
         trace.append(event(LoopPhase.AGGREGATE, model=resp.model, raw=raw[:2000]))
         return raw

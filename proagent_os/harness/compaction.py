@@ -177,6 +177,15 @@ class LlmSummarizer:
         from proagent_os.llm.factory import get_llm
 
         provider = self._provider if self._provider is not None else get_llm()
+        if self._provider is None:
+            try:
+                from proagent_os.llm.router import get_llm_router
+
+                router = get_llm_router()
+                if router is not None:
+                    provider = router.for_role("synthesizer")
+            except Exception:
+                provider = get_llm()
         response = await provider.chat(
             [
                 LLMMessage(role="system", content=COMPACTION_SUMMARY_SYSTEM),

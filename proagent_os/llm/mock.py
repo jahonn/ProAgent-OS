@@ -221,7 +221,36 @@ def _mock_replan_judge_content(messages: List[LLMMessage]) -> str:
 class MockLLMProvider(LLMProvider):
     """Deterministic offline LLM stub with native multi-step tool_calls."""
 
+    def __init__(self, model: str = "") -> None:
+        self.model = str(model or "").strip()
+
+    def _stamp(self, response: LLMResponse) -> LLMResponse:
+        if self.model:
+            response.model = self.model
+        return response
+
     async def chat(
+        self,
+        messages: List[LLMMessage],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: ToolChoice = None,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> LLMResponse:
+        return self._stamp(
+            await self._chat(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+            )
+        )
+
+    async def _chat(
         self,
         messages: List[LLMMessage],
         *,

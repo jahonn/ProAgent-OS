@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     # Seconds an open circuit stays open before one half-open probe.
     # Default 30.0, clamped to [1.0, 3600.0]. Invalid / empty falls back to 30.0.
     llm_cb_cooldown_s: float = 30.0
+    # Opt-in role-based model routing (planner / specialist / judge /
+    # synthesizer). Empty (default) leaves every harness stage on the
+    # primary client with zero extra hop. JSON object of role -> model
+    # string or target object. Invalid JSON, a non-object value, an
+    # unknown role, or a missing model raises ValueError. API keys are
+    # never logged. See docs/ARCHITECTURE.md.
+    llm_role_models_json: str = ""
     host: str = "0.0.0.0"
     port: int = 8080
     skills_dirs: str = "./skills,./verticals/example/skills,./verticals/support_desk/skills,./verticals/ops_incident/skills"
@@ -696,6 +703,27 @@ class Settings(BaseSettings):
                 "PROAGENT_LLM_FALLBACKS_JSON must be a JSON array; falling back to primary-only"
             )
             return ""
+        return text
+
+    @field_validator("llm_role_models_json", mode="before")
+    @classmethod
+    def _coerce_llm_role_models_json(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, dict):
+            try:
+                text = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "PROAGENT_LLM_ROLE_MODELS_JSON is not valid JSON"
+                ) from exc
+        else:
+            text = str(value).strip() if not isinstance(value, str) else value.strip()
+        if not text:
+            return ""
+        from proagent_os.llm.router import parse_llm_role_models
+
+        parse_llm_role_models(text)
         return text
 
     @field_validator("llm_cb_failure_threshold", mode="before")
