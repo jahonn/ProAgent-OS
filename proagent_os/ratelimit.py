@@ -17,10 +17,11 @@ from dataclasses import dataclass
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from proagent_os.auth import extract_bearer
+from proagent_os.auth import extract_request_token
 from proagent_os.config import get_settings
 from proagent_os.db import get_db
 from proagent_os.keys import key_usable
+from proagent_os.tenant_api_keys import lookup_usable_scoped_key
 
 logger = logging.getLogger("proagent.ratelimit")
 
@@ -79,8 +80,11 @@ def reset_rate_limiter() -> None:
     _limiter.reset()
 
 
-def rate_limit_identity(authorization: str | None) -> str:
-    token = extract_bearer(authorization)
+def rate_limit_identity(
+    authorization: str | None,
+    x_api_key: str | None = None,
+) -> str:
+    token = extract_request_token(authorization, x_api_key)
     if token is None:
         return "anonymous"
     settings = get_settings()
@@ -92,6 +96,9 @@ def rate_limit_identity(authorization: str | None) -> str:
     )
     if row and key_usable(row):
         return f"tenant:{row['id']}"
+    scoped = lookup_usable_scoped_key(token)
+    if scoped is not None:
+        return f"tenant:{scoped['tenant_id']}"
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
     return f"key:{digest}"
 
@@ -115,7 +122,10 @@ async def enforce_rate_limit(request: Request, call_next):
     settings = get_settings()
     if not settings.rate_limit_enabled:
         return await call_next(request)
-    identity = rate_limit_identity(request.headers.get("authorization"))
+    identity = rate_limit_identity(
+        request.headers.get("authorization"),
+        request.headers.get("x-api-key"),
+    )
     decision = get_rate_limiter().hit(
         identity,
         limit=settings.rate_limit_requests,

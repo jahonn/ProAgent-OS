@@ -5,9 +5,10 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
-from proagent_os.auth import TenantDep
+from proagent_os.auth import TenantDep, enforce_if_scoped
 from proagent_os.models.schemas import KbIngestText, KbIngestUrl, KbSearchQuery
 from proagent_os.professional.kb.embeddings import EmbeddingsError
+from proagent_os.rbac import Permission
 from proagent_os.services import get_services
 
 router = APIRouter()
@@ -22,6 +23,7 @@ def _embed_unavailable(exc: EmbeddingsError) -> HTTPException:
 def list_docs(tenant: TenantDep) -> list:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
+    enforce_if_scoped(tenant, Permission.TASK_READ)
     return get_services().kb.list_documents(tenant["id"])
 
 
@@ -29,6 +31,7 @@ def list_docs(tenant: TenantDep) -> list:
 async def ingest_url(body: KbIngestUrl, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
+    enforce_if_scoped(tenant, Permission.TASK_WRITE)
     try:
         return await get_services().kb.ingest_url(tenant["id"], body.url)
     except EmbeddingsError as exc:
@@ -39,6 +42,7 @@ async def ingest_url(body: KbIngestUrl, tenant: TenantDep) -> dict:
 def ingest_text(body: KbIngestText, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
+    enforce_if_scoped(tenant, Permission.TASK_WRITE)
     try:
         return get_services().kb.ingest_text(
             tenant["id"],
@@ -56,6 +60,7 @@ def ingest_text(body: KbIngestText, tenant: TenantDep) -> dict:
 async def ingest_file(tenant: TenantDep, file: UploadFile = File(...)) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
+    enforce_if_scoped(tenant, Permission.TASK_WRITE)
     suffix = Path(file.filename or "upload.txt").suffix or ".txt"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         data = await file.read()
@@ -79,6 +84,7 @@ async def ingest_file(tenant: TenantDep, file: UploadFile = File(...)) -> dict:
 def search(body: KbSearchQuery, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
+    enforce_if_scoped(tenant, Permission.TASK_READ)
     try:
         hits = get_services().kb.search(
             tenant["id"],

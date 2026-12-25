@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
 from proagent_os.auth import AdminDep, TenantDep, enforce
 from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.audit import (
+    EVENT_API_KEY_CREATED,
+    EVENT_API_KEY_REVOKED,
+    EVENT_API_KEY_ROTATED,
     EVENT_QUOTA_DELETED,
     EVENT_QUOTA_UPDATED,
     EVENT_TENANT_APPROVAL_POLICY_DELETED,
@@ -42,6 +46,8 @@ from proagent_os.models.schemas import (
     TenantOut,
     TenantQuotaUpdate,
     TenantRoleUpdate,
+    TenantScopedKeyCreate,
+    TenantScopedKeyRotate,
     TenantUpdate,
 )
 from proagent_os.professional.brand.store import BrandStore
@@ -63,6 +69,17 @@ from proagent_os.professional.tools.tenant_mcp import (
     upsert_tenant_mcp_server,
 )
 from proagent_os.rbac import Permission, Role, load_role_overrides, set_tenant_role
+from proagent_os.tenant_api_keys import (
+    TenantApiKeyError,
+    assert_scopes_allowed,
+    clamp_grace_period_s,
+    create_tenant_key,
+    get_tenant_key,
+    list_tenant_keys,
+    parse_scopes,
+    revoke_tenant_key_row,
+    rotate_tenant_key_row,
+)
 
 router = APIRouter()
 logger = logging.getLogger("proagent.tenants")
@@ -272,6 +289,8 @@ def delete_my_quota(tenant: TenantDep) -> dict:
 def rotate_my_api_key(tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Admin has no tenant API key; rotate a tenant by id")
+    if tenant.get("scopes") is not None:
+        raise HTTPException(403, "Scoped API keys cannot rotate the tenant primary key")
     enforce(tenant, Permission.API_KEY_ROTATE_SELF)
     return rotate_tenant_key(tenant["id"], actor=tenant["id"])
 
@@ -280,8 +299,123 @@ def rotate_my_api_key(tenant: TenantDep) -> dict:
 def revoke_my_api_key(tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Admin has no tenant API key; revoke a tenant by id")
+    if tenant.get("scopes") is not None:
+        raise HTTPException(403, "Scoped API keys cannot revoke the tenant primary key")
     enforce(tenant, Permission.API_KEY_REVOKE_SELF)
     return revoke_tenant_key(tenant["id"], actor=tenant["id"])
+
+
+def _require_me_key_manager(tenant: dict) -> str:
+    if tenant.get("is_admin"):
+        raise HTTPException(400, "Use a tenant API key")
+    enforce(tenant, Permission.API_KEY_MANAGE)
+    return str(tenant["id"])
+
+
+def _key_audit_details(record: dict, **extra: Any) -> dict:
+    details = {
+        "key_id": record.get("id"),
+        "key_prefix": record.get("key_prefix"),
+        "name": record.get("name"),
+        "scopes": list(record.get("scopes") or []),
+    }
+    details.update(extra)
+    return details
+
+
+@router.post("/me/keys")
+def create_my_scoped_key(body: TenantScopedKeyCreate, tenant: TenantDep) -> dict:
+    """Mint a named scoped key. The raw ``api_key`` is returned once."""
+    tenant_id = _require_me_key_manager(tenant)
+    try:
+        scopes = assert_scopes_allowed(tenant, body.scopes)
+        created = create_tenant_key(
+            tenant_id,
+            name=body.name,
+            scopes=scopes,
+            ttl_s=body.ttl_s,
+            expires_at=body.expires_at,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except TenantApiKeyError as exc:
+        raise HTTPException(422, str(exc)) from None
+    record_principal_audit_event(
+        tenant,
+        EVENT_API_KEY_CREATED,
+        tenant_id=tenant_id,
+        details=_key_audit_details(created),
+    )
+    return created
+
+
+@router.get("/me/keys")
+def list_my_scoped_keys(tenant: TenantDep) -> dict:
+    """List this tenant's scoped keys. Hashes and raw secrets are omitted."""
+    tenant_id = _require_me_key_manager(tenant)
+    return {"tenant_id": tenant_id, "keys": list_tenant_keys(tenant_id)}
+
+
+@router.post("/me/keys/{key_id}/rotate")
+def rotate_my_scoped_key(
+    key_id: str,
+    tenant: TenantDep,
+    body: TenantScopedKeyRotate | None = None,
+) -> dict:
+    """Mint a replacement scoped key. Optional grace keeps the old key alive."""
+    tenant_id = _require_me_key_manager(tenant)
+    payload = body or TenantScopedKeyRotate()
+    try:
+        grace = clamp_grace_period_s(payload.grace_period_s)
+        next_scopes = None
+        if payload.scopes is not None:
+            next_scopes = assert_scopes_allowed(tenant, payload.scopes)
+        else:
+            existing = get_tenant_key(tenant_id, key_id)
+            if existing is not None:
+                assert_scopes_allowed(tenant, parse_scopes(existing.get("scopes_json") or "[]"))
+        rotated = rotate_tenant_key_row(
+            tenant_id,
+            key_id,
+            grace_period_s=grace,
+            name=payload.name,
+            scopes=next_scopes,
+        )
+    except KeyError:
+        raise HTTPException(404, "api key not found") from None
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except TenantApiKeyError as exc:
+        raise HTTPException(422, str(exc)) from None
+    record_principal_audit_event(
+        tenant,
+        EVENT_API_KEY_ROTATED,
+        tenant_id=tenant_id,
+        details=_key_audit_details(
+            rotated,
+            grace_period_s=rotated.get("grace_period_s"),
+            previous_key_id=key_id,
+            previous_status=(rotated.get("previous") or {}).get("status"),
+        ),
+    )
+    return rotated
+
+
+@router.delete("/me/keys/{key_id}")
+def revoke_my_scoped_key(key_id: str, tenant: TenantDep) -> dict:
+    """Immediately revoke one scoped key. Cross-tenant ids return 404."""
+    tenant_id = _require_me_key_manager(tenant)
+    try:
+        revoked = revoke_tenant_key_row(tenant_id, key_id)
+    except KeyError:
+        raise HTTPException(404, "api key not found") from None
+    record_principal_audit_event(
+        tenant,
+        EVENT_API_KEY_REVOKED,
+        tenant_id=tenant_id,
+        details=_key_audit_details(revoked),
+    )
+    return revoked
 
 
 @router.post("/{tenant_id}/api-key/rotate", response_model=ApiKeyRotateOut)

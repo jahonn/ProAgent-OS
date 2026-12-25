@@ -31,6 +31,14 @@ curl -s -X PUT http://localhost:8080/api/v1/tenants/ten_xxx/role \
 
 A default tenant key stays `tenant_operator`, so the README curl commands, the mock demo, and CI keep the previous approve path.
 
+## Named scoped keys
+
+A tenant may mint extra named keys at `POST /api/v1/tenants/me/keys` with `name`, `scopes` (known `Permission` values), and optional `ttl_s` or `expires_at`. The raw `sk_…` secret is returned once. `GET /api/v1/tenants/me/keys` lists prefix, name, scopes, status (`active` / `expired` / `revoked`), and timestamps. It never returns `key_hash` or the raw secret. SQLite stores a SHA-256 hex digest (migration `0023_tenant_api_keys`).
+
+Authentication accepts `Authorization: Bearer` or `X-API-Key`. The admin key and the tenant primary key are unchanged. An active scoped key authenticates as that tenant; `enforce` then requires the permission to be in both the tenant role and the key's scopes. A key scoped to `["task.read"]` can read tasks, memories, and KB documents, and receives HTTP 403 on `task.write`, `task.decide`, or key management. Revoked or expired scoped keys return HTTP 401 `Invalid API key`. `last_used_at` is updated on a successful scoped-key authentication.
+
+Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it). A scoped key cannot mint or rotate a key with permissions it does not itself hold, and it cannot rotate or revoke the tenant primary key. `POST /api/v1/tenants/me/keys/{key_id}/rotate` mints a replacement with the same name and scopes (or an override within the caller's scopes). `grace_period_s` defaults to `0` (old key revoked immediately) and is clamped to 7 days; during the grace window both keys authenticate. `DELETE /api/v1/tenants/me/keys/{key_id}` sets `revoked_at` immediately. Cross-tenant or missing ids return 404. The admin key on `/api/v1/tenants/me/keys` returns HTTP 400 `Use a tenant API key`. Create, rotate, and revoke write `api_key.created`, `api_key.rotated`, and `api_key.revoked` with `key_id`, `key_prefix`, `name`, `scopes`, and `grace_period_s`. Raw secrets and hashes are not stored in the audit log.
+
 ## Permission checks
 
 `proagent_os.rbac` names the permissions. `proagent_os.auth.enforce` returns HTTP 403 `Role <role> cannot <permission>` when the principal does not have it. The check is on these routes:
@@ -43,6 +51,7 @@ A default tenant key stays `tenant_operator`, so the README curl commands, the m
 | `POST /api/v1/tenants/{id}/api-key/revoke` | `apikey.revoke_any` | same |
 | `POST /api/v1/tenants/me/api-key/rotate` | `apikey.rotate_self` | 403 |
 | `POST /api/v1/tenants/me/api-key/revoke` | `apikey.revoke_self` | 403 |
+| `POST` / `GET /api/v1/tenants/me/keys`, `POST .../keys/{id}/rotate`, `DELETE .../keys/{id}` | `apikey.manage` | 403 |
 | `GET /api/v1/recommendations` | `recommendation.read` | allowed |
 | `POST .../approve`, `.../reject`, `.../decide` | `recommendation.decide` | 403, and the row stays `pending` |
 | `POST /api/v1/tasks` | `task.write` | 403 |

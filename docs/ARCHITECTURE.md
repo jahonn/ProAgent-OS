@@ -1092,11 +1092,16 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
 | Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
+| Named scoped tenant API keys (`tenant_api_keys`, SHA-256 at rest, `apikey.manage`, grace-period rotation) | Per-key IP allowlists / hosted key dashboards |
 | Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
 | W3C TraceContext plus OpenTelemetry GenAI semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=memory|jsonl|otlp_http`, default `none`), plus usage metering including golden `eval_run` (quantity = cases evaluated). Zero new dependency; optional SDK extra remains available | Hosted LangSmith/ADK eval runs and dashboards |
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
 for fixture layout and matching rules.
+
+## Named scoped tenant API keys
+
+The tenant primary key (`tenants.api_key`) is unchanged: it still authenticates with the tenant role and keeps the previous permissions. Extra named keys live in `tenant_api_keys` (migration `0023_tenant_api_keys`). The raw secret is returned once on create or rotate. SQLite stores a SHA-256 hex digest and a 12-character display prefix. Request authentication accepts `Authorization: Bearer` or `X-API-Key`, then checks the admin key, the tenant primary key, and an active scoped-key hash (`hmac.compare_digest`). Revoked or expired scoped keys return HTTP 401 `Invalid API key`. `enforce` requires both the tenant role and, for a scoped key, that the permission is in the key's `scopes`. Managing keys requires `apikey.manage`. A scoped key cannot mint or rotate a key with permissions it does not hold, and it cannot rotate or revoke the tenant primary key. `POST /api/v1/tenants/me/keys/{key_id}/rotate` accepts `grace_period_s` (default 0, clamped to 7 days) so the previous key stays valid until `expires_at`. Create, rotate, and revoke write `api_key.created`, `api_key.rotated`, and `api_key.revoked` to `task_audit_events` without the raw secret or hash.
 
 ## Knowledge base hybrid retrieval
 
@@ -1131,6 +1136,7 @@ In `hybrid` mode the FTS5 BM25 list and the existing vector/semantic list are fu
 - `proagent_os/harness/webhooks.py` — per-tenant signed lifecycle webhooks, SSRF checks, retries, delivery log
 - `proagent_os/harness/session_grants.py` — session-wide HITL tool grants (`session_tool_grants`, TTL, revoke)
 - `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
+- `proagent_os/tenant_api_keys.py` — named scoped tenant API keys, SHA-256 lookup, and grace-period rotation
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
 - `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding; optional tiktoken estimator

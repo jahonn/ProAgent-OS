@@ -39,6 +39,27 @@ class ApiKeyRotateOut(BaseModel):
     detail: str
 
 
+class TenantScopedKeyCreate(BaseModel):
+    """POST body for ``/api/v1/tenants/me/keys``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    scopes: List[str]
+    ttl_s: Optional[int] = Field(default=None, gt=0)
+    expires_at: Optional[str] = None
+
+
+class TenantScopedKeyRotate(BaseModel):
+    """POST body for ``/api/v1/tenants/me/keys/{key_id}/rotate``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    grace_period_s: int = 0
+    name: Optional[str] = None
+    scopes: Optional[List[str]] = None
+
+
 class TenantRoleUpdate(BaseModel):
     role: Literal[
         "tenant_operator",
