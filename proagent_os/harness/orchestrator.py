@@ -8,6 +8,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from proagent_os.config import get_settings
 from proagent_os.db import dumps, get_db, new_id, utcnow
+from proagent_os.harness.audit import (
+    EVENT_TASK_APPROVAL_BYPASSED,
+    EVENT_TASK_PAUSED,
+    record_audit_event,
+)
 from proagent_os.harness.hitl import (
     CHECKPOINT_VERSION,
     RECEIPT_FAILED,
@@ -411,6 +416,16 @@ class Orchestrator:
             plan=plan,
             partial_result=partial,
             checkpoint=checkpoint,
+        )
+        record_audit_event(
+            tenant_id,
+            EVENT_TASK_PAUSED,
+            task_id=task_id,
+            actor="orchestrator",
+            details={
+                "tool": paused.tool_name,
+                "reason": paused.reason,
+            },
         )
         self.memory.add_message(
             conversation_id,
@@ -1671,6 +1686,13 @@ class Orchestrator:
                 )
                 if bypass_run_grant:
                     tool_event["approval_bypassed"] = "run_grant"
+                    record_audit_event(
+                        ctx.tenant_id,
+                        EVENT_TASK_APPROVAL_BYPASSED,
+                        task_id=str(ctx.task_id or ""),
+                        actor="orchestrator",
+                        details={"tool": tc.name, "grant_scope": "run"},
+                    )
                 trace.append(tool_event)
         else:
             # Max rounds exhausted — ask once more without tools for a final answer

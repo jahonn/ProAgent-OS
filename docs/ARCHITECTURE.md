@@ -124,11 +124,12 @@ flowchart LR
 
 | Piece | Behavior now | Still planned |
 | --- | --- | --- |
-| Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Dedicated task audit table |
+| Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Session-wide grants that outlive one task |
 | Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution. | Typed action schemas + dry-run previews |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, `gated_arguments` copied from the snapshot, and optional `approved_tools` (sorted, deduplicated tool names granted with `scope="run"`) | Full message-history replay of the specialist window |
-| Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Dedicated task audit table |
+| Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Per-call argument previews on the grant |
+| Audit log | `task_audit_events` (migration `0011`): durable HITL and tenant-policy events. `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Dashboards over the audit table |
 | Run lease | `hitl_run_leases` (migration `0010`): `task_id`, `owner_id`, monotonic `fence_token`, `acquired_at`, `expires_at`. `POST .../resume` and `POST .../reject` acquire the lease before mutating. A live lease returns HTTP 409. TTL is `PROAGENT_HITL_LEASE_TTL_S` (default 60s). The continue path renews while alive. After expiry another worker takes over with `fence_token + 1`. Renew, release, and final task writes match `(owner_id, fence_token)` | Per-call argument previews on the grant |
 | Decide API | `POST .../resume`, `POST .../reject` require `task.decide`. `task.write` / `task.run` can create a run and cannot approve it. In-flight receipt while `awaiting_human` → HTTP 409 unless `{"reexecute": true}`. Same routes recover or fail-closed a stuck `running` task (below). Resume body `scope` is `"once"` (default) or `"run"`. Invalid values return HTTP 422. `task_decide` audit logs `approval_scope` and prefers OIDC `sub` over `tenant_id` | Session-wide grants that outlive one task |
 | Tenant policy | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. `merge` unions tenant patterns with the global list. `replace` (admin only) uses the tenant list, including `[]`. No override keeps the process-wide policy | Per-tenant MCP sessions |
@@ -225,12 +226,48 @@ Acquire is atomic. Two concurrent workers racing on the same `task_id` cannot bo
 After the run completes, `hitl_checkpoint_json` keeps only `approved_tools` when a run grant was stored, so `GET` can still list the names. Default `"once"` still clears the checkpoint to `{}`.
 
 Code: `proagent_os/harness/hitl.py`, `proagent_os/harness/hitl_leases.py`, `Orchestrator.resume_after_hitl`, migrations
-`0005_task_hitl_pause` + `0006_hitl_checkpoint` + `0007_hitl_execute_receipts` + `0010_hitl_run_leases`.
+`0005_task_hitl_pause` + `0006_hitl_checkpoint` + `0007_hitl_execute_receipts` + `0010_hitl_run_leases` + `0011_task_audit_log`.
 Trace phase `hitl` (`LoopPhase.HITL`). A reused or recorded execute adds
 `hitl_receipt` (`reused` or `recorded`) on the tool trace row. Proactive
 `emit_recommendation` is unchanged.
 
 `GET /api/v1/tasks/{id}` and each item from `GET /api/v1/tasks` include `hitl_execute_receipts`, a summary of that task's execute receipts. The read uses the same scope as the task itself: the owning tenant (operator or readonly) or the admin key. Another tenant gets 404 on the detail route and does not see the task in the list. Each summary has the receipt id, tool name, tool call id, the first 12 hex characters of the fingerprint, `args_hash`, status (`started`, `succeeded`, or `failed`), `created_at`, `updated_at`, and a capped observation plus error. The argument object and the full fingerprint are omitted. Keys and values that look like secrets are replaced with `[redacted]`. At most the latest 50 receipts are returned. The list loads them with one indexed query for the page. This read does not claim a receipt, call `invoke`, or change resume.
+
+### Dedicated task audit table
+
+HITL lifecycle actions and tenant approval-policy changes are written to
+`task_audit_events` (migration `0011`) in addition to the existing structured
+logger lines. Columns: `id`, `tenant_id`, `task_id` (empty string for
+tenant-level events), `event_type`, `actor`, `role`, `auth_method`,
+`details_json`, `created_at`. Indexes: `(tenant_id, created_at DESC)` and
+`(task_id, created_at ASC)`.
+
+`details_json` always passes through `redact_secrets` before storage. Raw
+tool arguments, API keys, and OIDC tokens are not stored. Actor prefers
+OIDC `sub`, then the tenant id.
+
+Recorded event types:
+
+* `task.paused` — manual `POST /api/v1/tasks/{id}/pause` (`reason`, `manual: true`) and orchestrator gated-tool pause (`tool`, `reason`)
+* `task.resumed` — `POST .../resume` (`approval_scope`, `reexecute`, `has_note`)
+* `task.rejected` — `POST .../reject` (`has_note`)
+* `task.approval_bypassed` — a run-scoped grant skipped a pause (`tool`, `grant_scope: "run"`)
+* `tenant.approval_policy.updated` / `tenant.approval_policy.deleted` — successful `PUT` / `DELETE` of `/api/v1/tenants/{id}/approval-policy` (`mode`, `patterns`)
+
+`GET /api/v1/tasks/{task_id}/audit?limit=100` requires `task.read` and uses
+the same tenant isolation as `GET /api/v1/tasks/{task_id}` (missing or
+cross-tenant non-admin → 404). Events are chronological
+(`created_at ASC, id ASC`). The body is
+`{"task_id", "tenant_id", "events"}`.
+
+`GET /api/v1/tenants/{tenant_id}/audit?limit=100&event_type=...` requires
+`task.read`. Cross-tenant access matches
+`GET /api/v1/tenants/{tenant_id}/approval-policy` (404). Events are
+newest-first (`created_at DESC, id DESC`). `limit` is clamped to
+`1..500` (default 100). The body is `{"tenant_id", "events"}`.
+
+`build_replay_bundle` includes a redacted `audit_events` list. `schema_version`
+stays `"1.0"`.
 
 ## Industry references (prefer official)
 
@@ -399,7 +436,8 @@ decision, and execute receipts. `build_replay_bundle` in
 `proagent_os/harness/replay.py` turns that row into a self-contained JSON
 bundle (`schema_version: "1.0"`) with the task goal and result, a normalized
 timeline (`plan`, `specialist`, `tool_call`, `compaction`, `hitl_pause`,
-`hitl_resume` / `hitl_reject`, `execute_receipt`, …), ordered `tool_stubs`
+`hitl_resume` / `hitl_reject`, `execute_receipt`, …), a redacted
+`audit_events` list from `task_audit_events`, ordered `tool_stubs`
 (`tool_name`, `arguments`, `output`, `ok`, `error`), and a short summary.
 `GET /api/v1/tasks/{id}/replay` returns that bundle under the same
 `task.read` scope as `GET /api/v1/tasks/{id}` (readonly allowed; missing or
@@ -449,7 +487,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`) | Full specialist message-history replay; hosted trajectory dashboards |
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
-| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), and run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task | Session-wide grants that outlive one task; dedicated task audit table |
+| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, and a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Session-wide grants that outlive one task |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing | Per-tenant token budgets; optional tiktoken |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
@@ -468,6 +506,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
+- `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
 - `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding

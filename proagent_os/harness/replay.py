@@ -443,6 +443,15 @@ def build_replay_bundle(
             seen.add(name)
             tool_names.append(name)
 
+    from proagent_os.harness.audit import list_task_audit_events
+
+    try:
+        audit_events = list_task_audit_events(
+            owner, task_id, is_admin=False, limit=500
+        )
+    except TaskNotFound:
+        audit_events = []
+
     hitl_paused = any(item.get("kind") == "hitl_pause" for item in timeline) or str(
         task.get("status") or ""
     ) == "awaiting_human"
@@ -468,6 +477,7 @@ def build_replay_bundle(
             "hitl_approved_tools": public_approved_tools(checkpoint),
         },
         "timeline": timeline,
+        "audit_events": audit_events,
         "tool_stubs": tool_stubs,
         "hitl": {
             "decision": task.get("hitl_decision") or "",

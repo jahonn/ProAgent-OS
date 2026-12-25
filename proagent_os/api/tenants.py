@@ -6,6 +6,13 @@ from fastapi import APIRouter, HTTPException
 
 from proagent_os.auth import AdminDep, TenantDep, enforce
 from proagent_os.db import get_db, new_id, utcnow
+from proagent_os.harness.audit import (
+    EVENT_TENANT_APPROVAL_POLICY_DELETED,
+    EVENT_TENANT_APPROVAL_POLICY_UPDATED,
+    clamp_audit_limit,
+    list_tenant_audit_events,
+    record_principal_audit_event,
+)
 from proagent_os.keys import audit_issued, log_key_action, mint_api_key, revoke_tenant_key, rotate_tenant_key
 from proagent_os.models.schemas import (
     ApiKeyRevokeOut,
@@ -205,6 +212,12 @@ def put_tenant_approval_policy_route(
         body.mode,
         len(patterns),
     )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_APPROVAL_POLICY_UPDATED,
+        tenant_id=tenant_id,
+        details={"mode": body.mode, "patterns": list(patterns)},
+    )
     return _approval_policy_payload(tenant_id)
 
 
@@ -214,6 +227,7 @@ def delete_tenant_approval_policy_route(tenant_id: str, tenant: TenantDep) -> di
     _require_tenant_scope(tenant_id, tenant)
     enforce(tenant, Permission.TENANT_POLICY_WRITE)
     actor = _audit_actor(tenant)
+    previous = get_tenant_approval_policy(tenant_id)
     try:
         deleted = delete_tenant_approval_policy(tenant_id)
     except KeyError as exc:
@@ -224,7 +238,39 @@ def delete_tenant_approval_policy_route(tenant_id: str, tenant: TenantDep) -> di
         actor,
         deleted,
     )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_APPROVAL_POLICY_DELETED,
+        tenant_id=tenant_id,
+        details={
+            "mode": None if previous is None else previous.get("mode"),
+            "patterns": [] if previous is None else list(previous.get("patterns") or []),
+        },
+    )
     return _approval_policy_payload(tenant_id)
+
+
+@router.get("/{tenant_id}/audit")
+def get_tenant_audit_route(
+    tenant_id: str,
+    tenant: TenantDep,
+    limit: int = 100,
+    event_type: str | None = None,
+) -> dict:
+    """Return durable tenant audit events, newest first.
+
+    Cross-tenant access matches ``GET /api/v1/tenants/{tenant_id}/approval-policy``:
+    a missing tenant or a non-admin key naming another tenant returns 404.
+    Requires ``task.read``.
+    """
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TASK_READ)
+    events = list_tenant_audit_events(
+        tenant_id,
+        event_type=event_type,
+        limit=clamp_audit_limit(limit),
+    )
+    return {"tenant_id": tenant_id, "events": events}
 
 
 @router.get("")
