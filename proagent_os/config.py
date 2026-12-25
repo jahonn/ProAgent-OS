@@ -140,6 +140,10 @@ class Settings(BaseSettings):
     # link-local, and metadata addresses are rejected. Tenants cannot set
     # this themselves. See docs/TOOLS.md.
     mcp_http_allow_private_hosts: bool = False
+    # Opt-in MCP Streamable HTTP server. Default false so POST /api/v1/mcp
+    # returns HTTP 404 and existing REST, MCP client, A2A, auth, RBAC, and
+    # harness behavior stay unchanged. See docs/ARCHITECTURE.md.
+    mcp_server_enabled: bool = False
 
     # Opt-in per-tenant signed outbound task / HITL lifecycle webhooks.
     # Process gate defaults true so a registered webhook can deliver; a
@@ -889,7 +893,7 @@ class Settings(BaseSettings):
                 return False
         return value
 
-    @field_validator("a2a_enabled", mode="before")
+    @field_validator("a2a_enabled", "mcp_server_enabled", mode="before")
     @classmethod
     def _coerce_a2a_enabled(cls, value: object) -> object:
         if value is None or value == "":
