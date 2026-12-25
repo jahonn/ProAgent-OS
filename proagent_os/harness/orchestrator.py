@@ -117,6 +117,7 @@ from proagent_os.harness.guardrails import (
     make_tool_guardrail_context,
 )
 from proagent_os.harness.loop import LoopPhase, event
+from proagent_os.harness.memory import recall_memories_for_prompt
 from proagent_os.harness.memory import ConversationMemory
 from proagent_os.harness.structured_output import (
     clamp_repair_retries,
@@ -201,8 +202,16 @@ def _dispatch_webhook_task_failed(tenant_id: str, task_id: str, exc: BaseExcepti
 
 # Tools the specialist loop may call even when the agent YAML omits them.
 _ALWAYS_ALLOWED_TOOLS = frozenset(
-    {"kb_search", "emit_recommendation", "clock", "request_run_approval"}
+    {
+        "kb_search",
+        "emit_recommendation",
+        "clock",
+        "request_run_approval",
+        "memory_search",
+        "memory_save",
+    }
 )
+_MEMORY_TOOLS = ("memory_search", "memory_save")
 
 
 def _extract_json(text: Optional[str]) -> Any:
@@ -851,6 +860,9 @@ class Orchestrator:
             conversation_id, tenant_id=tenant_id, persist=True
         )
         prior_block = self.memory.prior_context_block(conversation_id)
+        prior_block = self._with_recalled_memories(
+            tenant_id, input_text, stored_session_id, prior_block
+        )
 
         task_id = precreated_id or new_id("task")
         _webhook_task_id.set(task_id)
@@ -1771,6 +1783,9 @@ class Orchestrator:
         brand = self.brand.get(tenant_id)
         brand_block = brand.prompt_block() if brand else f"Tenant: {tenant_id}"
         prior_block = self.memory.prior_context_block(conversation_id)
+        prior_block = self._with_recalled_memories(
+            tenant_id, input_text, session_id, prior_block
+        )
 
         approval_blob = gated["observation"]
         resume_note = gated["note"]
@@ -3174,6 +3189,25 @@ class Orchestrator:
             "error": None,
         }
 
+    def _with_recalled_memories(
+        self,
+        tenant_id: str,
+        query: str,
+        session_id: str,
+        prior_block: str,
+    ) -> str:
+        """Append opt-in recalled memories. Default off: zero memory queries."""
+        recalled = recall_memories_for_prompt(
+            tenant_id,
+            query,
+            session_id=session_id or None,
+        )
+        if not recalled:
+            return prior_block
+        if prior_block:
+            return f"{prior_block}\n\n{recalled}"
+        return recalled
+
     async def _plan(
         self,
         task: str,
@@ -3263,6 +3297,9 @@ class Orchestrator:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
         registry = self._run_tools()
+        for name in _MEMORY_TOOLS:
+            if name not in tools_allowed and registry.get(name) is not None:
+                tools_allowed.append(name)
         for name in sorted(tenant_mcp_tool_names(registry)):
             if name not in tools_allowed:
                 tools_allowed.append(name)

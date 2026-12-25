@@ -152,6 +152,20 @@ class KbSearchQuery(BaseModel):
     top_k: int = 5
 
 
+class MemoryCreate(BaseModel):
+    """POST body for ``/api/v1/memories``. Optional ``memory_key`` upserts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    scope: Literal["tenant", "session"] = "tenant"
+    session_id: Optional[str] = None
+    memory_key: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    ttl_s: Optional[float] = Field(default=None, gt=0)
+
+
 class MonitorCreate(BaseModel):
     name: str
     kind: str = Field(description="kb_change | metric_stub | data_source")

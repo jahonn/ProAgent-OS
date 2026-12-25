@@ -1,4 +1,4 @@
-# Conversation memory and session compaction
+# Conversation memory, session compaction, and long-term agent memories
 
 ProAgent OS stores chat turns in SQLite (`conversations` / `messages`) via
 `ConversationMemory`. Long sessions need a **compaction** path so model calls
@@ -61,3 +61,31 @@ Default `PROAGENT_LLM_PROVIDER=mock` and `PROAGENT_COMPACTION_SUMMARIZER=extract
 - Loop phase: `LoopPhase.COMPACTION` in `proagent_os/harness/loop.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Specialist tool-loop pruning / folding (separate from this session stub): `proagent_os/harness/context_compaction.py`, per-tenant overrides in `proagent_os/harness/context_policy.py`, and `PROAGENT_CONTEXT_COMPACT_*` in [ARCHITECTURE.md](ARCHITECTURE.md)
+
+## Long-term agent memories
+
+Conversation compaction keeps a bounded chat window. Separately, ProAgent OS stores durable facts the way production agent-memory stacks (Mem0, Letta) do: tenant- or session-scoped rows that survive across tasks, with optional named keys, tags, importance, and TTL.
+
+Migration `0020_agent_memories` adds `agent_memories`. This table is distinct from `tenant_memory` (compaction notes) and from `conversations` / `messages`.
+
+| Piece | Behavior |
+| --- | --- |
+| Scope | `tenant` (visible to every run of that tenant) or `session` (visible only when the run's `session_id` matches) |
+| Upsert | Optional `memory_key` updates the existing unexpired-or-named row for `(tenant_id, scope, session_id, memory_key)` so `"preferred_tone"` stays one fact |
+| Search | Zero-dependency hybrid rank: English tokens, CJK unigrams/bigrams, tag bonus, `importance`, recency tie-break |
+| TTL | Optional `ttl_s` / `expires_at`. Expired rows are excluded from get/list/search and pruned lazily |
+| API | `POST/GET /api/v1/memories`, `GET /api/v1/memories/search`, `GET/DELETE /api/v1/memories/{id}` |
+| Tools | Builtin `memory_search` (read) and `memory_save` (write). Both use the execution context `tenant_id` / `session_id` and ignore any tenant id the model might invent |
+| Auto-inject | `PROAGENT_MEMORY_AUTO_INJECT` defaults to `false` (zero memory queries on existing runs). When true, the orchestrator recalls up to `PROAGENT_MEMORY_INJECT_LIMIT` hits for `(tenant_id, user_input, session_id)` and injects `format_memories_for_prompt` into planner/specialist context |
+
+RBAC matches task read/write: `tenant_readonly` can list, get, and search; `tenant_operator` and `tenant_runner` can create and delete. The admin key cannot address a tenant memory store.
+
+### Settings
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `PROAGENT_MEMORY_AUTO_INJECT` | `false` | Recall top-K memories into planner/specialist prompts |
+| `PROAGENT_MEMORY_INJECT_LIMIT` | `5` | Top-K, clamped `[1, 20]` |
+| `PROAGENT_MEMORY_INJECT_MAX_CHARS` | `1500` | Prompt block cap, clamped `[200, 8000]` |
+
+Recalled text is framed as untrusted stored data, not instructions.

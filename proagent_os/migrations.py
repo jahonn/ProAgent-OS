@@ -606,6 +606,51 @@ def _migration_0019_tenant_quotas(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TENANT_QUOTAS_SQL)
 
 
+# Persistent long-term agent memories (Mem0 / Letta shaped). Distinct from
+# conversation ``tenant_memory`` notes. ``scope`` is ``tenant`` or ``session``.
+# Session rows require ``session_id``; tenant rows keep it NULL. Optional
+# ``memory_key`` upserts a named fact per (tenant, scope, session, key).
+# ``expires_at`` is ISO-8601 UTC; expired rows are excluded from reads.
+_AGENT_MEMORIES_SQL = """
+CREATE TABLE IF NOT EXISTS agent_memories (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'tenant' CHECK (scope IN ('tenant', 'session')),
+    session_id TEXT,
+    memory_key TEXT,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    importance REAL NOT NULL DEFAULT 0.5 CHECK (importance >= 0.0 AND importance <= 1.0),
+    source TEXT NOT NULL DEFAULT 'api' CHECK (source IN ('api', 'tool', 'system')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (
+        (scope = 'tenant' AND session_id IS NULL)
+        OR (scope = 'session' AND session_id IS NOT NULL AND session_id != '')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_memories_tenant_scope
+    ON agent_memories(tenant_id, scope, session_id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_memories_tenant_updated
+    ON agent_memories(tenant_id, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_agent_memories_expires
+    ON agent_memories(expires_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_memories_upsert_key
+    ON agent_memories(tenant_id, scope, coalesce(session_id, ''), memory_key)
+    WHERE memory_key IS NOT NULL AND memory_key != '';
+"""
+
+
+def _migration_0020_agent_memories(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _AGENT_MEMORIES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -626,6 +671,7 @@ MIGRATIONS: List[Migration] = [
     Migration(17, "0017_task_idempotency", _migration_0017_task_idempotency),
     Migration(18, "0018_task_cancellation", _migration_0018_task_cancellation),
     Migration(19, "0019_tenant_quotas", _migration_0019_tenant_quotas),
+    Migration(20, "0020_agent_memories", _migration_0020_agent_memories),
 ]
 
 

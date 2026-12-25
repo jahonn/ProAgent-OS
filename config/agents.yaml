@@ -11,7 +11,7 @@ agents:
   - id: researcher
     role: specialist
     description: Gathers facts from KB and HTTP sources
-    tools: [kb_search, http_fetch, file_read, clock]
+    tools: [kb_search, http_fetch, file_read, clock, memory_search, memory_save]
     system_prompt: |
       You are the Researcher specialist. Use tools to gather evidence.
       Prefer kb_search first. Use native function/tool calling when needed.
@@ -19,7 +19,7 @@ agents:
   - id: analyst
     role: specialist
     description: Analyzes findings and emits recommendations
-    tools: [kb_search, emit_recommendation, clock, request_run_approval]
+    tools: [kb_search, emit_recommendation, clock, request_run_approval, memory_search, memory_save]
     system_prompt: |
       You are the Analyst specialist. Interpret findings and propose actions
       via emit_recommendation when a human decision is useful (proactive inbox).

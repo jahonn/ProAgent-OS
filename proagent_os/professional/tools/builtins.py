@@ -105,6 +105,99 @@ class KbSearchTool(Tool):
         return kb.search(tenant_id, query, top_k=top_k)
 
 
+class MemorySearchTool(Tool):
+    name = "memory_search"
+    description = (
+        "Search this tenant's long-term memories (and the current session's "
+        "memories when a session is bound). Read-only."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Keyword or CJK query"},
+            "limit": {"type": "integer", "default": 5},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional tags that hits must all contain",
+            },
+        },
+        "required": ["query"],
+    }
+
+    async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+        from proagent_os.harness.memory import MemoryValidationError, search_memories
+
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            return ToolResult(ok=False, output=None, error="query required")
+        limit = arguments.get("limit", 5)
+        tags = arguments.get("tags")
+        session_id = ""
+        extras = ctx.extras if isinstance(ctx.extras, dict) else {}
+        session_id = str(extras.get("session_id") or "").strip() or None
+        try:
+            hits = await asyncio.to_thread(
+                search_memories,
+                ctx.tenant_id,
+                query,
+                session_id=session_id,
+                tags=tags if isinstance(tags, list) else None,
+                limit=int(limit) if limit is not None else 5,
+                include_tenant_scope=True,
+            )
+        except (MemoryValidationError, TypeError, ValueError) as exc:
+            return ToolResult(ok=False, output=None, error=str(exc))
+        return ToolResult(ok=True, output={"query": query, "hits": hits})
+
+
+class MemorySaveTool(Tool):
+    name = "memory_save"
+    description = (
+        "Save or upsert a durable long-term memory for this tenant. "
+        "Use scope=session to keep a fact on the current session only."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string"},
+            "scope": {"type": "string", "enum": ["tenant", "session"], "default": "tenant"},
+            "memory_key": {
+                "type": "string",
+                "description": "Optional named fact key; repeats update in place",
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "importance": {"type": "number", "default": 0.5},
+            "ttl_s": {"type": "number", "description": "Optional TTL in seconds"},
+        },
+        "required": ["content"],
+    }
+
+    async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+        from proagent_os.harness.memory import MemoryValidationError, save_memory
+
+        extras = ctx.extras if isinstance(ctx.extras, dict) else {}
+        bound_session = str(extras.get("session_id") or "").strip() or None
+        scope = str(arguments.get("scope") or "tenant").strip().lower() or "tenant"
+        session_id = bound_session if scope == "session" else None
+        try:
+            stored = await asyncio.to_thread(
+                save_memory,
+                ctx.tenant_id,
+                content=arguments.get("content") or "",
+                scope=scope,
+                session_id=session_id,
+                memory_key=arguments.get("memory_key"),
+                tags=arguments.get("tags") if isinstance(arguments.get("tags"), list) else None,
+                importance=arguments.get("importance", 0.5),
+                source="tool",
+                ttl_s=arguments.get("ttl_s"),
+            )
+        except (MemoryValidationError, TypeError, ValueError) as exc:
+            return ToolResult(ok=False, output=None, error=str(exc))
+        return ToolResult(ok=True, output=stored)
+
+
 class ClockTool(Tool):
     name = "clock"
     description = "Return the current UTC timestamp."
@@ -292,6 +385,8 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
         HttpFetchTool(),
         FileReadTool(),
         KbSearchTool(),
+        MemorySearchTool(),
+        MemorySaveTool(),
         ClockTool(),
         EmitRecommendationTool(),
         RequestRunApprovalTool(),

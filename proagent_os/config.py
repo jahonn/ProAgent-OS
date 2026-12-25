@@ -228,6 +228,12 @@ class Settings(BaseSettings):
     compaction_max_chars: int = Field(default=24_000, ge=512)
     compaction_keep_recent: int = Field(default=12, ge=1)
     compaction_summary_max_chars: int = Field(default=2000, ge=64)
+    # Opt-in long-term memory recall into planner/specialist prompts.
+    # Default false: existing runs do zero agent_memories queries.
+    # See docs/MEMORY.md.
+    memory_auto_inject: bool = False
+    memory_inject_limit: int = 5
+    memory_inject_max_chars: int = 1500
     # extractive (default): join/truncate, no model call, so mock CI stays offline.
     # llm: summarize older turns with the configured chat provider (mock returns
     # a deterministic string; openai uses the OpenAI-compatible client). On
@@ -847,6 +853,33 @@ class Settings(BaseSettings):
         if parsed != parsed:
             return 0.0
         return parsed if parsed > 0 else 0.0
+
+    @field_validator("memory_auto_inject", mode="before")
+    @classmethod
+    def _coerce_memory_auto_inject(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return False
+
+    @field_validator("memory_inject_limit", mode="before")
+    @classmethod
+    def _coerce_memory_inject_limit(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=5, minimum=1, maximum=20)
+
+    @field_validator("memory_inject_max_chars", mode="before")
+    @classmethod
+    def _coerce_memory_inject_max_chars(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=1500, minimum=200, maximum=8000)
 
     @field_validator("tool_timeout_s", mode="before")
     @classmethod
