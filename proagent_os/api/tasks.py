@@ -68,7 +68,7 @@ def _audit_task_decide(action: str, tenant: dict, task_id: str) -> None:
         action,
         task_id,
         tenant.get("id") or "",
-        tenant.get("id") or tenant.get("sub") or "",
+        tenant.get("sub") or tenant.get("id") or "",
         tenant.get("role") or "",
         tenant.get("auth_method") or "",
     )

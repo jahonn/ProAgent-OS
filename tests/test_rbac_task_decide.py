@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any, Dict, List
 
+import pytest
 from fastapi.testclient import TestClient
 
+from proagent_os.config import get_settings
 from proagent_os.db import get_db
 from proagent_os.harness.hitl import TaskHitlService, execute_fingerprint
 from proagent_os.llm.mock import MOCK_HITL_DEMO_MARKER
 from proagent_os.main import create_app
+from proagent_os.oidc import InvalidToken, set_token_verifier
 from proagent_os.rbac import Permission, Role, has_permission, set_tenant_role
 from proagent_os.services import get_services
 
@@ -310,3 +315,76 @@ def test_readonly_still_cannot_decide_and_default_auth_mode_unchanged():
         listed = client.get(f"/api/v1/tasks/{task_id}", headers=headers)
         assert listed.status_code == 200
         assert listed.json()["status"] == "awaiting_human"
+
+
+class _ClaimVerifier:
+    def __init__(self, token: str, claims: dict) -> None:
+        self.token = token
+        self.claims = claims
+
+    def verify(self, token: str) -> dict:
+        if token != self.token:
+            raise InvalidToken("mock verifier rejected the token")
+        return self.claims
+
+
+def test_audit_actor_prefers_oidc_sub_and_falls_back_to_tenant_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    issuer = "https://idp.example/realms/proagent"
+    audience = "proagent-os"
+    with _client() as client:
+        created = _create(client, "Audit Actor Co")
+        headers = _headers(created["api_key"])
+        api_task = _pause_task(client, headers)
+        with caplog.at_level(logging.INFO, logger="proagent.tasks"):
+            resumed = client.post(
+                f"/api/v1/tasks/{api_task}/resume",
+                headers=headers,
+                json={"note": "api-key"},
+            )
+        assert resumed.status_code == 200, resumed.text
+        api_logs = [rec.getMessage() for rec in caplog.records if "task_decide" in rec.getMessage()]
+        assert any(
+            f"actor={created['id']}" in msg and f"tenant_id={created['id']}" in msg
+            for msg in api_logs
+        )
+        assert all("actor=user-approver-alice" not in msg for msg in api_logs)
+
+    monkeypatch.setenv("PROAGENT_AUTH_MODE", "oidc")
+    monkeypatch.setenv("PROAGENT_OIDC_ISSUER", issuer)
+    monkeypatch.setenv("PROAGENT_OIDC_AUDIENCE", audience)
+    monkeypatch.setenv("PROAGENT_OIDC_CLIENT_ID", "proagent-os")
+    get_settings.cache_clear()
+    sub = "user-approver-alice"
+    token = "mock.oidc.approver"
+    with _client() as client:
+        created = _create(client, "OIDC Audit Co")
+        headers = _headers(created["api_key"])
+        oidc_task = _pause_task(client, headers)
+        set_token_verifier(
+            _ClaimVerifier(
+                token,
+                {
+                    "iss": issuer,
+                    "aud": audience,
+                    "sub": sub,
+                    "role": "tenant_operator",
+                    "tenant_id": created["id"],
+                    "exp": time.time() + 3600,
+                },
+            )
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="proagent.tasks"):
+            resumed = client.post(
+                f"/api/v1/tasks/{oidc_task}/resume",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"note": "oidc"},
+            )
+        assert resumed.status_code == 200, resumed.text
+        oidc_logs = [rec.getMessage() for rec in caplog.records if "task_decide" in rec.getMessage()]
+        assert any(
+            f"actor={sub}" in msg and f"tenant_id={created['id']}" in msg for msg in oidc_logs
+        )
+        assert all(f"actor={created['id']}" not in msg for msg in oidc_logs)
