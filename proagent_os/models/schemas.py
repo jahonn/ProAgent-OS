@@ -563,3 +563,57 @@ class TaskRead(BaseModel):
     root_task_id: Optional[str] = None
     delegation_depth: int = 0
 
+
+class HttpToolCreate(BaseModel):
+    """POST body for ``/api/v1/tools/http``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    url_template: str
+    method: str = "GET"
+    description: str = ""
+    headers: Optional[Dict[str, str]] = None
+    secret_headers: Optional[Dict[str, str]] = None
+    parameters_schema: Optional[Dict[str, Any]] = None
+    param_locations: Optional[Dict[str, str]] = None
+    timeout_seconds: Optional[float] = None
+    requires_approval: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+
+class HttpToolUpdate(BaseModel):
+    """PATCH body for ``/api/v1/tools/http/{tool_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    url_template: Optional[str] = None
+    method: Optional[str] = None
+    description: Optional[str] = None
+    headers: Optional[Dict[str, str]] = None
+    secret_headers: Optional[Dict[str, str]] = None
+    parameters_schema: Optional[Dict[str, Any]] = None
+    param_locations: Optional[Dict[str, str]] = None
+    timeout_seconds: Optional[float] = None
+    requires_approval: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+
+class HttpToolImportOpenAPI(BaseModel):
+    """POST body for ``/api/v1/tools/http/import-openapi``.
+
+    ``spec`` is a JSON object. ``spec_text`` may be a JSON or YAML string.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec: Optional[Any] = None
+    spec_text: Optional[str] = None
+    base_url: Optional[str] = None
+    headers: Optional[Dict[str, str]] = None
+    secret_headers: Optional[Dict[str, str]] = None
+    name_prefix: Optional[str] = None
+    dry_run: bool = False
+    overwrite: bool = False
+

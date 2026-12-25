@@ -214,6 +214,20 @@ class Settings(BaseSettings):
     # this process and inherit tenant auth, the task pipeline, DLP, HITL,
     # usage metering, and the response cache.
     openai_compat_enabled: bool = False
+    # Opt-in per-tenant custom HTTP / OpenAPI 3.x tools. Default false so
+    # ``/api/v1/tools/http`` returns HTTP 404 and runs do not overlay tenant
+    # HTTP tools. See docs/TOOLS.md.
+    custom_http_tools_enabled: bool = False
+    # SSRF guard for custom HTTP tools. Default false: loopback, private,
+    # link-local, multicast, reserved, unspecified, and metadata addresses
+    # are rejected. Tenants cannot set this themselves.
+    custom_http_tools_allow_private_nets: bool = False
+    # Default false: custom HTTP tool URLs must use ``https://``. ``http://``
+    # is accepted only when this operator flag is true.
+    custom_http_tools_allow_http: bool = False
+    custom_http_tools_default_timeout_seconds: float = 15.0
+    custom_http_tools_max_response_bytes: int = 65536
+    custom_http_tools_max_per_tenant: int = 50
     # Opt-in context-isolated sub-agent delegation (``delegate_subagent``).
     # Default false so existing runs and tests never register the tool.
     # See docs/ARCHITECTURE.md.
@@ -949,7 +963,15 @@ class Settings(BaseSettings):
                 return False
         return value
 
-    @field_validator("a2a_enabled", "mcp_server_enabled", "openai_compat_enabled", mode="before")
+    @field_validator(
+        "a2a_enabled",
+        "mcp_server_enabled",
+        "openai_compat_enabled",
+        "custom_http_tools_enabled",
+        "custom_http_tools_allow_private_nets",
+        "custom_http_tools_allow_http",
+        mode="before",
+    )
     @classmethod
     def _coerce_a2a_enabled(cls, value: object) -> object:
         if value is None or value == "":
@@ -965,6 +987,32 @@ class Settings(BaseSettings):
             if text in {"0", "false", "no", "off"}:
                 return False
         return value
+
+    @field_validator("custom_http_tools_default_timeout_seconds", mode="before")
+    @classmethod
+    def _coerce_custom_http_tools_default_timeout_seconds(cls, value: object) -> object:
+        default = 15.0
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed != parsed or parsed <= 0:
+            return default
+        return parsed if parsed <= 120.0 else 120.0
+
+    @field_validator("custom_http_tools_max_response_bytes", mode="before")
+    @classmethod
+    def _coerce_custom_http_tools_max_response_bytes(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=65536, minimum=256, maximum=1_048_576)
+
+    @field_validator("custom_http_tools_max_per_tenant", mode="before")
+    @classmethod
+    def _coerce_custom_http_tools_max_per_tenant(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=50, minimum=1, maximum=200)
 
     @field_validator("a2a_public_url", mode="before")
     @classmethod

@@ -141,6 +141,14 @@ def _isolate_db(tmp_path, monkeypatch):
     # OpenAI-compatible gateway stays off so GET /v1/models and
     # POST /v1/chat/completions remain 404.
     monkeypatch.setenv("PROAGENT_OPENAI_COMPAT_ENABLED", "false")
+    # Custom HTTP / OpenAPI tools stay off so management routes remain 404
+    # and specialist tool lists stay unchanged.
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_PRIVATE_NETS", "false")
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_HTTP", "false")
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_DEFAULT_TIMEOUT_SECONDS", "15")
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_RESPONSE_BYTES", "65536")
+    monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_PER_TENANT", "50")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")

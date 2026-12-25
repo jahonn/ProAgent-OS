@@ -8,6 +8,7 @@ from proagent_os.api import (
     dlp,
     evals,
     feedback,
+    http_tools,
     kb,
     mcp_server,
     memories,
@@ -47,3 +48,4 @@ api_router.include_router(usage.router, prefix="/usage", tags=["usage"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(a2a.rpc_router, prefix="/a2a", tags=["a2a"])
 api_router.include_router(mcp_server.router, prefix="/mcp", tags=["mcp"])
+api_router.include_router(http_tools.router, prefix="/tools/http", tags=["http-tools"])

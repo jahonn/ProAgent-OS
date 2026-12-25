@@ -1062,6 +1062,41 @@ def _migration_0030_response_cache(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _RESPONSE_CACHE_SQL)
 
 
+# Per-tenant custom HTTP / OpenAPI 3.x tools. ``secret_headers_json`` is stored
+# separately from non-secret ``headers_json`` and is never returned by list/get.
+# Registry names are ``http_<name>`` so they cannot collide with builtins.
+_CUSTOM_HTTP_TOOLS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_http_tools (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL,
+    url_template TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    secret_headers_json TEXT NOT NULL DEFAULT '{}',
+    parameters_schema_json TEXT NOT NULL DEFAULT '{}',
+    param_locations_json TEXT NOT NULL DEFAULT '{}',
+    timeout_seconds REAL NOT NULL DEFAULT 15.0,
+    requires_approval INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    UNIQUE (tenant_id, name),
+    CHECK (method IN ('GET', 'POST', 'PUT', 'PATCH', 'DELETE'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_http_tools_tenant
+    ON tenant_http_tools(tenant_id, name);
+"""
+
+
+def _migration_0031_custom_http_tools(conn: sqlite3.Connection) -> None:
+    """Per-tenant custom HTTP and OpenAPI 3.x tool plugins."""
+    _exec_script(conn, _CUSTOM_HTTP_TOOLS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -1093,6 +1128,7 @@ MIGRATIONS: List[Migration] = [
     Migration(28, "0028_task_feedback", _migration_0028_task_feedback),
     Migration(29, "0029_eval_suites", _migration_0029_eval_suites),
     Migration(30, "0030_response_cache", _migration_0030_response_cache),
+    Migration(31, "0031_custom_http_tools", _migration_0031_custom_http_tools),
 ]
 
 

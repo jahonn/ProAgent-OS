@@ -631,6 +631,20 @@ server is logged and skipped; the rest of the run continues.
 cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
 `tenant.mcp_server.deleted`. Details: [TOOLS.md](TOOLS.md).
 
+## Per-tenant custom HTTP tools
+
+`PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED` defaults to **false**. Management
+routes under `/api/v1/tools/http` return HTTP 404 and runs do not overlay
+tenant HTTP tools. When enabled, tenants register REST tools or import an
+OpenAPI 3.x spec without writing Python. Migration `0031_custom_http_tools`
+stores `tenant_http_tools`. The registry name is `http_<name>`. Secret
+headers stay in `secret_headers_json` and are omitted from API responses.
+HTTPS is required unless `PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_HTTP=true`.
+Private and metadata addresses stay blocked unless
+`PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_PRIVATE_NETS=true`. Redirects are not
+followed. Mutating methods default to HITL approval. GET tools may use the
+response cache when it is enabled. Details: [TOOLS.md](TOOLS.md).
+
 ## Per-tenant lifecycle webhooks (opt-in)
 
 Tenants may register signed outbound webhooks in `tenant_webhooks`
@@ -1159,6 +1173,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
+| Opt-in per-tenant custom HTTP / OpenAPI 3.x tools (`PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED` default off): `/api/v1/tools/http` CRUD and import, `http_<name>` registry overlay, SSRF / HTTPS defaults, secret-header redaction, HITL on mutating methods | Arbitrary scripting, redirect following, private-network calls by default |
 | Opt-in MCP Streamable HTTP server (`PROAGENT_MCP_SERVER_ENABLED` default off): JSON-RPC tools and resources on `POST /api/v1/mcp` for Cursor / Claude Desktop / custom clients | MCP prompts, sampling, `tools/listChanged`, SSE GET stream |
 | Opt-in A2A protocol server (`PROAGENT_A2A_ENABLED` default off): public Agent Card, JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` / `message/stream`, HITL `input-required` mapping | Push notifications, gRPC, authenticated extended card |
 | Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
@@ -1254,7 +1269,8 @@ When tenant DLP is enabled, cache rows persist redacted `query_text` and `payloa
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/kb/` — ingest, chunking, embeddings, FTS5 BM25 (`fts.py`), Reciprocal Rank Fusion, and vector stores
-- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
+- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; per-tenant custom HTTP / OpenAPI tools in `http_tools.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
+- `proagent_os/api/http_tools.py` — tenant-scoped `/api/v1/tools/http` management and OpenAPI import routes
 - `proagent_os/harness/guardrails.py` — pre-tool / post-tool guardrail protocol, engine, and opt-in env builtins
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/webhooks.py` — per-tenant signed lifecycle webhooks, SSRF checks, retries, delivery log

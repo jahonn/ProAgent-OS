@@ -153,6 +153,7 @@ from proagent_os.professional.brand.store import BrandStore
 from proagent_os.professional.skills.loader import SkillLoader
 from proagent_os.professional.tools.approval import tool_requires_approval_for_tenant
 from proagent_os.professional.tools.base import ToolContext, ToolRegistry
+from proagent_os.professional.tools.http_tools import tenant_http_tool_names
 from proagent_os.professional.tools.tenant_mcp import (
     bind_tenant_mcp_tools,
     current_run_registry,
@@ -2503,7 +2504,10 @@ class Orchestrator:
             return True
         if tool_name == _SUBAGENT_TOOL and self._run_tools().get(_SUBAGENT_TOOL) is not None:
             return True
-        return tool_name in tenant_mcp_tool_names(self._run_tools())
+        registry = self._run_tools()
+        return tool_name in tenant_mcp_tool_names(registry) or tool_name in tenant_http_tool_names(
+            registry
+        )
 
     async def _execute_approved_gated_tool(
         self,
@@ -3655,6 +3659,9 @@ class Orchestrator:
         if _SUBAGENT_TOOL not in tools_allowed and registry.get(_SUBAGENT_TOOL) is not None:
             tools_allowed.append(_SUBAGENT_TOOL)
         for name in sorted(tenant_mcp_tool_names(registry)):
+            if name not in tools_allowed:
+                tools_allowed.append(name)
+        for name in sorted(tenant_http_tool_names(registry)):
             if name not in tools_allowed:
                 tools_allowed.append(name)
         from proagent_os.llm.prompt_cache import prompt_cache_enabled
