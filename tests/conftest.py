@@ -132,6 +132,8 @@ def _isolate_db(tmp_path, monkeypatch):
     # A2A protocol server stays off so existing REST tests keep 404 on discovery.
     monkeypatch.setenv("PROAGENT_A2A_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_A2A_PUBLIC_URL", "")
+    # MCP Streamable HTTP server stays off so POST /api/v1/mcp remains 404.
+    monkeypatch.setenv("PROAGENT_MCP_SERVER_ENABLED", "false")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")

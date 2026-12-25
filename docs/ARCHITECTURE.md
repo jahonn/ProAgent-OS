@@ -50,6 +50,35 @@ and re-run offline against recorded tool stubs; see the replay section below.
 same loop on a bounded in-process queue. See the background section
 below.
 
+## MCP Streamable HTTP server (opt-in)
+
+`PROAGENT_MCP_SERVER_ENABLED` defaults to **false**. `POST /api/v1/mcp`
+returns HTTP 404, so existing REST clients stay unchanged. When enabled,
+`proagent_os/harness/mcp_server.py` speaks MCP JSON-RPC protocol
+`2025-03-26`. `initialize` returns that version, `serverInfo`
+(`proagent-os` / package version), and capabilities for tools and
+resources (`listChanged: false`). JSON-RPC notifications (no `id`,
+including `notifications/initialized`) return HTTP 202 with an empty
+body. `ping` returns `{}`.
+
+The endpoint requires tenant auth (`Authorization: Bearer` or
+`X-API-Key`). `tools/list` advertises only tools the principal or
+scoped key may call. `proagent_run_task` requires `task.write` and
+reuses the orchestrator path (quotas, DLP, prompt registry, HITL).
+Default `blocking` is true; `blocking: false` uses the background
+queue. `awaiting_human` returns a safe `hitl_action_preview` without
+raw arguments or secrets. `proagent_get_task` requires `task.read`;
+cross-tenant ids look missing. `proagent_search_kb` runs hybrid FTS5
+BM25 + vector RRF. `proagent_list_skills`, `proagent_recall_memory`,
+and `proagent_save_memory` reuse the existing skill and memory
+permissions (`task.read` / `task.write`). Memory writes apply tenant
+DLP scrubbing or blocking. `resources/list` and `resources/read`
+expose `proagent://skills` and tenant-isolated
+`proagent://kb/documents` / `proagent://kb/documents/{doc_id}`.
+`DlpBlockedError` becomes a structured MCP `isError` result. Calls
+write `mcp_server.rpc` and, when tracing is on, set
+`proagent.mcp_server.method` / `proagent.mcp_server.tool`.
+
 ## A2A protocol server (opt-in)
 
 `PROAGENT_A2A_ENABLED` defaults to **false**. Discovery
@@ -1117,6 +1146,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
+| Opt-in MCP Streamable HTTP server (`PROAGENT_MCP_SERVER_ENABLED` default off): JSON-RPC tools and resources on `POST /api/v1/mcp` for Cursor / Claude Desktop / custom clients | MCP prompts, sampling, `tools/listChanged`, SSE GET stream |
 | Opt-in A2A protocol server (`PROAGENT_A2A_ENABLED` default off): public Agent Card, JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` / `message/stream`, HITL `input-required` mapping | Push notifications, gRPC, authenticated extended card |
 | Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
 | Named scoped tenant API keys (`tenant_api_keys`, SHA-256 at rest, `apikey.manage`, grace-period rotation) | Per-key IP allowlists / hosted key dashboards |

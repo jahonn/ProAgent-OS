@@ -814,6 +814,30 @@ curl -s -X POST http://localhost:8080/api/v1/a2a \
 
 `message/send` blocks until the task completes, pauses for HITL (`status.state` `input-required`), or fails. Set `"configuration":{"blocking":false}` to return immediately and poll with `tasks/get`. `message/stream` returns `text/event-stream` JSON-RPC events. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
 
+## 24. Opt-in MCP Streamable HTTP server
+
+Leave `PROAGENT_MCP_SERVER_ENABLED=false` (default) to keep `POST /api/v1/mcp` at HTTP 404. When enabled, Cursor, Claude Desktop, Claude Code, Windsurf, or a custom orchestrator can attach with a tenant key.
+
+```bash
+export PROAGENT_MCP_SERVER_ENABLED=true
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+Cursor / Claude Desktop `mcp.json` (replace `TENANT_KEY`):
+
+```json
+{
+  "mcpServers": {
+    "proagent-os": {
+      "url": "http://localhost:8080/api/v1/mcp",
+      "headers": { "Authorization": "Bearer TENANT_KEY" }
+    }
+  }
+}
+```
+
+The same endpoint accepts `X-API-Key`. `tools/list` hides tools the key cannot call. A `task.read`-only scoped key can fetch tasks, search the KB, list skills, and recall memories; `proagent_run_task` and `proagent_save_memory` stay unavailable. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
+
 
 
 

@@ -72,6 +72,10 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `POST /api/v1/a2a` `message/send`, `tasks/send`, `message/stream`, `tasks/sendSubscribe`, `tasks/cancel` | `task.write` | JSON-RPC `-32003` |
 | `POST /api/v1/a2a` `tasks/get` | `task.read` | JSON-RPC `-32003` |
 | `GET /.well-known/agent.json`, `GET /.well-known/agent-card.json` | none (public card) | HTTP 404 when `PROAGENT_A2A_ENABLED=false` |
+| `POST /api/v1/mcp` | tenant Bearer or `X-API-Key` | HTTP 404 when `PROAGENT_MCP_SERVER_ENABLED=false`; HTTP 401 without a usable key |
+| `POST /api/v1/mcp` `tools/call` `proagent_run_task`, `proagent_save_memory` | `task.write` | MCP `isError` / JSON-RPC forbidden |
+| `POST /api/v1/mcp` `tools/call` `proagent_get_task`, `proagent_search_kb`, `proagent_list_skills`, `proagent_recall_memory` | `task.read` | MCP `isError` / JSON-RPC forbidden |
+| `POST /api/v1/mcp` `resources/list`, `resources/read` | `task.read` | unauthorized callers see only permitted resources |
 | `GET /api/v1/prompts`, `GET .../versions`, `POST .../resolve` | `prompt.read` | allowed |
 | `POST /api/v1/prompts/{name}/versions`, `POST .../promote`, `POST .../rollback`, `PUT .../canary`, `DELETE /api/v1/prompts/{name}` | `prompt.write` | 403 |
 | `GET /api/v1/dlp/policy`, `POST /api/v1/dlp/test` | `dlp.read` | allowed |

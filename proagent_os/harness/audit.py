@@ -60,6 +60,7 @@ EVENT_PROMPT_DELETED = "prompt.deleted"
 EVENT_PROMPT_RESOLVED = "prompt.resolved"
 EVENT_TASK_FEEDBACK_RECORDED = "task.feedback.recorded"
 EVENT_TASK_FEEDBACK_DELETED = "task.feedback.deleted"
+EVENT_MCP_SERVER_RPC = "mcp_server.rpc"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.
