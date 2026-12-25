@@ -4,6 +4,7 @@ from proagent_os.api import (
     agents,
     dashboard,
     dlp,
+    feedback,
     kb,
     memories,
     metrics,
@@ -24,9 +25,11 @@ api_router.include_router(tenants.router, prefix="/tenants", tags=["tenants"])
 api_router.include_router(webhooks.router, prefix="/tenants", tags=["webhooks"])
 api_router.include_router(agents.router, prefix="/agents", tags=["agents"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
+api_router.include_router(feedback.task_router, prefix="/tasks", tags=["feedback"])
 api_router.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
 api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])
 api_router.include_router(dlp.router, prefix="/dlp", tags=["dlp"])
+api_router.include_router(feedback.router, prefix="/feedback", tags=["feedback"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
 api_router.include_router(kb.router, prefix="/kb", tags=["kb"])
 api_router.include_router(memories.router, prefix="/memories", tags=["memories"])

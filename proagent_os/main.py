@@ -80,7 +80,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # /api/v1 includes tenant prompt registry and DLP policy routes.
+    # /api/v1 includes tenant prompt registry, DLP policy, and task feedback routes.
     app.include_router(api_router)
 
     from proagent_os.harness.dlp import DlpBlockedError

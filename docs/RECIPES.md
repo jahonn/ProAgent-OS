@@ -768,4 +768,30 @@ curl -s -X DELETE http://localhost:8080/api/v1/dlp/policy \
 
 Modes: `redact`, `pseudonymize`, `warn`, `block`. Audit and webhook surfaces always persist or send irreversible redaction. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
+## 22. Per-tenant task feedback and eval export
+
+Record a rating on a finished task, compare active vs canary prompt quality, then export a DLP-safe JSONL dataset. Reads require `feedback.read`; writes require `feedback.write`. Export defaults to `apply_dlp=true`.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tasks/${TASK_ID}/feedback \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"rating":5,"thumbs":1,"label":"accurate","comment":"Matches the runbook.","expected_output":"Page on-call with the API 5xx runbook."}'
+
+curl -s http://localhost:8080/api/v1/feedback/summary \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s "http://localhost:8080/api/v1/feedback/export?format=eval_jsonl&min_rating=4" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s "http://localhost:8080/api/v1/feedback/export?format=openai_sft&only_with_expected_output=true" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s "http://localhost:8080/api/v1/feedback/export?format=dpo" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+`eval_jsonl` rows include `task_id`, `goal`/`input`, `actual_output`, `expected_output`, scores, and the prompt-version snapshot. `openai_sft` uses `expected_output` when present, otherwise the task result. `dpo` keeps only rows that have both a golden answer and an actual output. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
+
 
