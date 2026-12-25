@@ -306,3 +306,30 @@ structured fields. A HITL pause keeps the schema on the checkpoint so
 resume still validates the final answer.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 7. Signed tenant lifecycle webhooks
+
+Register an HTTPS receiver, store the `whsec_…` secret from the create
+response, and verify `X-ProAgent-Signature`. A tenant with no webhook
+rows does no outbound webhook I/O. Private URLs stay blocked unless
+`PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS=true`.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_WEBHOOK_TIMEOUT_S=5
+export PROAGENT_WEBHOOK_MAX_RETRIES=2
+export PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS=false
+
+curl -s -X POST "http://localhost:8080/api/v1/tenants/${TENANT_ID}/webhooks" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://hooks.example.com/proagent","events":["task.completed","task.failed","hitl.paused","hitl.resumed","hitl.rejected"]}'
+```
+
+The create response includes `secret` once. Later `GET` list/detail
+omit it. Verify a delivery with
+`proagent_os.harness.webhooks.verify_webhook_signature`. Inspect
+attempts at
+`GET /api/v1/tenants/{id}/webhooks/{webhook_id}/deliveries`.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).

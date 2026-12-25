@@ -50,6 +50,13 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_MCP_SERVERS", "")
     monkeypatch.setenv("PROAGENT_MCP_CALL_TIMEOUT_S", "15")
     monkeypatch.setenv("PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS", "false")
+    # Lifecycle webhooks stay process-enabled; tenants opt in by registering.
+    # Private URLs stay blocked. Dedicated tests install a fake sender.
+    monkeypatch.setenv("PROAGENT_WEBHOOKS_ENABLED", "true")
+    monkeypatch.setenv("PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS", "false")
+    monkeypatch.setenv("PROAGENT_WEBHOOK_TIMEOUT_S", "5")
+    monkeypatch.setenv("PROAGENT_WEBHOOK_MAX_RETRIES", "2")
+    monkeypatch.setenv("PROAGENT_WEBHOOK_MAX_CONCURRENCY", "4")
     # Extra HITL gates stay off so mock demos and existing tool calls are unchanged.
     monkeypatch.setenv("PROAGENT_TOOL_APPROVAL_REQUIRED", "")
     # Default 30s bound. Fast mock tools finish well under this. Dedicated
@@ -151,6 +158,12 @@ def _isolate_db(tmp_path, monkeypatch):
             close_tenant_mcp_manager()
         except Exception:
             pass
+    try:
+        from proagent_os.harness.webhooks import reset_webhooks
+
+        reset_webhooks()
+    except Exception:
+        pass
     reset_token_verifier()
     get_settings.cache_clear()
     reset_llm_cache()

@@ -42,6 +42,8 @@ Versions are the ordered steps in `proagent_os/migrations.py`. Each step is SQL,
 
 `0015_task_structured_output` adds `tasks.output_schema_json` (default `''`), `output_schema_name` (default `''`), `structured_output_json` (default `''`), `structured_output_valid` (NULL until a schema run finishes; `1` / `0` after), and `structured_output_error` (default `''`). Historical rows stay valid. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
+`0016_tenant_webhooks` adds `tenant_webhooks` (`id`, `tenant_id`, `url`, `events_json`, `secret`, `enabled` default 1, `created_at`, `updated_at`) and `webhook_deliveries` (`id`, `webhook_id`, `tenant_id`, `task_id` default `''`, `event_type`, `status` `delivered` \| `failed` \| `skipped_ssrf`, `attempts`, `http_status`, `error`, `created_at`, `delivered_at`). An empty `tenant_webhooks` table means a tenant has no outbound webhook I/O. `secret` is the HMAC signing key: it is returned once on create and never listed. Delivery `error` is sanitized and secret-redacted. Indexes: `idx_tenant_webhooks_tenant`, `idx_webhook_deliveries_webhook`, `idx_webhook_deliveries_tenant`. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
 A partial file (for example a `tenants` table from before `key_status` existed, without the rest of the baseline tables) is not stamped. Version 1 creates the missing tables and adds `key_status` when that column is absent.
 
 sqlite-vec virtual tables (`kb_vec_index`, `kb_vec_d*`) are not part of these migrations. The vector store creates them when `PROAGENT_KB_VECTOR_STORE=sqlite_vec` and the `vec` extra is installed. Migrating does not import `sqlite_vec`.

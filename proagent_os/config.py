@@ -108,6 +108,17 @@ class Settings(BaseSettings):
     # this themselves. See docs/TOOLS.md.
     mcp_http_allow_private_hosts: bool = False
 
+    # Opt-in per-tenant signed outbound task / HITL lifecycle webhooks.
+    # Process gate defaults true so a registered webhook can deliver; a
+    # tenant with no enabled rows still does zero outbound webhook I/O.
+    # Private / loopback / metadata URLs stay blocked unless
+    # PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS=true (local dev / tests).
+    webhooks_enabled: bool = True
+    webhook_allow_private_urls: bool = False
+    webhook_timeout_s: float = Field(default=5.0, gt=0, le=30)
+    webhook_max_retries: int = Field(default=2, ge=0, le=5)
+    webhook_max_concurrency: int = Field(default=4, ge=1, le=16)
+
     # Outer plan-and-replan loop (stub). Default off = zero behavior change vs
     # prior releases. When enabled, after specialist steps, heuristic triggers
     # (empty plan, empty/failed step results) may call the planner again with
@@ -289,6 +300,82 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @field_validator(
+        "webhooks_enabled",
+        "webhook_allow_private_urls",
+        "mcp_http_allow_private_hosts",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_webhook_bools(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("webhook_timeout_s", mode="before")
+    @classmethod
+    def _coerce_webhook_timeout_s(cls, value: object) -> object:
+        if value is None or value == "":
+            return 5.0
+        if isinstance(value, bool):
+            return 5.0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 5.0
+            try:
+                value = float(text)
+            except ValueError:
+                return 5.0
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 5.0
+        if parsed != parsed or parsed <= 0:
+            return 5.0
+        return parsed if parsed <= 30.0 else 30.0
+
+    @field_validator("webhook_max_retries", mode="before")
+    @classmethod
+    def _coerce_webhook_max_retries(cls, value: object) -> object:
+        if value is None or value == "":
+            return 2
+        if isinstance(value, bool):
+            return 2
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 2
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 2
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 2
+        if parsed < 0:
+            return 0
+        return parsed if parsed <= 5 else 5
+
+    @field_validator("webhook_max_concurrency", mode="before")
+    @classmethod
+    def _coerce_webhook_max_concurrency(cls, value: object) -> object:
+        return _coerce_positive_int(value, default=4)
 
     @field_validator("otel_capture_content", mode="before")
     @classmethod

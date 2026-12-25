@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from contextvars import ContextVar
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from proagent_os.config import get_settings
@@ -25,6 +26,7 @@ from proagent_os.harness.hitl import (
     REQUEST_RUN_APPROVAL_TOOL,
     HitlExecuteBlocked,
     HitlLease,
+    HitlLeaseLost,
     RunPaused,
     TaskHitlService,
     approved_tools_from_checkpoint,
@@ -126,6 +128,31 @@ from proagent_os.professional.tools.tenant_mcp import (
 )
 
 logger = logging.getLogger("proagent.orchestrator")
+_webhook_task_id: ContextVar[str] = ContextVar("proagent_webhook_task_id", default="")
+
+
+def _dispatch_webhook_task_failed(tenant_id: str, task_id: str, exc: BaseException) -> None:
+    try:
+        from proagent_os.harness.webhooks import (
+            EVENT_TASK_FAILED,
+            dispatch_task_lifecycle,
+        )
+
+        dispatch_task_lifecycle(
+            tenant_id,
+            EVENT_TASK_FAILED,
+            task_id=task_id,
+            extra={
+                "status": "failed",
+                "error": sanitize_error_message(exc),
+            },
+        )
+    except Exception:
+        logger.exception(
+            "webhook task.failed dispatch failed tenant_id=%s task_id=%s",
+            tenant_id,
+            task_id,
+        )
 
 # Tools the specialist loop may call even when the agent YAML omits them.
 _ALWAYS_ALLOWED_TOOLS = frozenset(
@@ -657,6 +684,7 @@ class Orchestrator:
         sink = event_sink if event_sink is not None else self.event_sink
         token = bind_tenant(tenant_id)
         sink_token = bind_event_sink(sink)
+        task_token = _webhook_task_id.set("")
         try:
             with bind_tenant_mcp_tools(tenant_id, self.tools):
                 try:
@@ -669,18 +697,22 @@ class Orchestrator:
                         output_schema_name=output_schema_name,
                     )
                 except Exception as exc:
+                    failed_task_id = str(getattr(sink, "task_id", "") or "") if sink is not None else ""
+                    if not failed_task_id:
+                        failed_task_id = _webhook_task_id.get()
+                    _dispatch_webhook_task_failed(tenant_id, failed_task_id, exc)
                     if sink is not None and not getattr(sink, "terminal", False):
-                        task_id = str(getattr(sink, "task_id", "") or "")
                         await sink.emit(
                             EVENT_TASK_FAILED,
                             {
-                                "task_id": task_id,
+                                "task_id": failed_task_id,
                                 "error": sanitize_error_message(exc),
                             },
-                            task_id=task_id or None,
+                            task_id=failed_task_id or None,
                         )
                     raise
         finally:
+            _webhook_task_id.reset(task_token)
             unbind_event_sink(sink_token)
             unbind_tenant(token)
 
@@ -709,6 +741,7 @@ class Orchestrator:
         prior_block = self.memory.prior_context_block(conversation_id)
 
         task_id = new_id("task")
+        _webhook_task_id.set(task_id)
         now = utcnow()
         self.db.insert(
             "tasks",
@@ -983,6 +1016,24 @@ class Orchestrator:
             completed["answer"] = final
             completed["summary"] = final
             await emit_task_event(EVENT_TASK_COMPLETED, completed, task_id=task_id)
+        try:
+            from proagent_os.harness.webhooks import (
+                EVENT_TASK_COMPLETED as WEBHOOK_TASK_COMPLETED,
+                dispatch_task_lifecycle,
+            )
+
+            dispatch_task_lifecycle(
+                tenant_id,
+                WEBHOOK_TASK_COMPLETED,
+                payload,
+                task_id=task_id,
+            )
+        except Exception:
+            logger.exception(
+                "webhook task.completed dispatch failed tenant_id=%s task_id=%s",
+                tenant_id,
+                task_id,
+            )
         return payload
 
     def _pause_for_hitl(
@@ -1183,17 +1234,28 @@ class Orchestrator:
                         task_id=task_id,
                         session_id=session_id or None,
                     ):
-                        return await self._resume_after_hitl(
-                            tenant_id,
-                            task_id,
-                            actor=actor,
-                            note=note,
-                            reexecute=reexecute,
-                            scope=scope,
-                            grant_ttl_s=grant_ttl_s,
-                            granted_by=granted_by,
-                            lease=lease,
-                        )
+                        token_task = _webhook_task_id.set(task_id)
+                        try:
+                            return await self._resume_after_hitl(
+                                tenant_id,
+                                task_id,
+                                actor=actor,
+                                note=note,
+                                reexecute=reexecute,
+                                scope=scope,
+                                grant_ttl_s=grant_ttl_s,
+                                granted_by=granted_by,
+                                lease=lease,
+                            )
+                        except Exception as exc:
+                            if not isinstance(
+                                exc,
+                                (HitlExecuteBlocked, HitlLeaseLost, ValueError, KeyError),
+                            ):
+                                _dispatch_webhook_task_failed(tenant_id, task_id, exc)
+                            raise
+                        finally:
+                            _webhook_task_id.reset(token_task)
         finally:
             unbind_run_budget(budget_token)
             unbind_tenant(token)
@@ -1524,6 +1586,24 @@ class Orchestrator:
             "grant_expires_at": grant_expires_at,
         }
         payload.update(self._structured_public_fields(structured, output_schema))
+        try:
+            from proagent_os.harness.webhooks import (
+                EVENT_TASK_COMPLETED as WEBHOOK_TASK_COMPLETED,
+                dispatch_task_lifecycle,
+            )
+
+            dispatch_task_lifecycle(
+                tenant_id,
+                WEBHOOK_TASK_COMPLETED,
+                payload,
+                task_id=task_id,
+            )
+        except Exception:
+            logger.exception(
+                "webhook task.completed dispatch failed tenant_id=%s task_id=%s",
+                tenant_id,
+                task_id,
+            )
         return payload
 
     def _guard_running_receipt_recovery(

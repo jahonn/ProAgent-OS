@@ -67,6 +67,21 @@ class TenantContextPolicyUpdate(BaseModel):
     tokenizer: Literal["auto", "heuristic", "tiktoken"] = "auto"
 
 
+class TenantWebhookCreate(BaseModel):
+    """POST body for ``/api/v1/tenants/{tenant_id}/webhooks``.
+
+    ``secret`` is optional. When omitted the server mints a ``whsec_``
+    signing key and returns it once. GET never includes the secret.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    events: Optional[List[str]] = None
+    secret: Optional[str] = None
+    enabled: bool = True
+
+
 class TenantMcpServerUpdate(BaseModel):
     """PUT body for ``/api/v1/tenants/{tenant_id}/mcp-servers/{server_name}``.
 

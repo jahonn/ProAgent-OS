@@ -38,6 +38,12 @@ async def lifespan(_app: FastAPI):
             close_tenant_mcp_manager()
         except Exception:
             logging.getLogger("proagent").exception("tenant MCP session close failed")
+        try:
+            from proagent_os.harness.webhooks import shutdown_webhooks
+
+            shutdown_webhooks()
+        except Exception:
+            logging.getLogger("proagent").exception("webhook dispatcher shutdown failed")
     shutdown_observability()
 
 
