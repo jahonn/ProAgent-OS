@@ -191,10 +191,21 @@ class SqliteVecVectorStore:
             )
 
     def delete(self, db: Database, chunk_ids: Sequence[str]) -> None:
-        """Remove ``kb_vec_d*`` rows for ``chunk_ids``. Missing tables are ignored."""
+        """Remove ``kb_vec_d*`` rows for ``chunk_ids``. Missing tables are ignored.
+
+        BM25-only databases never create ``kb_vec_index``. Probe that table on
+        an ordinary connection first so update/delete stay extension-free when
+        sqlite-vec is selected but unused.
+        """
         ids = [chunk_id for chunk_id in chunk_ids if chunk_id]
         if not ids:
             return
+        with db.connect() as conn:
+            if not _table_exists(conn, "kb_vec_index"):
+                return
+            row = conn.execute("SELECT 1 FROM kb_vec_index LIMIT 1").fetchone()
+            if row is None:
+                return
         with db.connect(initializer=self._loader) as conn:
             if not _table_exists(conn, "kb_vec_index"):
                 return

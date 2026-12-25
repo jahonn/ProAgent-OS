@@ -213,6 +213,43 @@ def test_bm25_does_not_load_extension_when_sqlite_vec_is_selected(monkeypatch):
     assert "sqlite_vec" not in sys.modules
 
 
+def test_bm25_update_and_delete_without_sqlite_vec_extension(monkeypatch):
+    sys.modules.pop("sqlite_vec", None)
+    loaded: list[str] = []
+
+    def boom(conn):
+        loaded.append("load")
+        raise VectorStoreConfigError("should not load")
+
+    monkeypatch.setattr(
+        "proagent_os.professional.kb.vector_store.load_sqlite_vec_extension",
+        boom,
+    )
+    _use(
+        monkeypatch,
+        PROAGENT_KB_VECTOR_STORE="sqlite_vec",
+        PROAGENT_KB_RETRIEVAL="bm25",
+    )
+    tid = _tenant()
+    kb = get_services().kb
+    meta = kb.ingest_text(tid, "manual", "Exact", "alpha beta uniquephrase_bm25vec")
+    doc_id = meta["document_id"]
+    updated = kb.update_document(tid, doc_id, content="alpha beta uniquephrase_bm25vec2")
+    assert updated["document_id"] == doc_id
+    hits = kb.search(tid, "uniquephrase_bm25vec2", top_k=1)
+    assert hits and hits[0]["document_id"] == doc_id
+    assert kb.delete_document(tid, doc_id) is True
+    assert kb.search(tid, "uniquephrase_bm25vec2", top_k=1) == []
+    assert loaded == []
+    assert (
+        get_db().fetchone(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='kb_vec_index'"
+        )
+        is None
+    )
+    assert "sqlite_vec" not in sys.modules
+
+
 def test_missing_package_raises_before_insert(monkeypatch):
     def missing(_conn):
         raise VectorStoreConfigError(
