@@ -364,8 +364,20 @@ to `task_audit_events` without raw secrets.
 
 `tests/fixtures/mcp_fake_server.py` is a local stdio stub for pytest. Streamable HTTP tests use `httpx.MockTransport`. Neither is a product server.
 
+## Per-tenant custom HTTP and OpenAPI 3.x tools
+
+`PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED` defaults to **false**. `/api/v1/tools/http` returns HTTP 404 and specialists do not see tenant HTTP tools. When enabled, a tenant stores rows in `tenant_http_tools` (migration `0031_custom_http_tools`).
+
+Stored `name` must match `^[a-z][a-z0-9_]{1,63}$`. The registry name is always `http_<name>` (`weather` → `http_weather`). That prefix avoids collisions with builtins such as `http_fetch` and with MCP tools named `mcp_*`. A name whose registry form is already registered is rejected.
+
+`GET/POST /api/v1/tools/http`, `GET/PATCH/DELETE /api/v1/tools/http/{tool_id}`, and `POST /api/v1/tools/http/import-openapi` require `http_tools.read` / `http_tools.write`. Secret header values are stored in `secret_headers_json` and never returned; responses list `secret_header_names` only. PATCH that omits `secret_headers` keeps the stored secrets.
+
+HTTPS is required unless `PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_HTTP=true`. Before each request the host is resolved with `socket.getaddrinfo`. Loopback, private, link-local, multicast, reserved, unspecified, and metadata addresses are rejected unless `PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_PRIVATE_NETS=true`. Redirects are not followed (`follow_redirects=False`). Path parameters are URL-encoded and may not contain `/` or `..`. Responses larger than `PROAGENT_CUSTOM_HTTP_TOOLS_MAX_RESPONSE_BYTES` (default 65536) are truncated with `...[truncated]`. Default timeout is `PROAGENT_CUSTOM_HTTP_TOOLS_DEFAULT_TIMEOUT_SECONDS` (15). A tenant may store at most `PROAGENT_CUSTOM_HTTP_TOOLS_MAX_PER_TENANT` tools (default 50).
+
+GET tools default `requires_approval=false` and are cacheable when the tenant response cache is on. POST/PUT/PATCH/DELETE default `requires_approval=true` and reuse HITL grants, guardrails, rate limits, DLP tool-output scrubbing, and the audit log. OpenAPI import accepts a JSON object or a JSON/YAML string, optional `base_url`, headers, `name_prefix`, `dry_run`, and `overwrite`. Non-GET imported operations set `requires_approval=true`.
+
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,strict_schema,builtins,mcp_client,tenant_mcp,approval,timeout,rate_limit}.py`
+- Code: `proagent_os/professional/tools/{base,validation,strict_schema,builtins,mcp_client,tenant_mcp,http_tools,approval,timeout,rate_limit}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)

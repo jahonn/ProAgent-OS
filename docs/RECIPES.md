@@ -993,6 +993,29 @@ print(completion.choices[0].message.content)
 
 `GET /v1/models` requires `task.read`. `POST /v1/chat/completions` requires `task.write` and runs the existing task pipeline, including HITL, DLP, usage metering, and the response cache. Pass `X-ProAgent-Session-Id`, `session_id`, or `user` to keep a session. `X-ProAgent-Bypass-Cache: true` or `"bypass_cache": true` skips the cache. A HITL pause returns an assistant message with `task_id` and `X-ProAgent-Task-Status: awaiting_approval` instead of HTTP 500. Streaming uses standard `chat.completion.chunk` SSE events and ends with `data: [DONE]`.
 
+## 29. Opt-in per-tenant custom HTTP and OpenAPI tools
+
+Default is off: `/api/v1/tools/http` returns HTTP 404. Enable the process flag, then register a GET tool or import an OpenAPI 3.x spec. HTTPS and public addresses are required unless the operator opts into HTTP or private nets.
+
+```bash
+export PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED=true
+# optional operator gates, both default false:
+# export PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_HTTP=true
+# export PROAGENT_CUSTOM_HTTP_TOOLS_ALLOW_PRIVATE_NETS=true
+
+curl -s -X POST http://localhost:8080/api/v1/tools/http \
+  -H "Authorization: Bearer TENANT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"weather","method":"GET","url_template":"https://api.example.com/weather/{city}","parameters_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"param_locations":{"city":"path"},"secret_headers":{"Authorization":"Bearer REPLACE_ME"}}'
+
+curl -s -X POST http://localhost:8080/api/v1/tools/http/import-openapi \
+  -H "Authorization: Bearer TENANT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"spec":{"openapi":"3.0.3","servers":[{"url":"https://api.example.com"}],"paths":{"/status":{"get":{"operationId":"getStatus"}}}},"dry_run":true}'
+```
+
+The stored name `weather` is invoked as `http_weather`. List/get responses include `secret_header_names` and omit secret values. POST/PUT/PATCH/DELETE tools default to HITL approval.
+
 
 
 

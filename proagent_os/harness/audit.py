@@ -71,6 +71,10 @@ EVENT_MCP_SERVER_RPC = "mcp_server.rpc"
 EVENT_CACHE_POLICY_UPDATED = "cache.policy.updated"
 EVENT_CACHE_INVALIDATED = "cache.invalidated"
 EVENT_CACHE_ENTRY_DELETED = "cache.entry.deleted"
+EVENT_HTTP_TOOL_CREATED = "http_tool.created"
+EVENT_HTTP_TOOL_UPDATED = "http_tool.updated"
+EVENT_HTTP_TOOL_DELETED = "http_tool.deleted"
+EVENT_HTTP_TOOL_IMPORTED = "http_tool.imported"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

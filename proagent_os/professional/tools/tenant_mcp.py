@@ -688,6 +688,9 @@ def current_run_registry(fallback: ToolRegistry) -> ToolRegistry:
 def bind_tenant_mcp_tools(tenant_id: str, base_registry: ToolRegistry) -> Iterator[ToolRegistry]:
     """Bind the per-run overlay for ``tenant_id``. Restores the previous view."""
     view = resolve_tenant_mcp_tools(tenant_id, base_registry)
+    from proagent_os.professional.tools.http_tools import resolve_tenant_http_tools
+
+    view = resolve_tenant_http_tools(tenant_id, view)
     token = _RUN_REGISTRY.set(view)
     try:
         yield view
