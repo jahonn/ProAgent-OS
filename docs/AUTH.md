@@ -10,9 +10,11 @@ No client secret belongs in this repository. This sketch does not read one.
 
 | Bearer | Role | What it can do |
 |--------|------|----------------|
-| `PROAGENT_ADMIN_KEY` | `admin` | Create and list tenants, rotate or revoke any tenant key, read usage (one tenant or all). Same calls as before. |
-| Tenant API key, no override | `tenant_operator` | That tenant's existing write APIs, including approve / reject / execute and self-service key rotate / revoke. |
-| Tenant API key with an override | `tenant_readonly` | Read that tenant's recommendations and usage. The gated mutations below return 403. |
+| `PROAGENT_ADMIN_KEY` | `admin` | Create and list tenants, rotate or revoke any tenant key, read usage (one tenant or all), read tasks. Same calls as before. Resume and reject still require a tenant API key. |
+| Tenant API key, no override | `tenant_operator` | That tenant's existing write APIs, including create/run tasks, HITL resume/reject (`task.decide`), recommendation approve / reject / execute, and self-service key rotate / revoke. |
+| Tenant API key with override `tenant_runner` | `tenant_runner` | Create and run that tenant's tasks (`task.write` / `task.run`) and read them. Cannot resume or reject a paused run. |
+| Tenant API key with override `tenant_approver` | `tenant_approver` | Read that tenant's tasks and resume or reject a paused run (`task.decide`). Cannot create or run a task, and does not need the admin key. |
+| Tenant API key with override `tenant_readonly` | `tenant_readonly` | Read that tenant's recommendations, usage, and tasks. The gated mutations below return 403. |
 
 `GET /api/v1/tenants/me` includes `role`. `GET /api/v1/tenants` (admin) includes `role` and still omits the secret. `GET /health` includes `auth_mode`.
 
@@ -25,7 +27,9 @@ curl -s -X PUT http://localhost:8080/api/v1/tenants/ten_xxx/role \
   -d '{"role":"tenant_readonly"}'
 ```
 
-`tenant_operator` puts the key back. `admin` is not a value this endpoint accepts. The row lives in `tenant_role_overrides` (migration `0004_tenant_role_overrides`). The table cannot store `admin`. Role changes are logged as `tenant_role` with the tenant id and the role. They are not written to `tenant_api_key_audit`.
+`tenant_operator` puts the key back. `tenant_runner` and `tenant_approver` are the least-privilege split for task-run HITL: a runner key can start a gated run and cannot approve its own side effect. `admin` is not a value this endpoint accepts. The row lives in `tenant_role_overrides` (migration `0004_tenant_role_overrides`; migration `0008_tenant_hitl_roles` widens the CHECK to `tenant_runner` and `tenant_approver`). The table cannot store `admin`. Role changes are logged as `tenant_role` with the tenant id and the role. They are not written to `tenant_api_key_audit`.
+
+A default tenant key stays `tenant_operator`, so the README curl commands, the mock demo, and CI keep the previous approve path.
 
 ## Permission checks
 
@@ -41,12 +45,15 @@ curl -s -X PUT http://localhost:8080/api/v1/tenants/ten_xxx/role \
 | `POST /api/v1/tenants/me/api-key/revoke` | `apikey.revoke_self` | 403 |
 | `GET /api/v1/recommendations` | `recommendation.read` | allowed |
 | `POST .../approve`, `.../reject`, `.../decide` | `recommendation.decide` | 403, and the row stays `pending` |
-| `POST /api/v1/tasks/{id}/pause` / `resume` / `reject` | `recommendation.decide` (reused for task-run HITL, including recover of a stuck `running` task and reject of `running` when an open checkpoint is stored) | 403; task status unchanged |
+| `POST /api/v1/tasks` | `task.write` | 403 |
+| `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}` | `task.read` | allowed |
+| `POST /api/v1/tasks/{id}/pause` | `recommendation.decide` | 403; task status unchanged |
+| `POST /api/v1/tasks/{id}/resume` / `reject` | `task.decide` (including recover of a stuck `running` task, `reexecute`, and reject of `running` when an open checkpoint is stored) | 403; task status unchanged, no receipt claimed |
 | `GET /api/v1/usage` | `usage.read` | allowed for that tenant only |
 
-Approve, reject, and execute share `recommendation.decide`. An admin key on those routes is still HTTP 400 `Use a tenant API key`, which is the previous behavior. Usage for another tenant is still HTTP 403.
+Recommendation approve, reject, and execute share `recommendation.decide`. Task-run resume and reject require `task.decide`, which is separate from `task.write` / `task.run`. A `tenant_runner` key can create a task and receives 403 on resume and reject. A `tenant_approver` key can inspect and decide without `admin`. `tenant_operator` still has both, so a default tenant key is unchanged. An admin key on recommendation decide routes and on task resume/reject is still HTTP 400 `Use a tenant API key`. The admin role includes `task.decide` in the matrix; those HITL routes still refuse the admin key. Resume and reject log `task_decide` with tenant id, actor, role, and auth method. Usage for another tenant is still HTTP 403.
 
-**Not gated yet.** Creating tasks, knowledge-base writes, monitors, skill invoke, brand update, and the rest of the tenant API still accept any usable tenant key, including `tenant_readonly`. Treating readonly as a global read-only policy is planned. It is not what this sketch does.
+**Not gated yet.** Knowledge-base writes, monitors, skill invoke, brand update, and the rest of the tenant API still accept any usable tenant key, including `tenant_readonly`. Treating readonly as a global read-only policy is planned. It is not what this sketch does.
 
 ## OIDC mode (stub)
 
@@ -64,7 +71,7 @@ There is no browser redirect, no authorization-code exchange, no session cookie,
 When the three values are set, startup succeeds and **the admin key and tenant API keys still work**. A revoked key and any other non-JWT bearer still return 401 `Invalid API key`. A compact JWT (three dot-separated segments) is the OIDC bearer:
 
 - No `TokenVerifier` is registered unless your process calls `set_token_verifier`. The response is HTTP 401 and says OIDC bearers are not accepted yet. The token is not echoed.
-- A registered verifier's `verify(token)` returns claims or raises `InvalidToken`. ProAgent checks the claims again: `iss`, `aud` (string or list), `sub`, `role` (`admin`, `tenant_operator`, or `tenant_readonly`), `exp` (unix seconds, no clock skew), and `tenant_id` for tenant roles.
+- A registered verifier's `verify(token)` returns claims or raises `InvalidToken`. ProAgent checks the claims again: `iss`, `aud` (string or list), `sub`, `role` (`admin`, `tenant_operator`, `tenant_runner`, `tenant_approver`, or `tenant_readonly`), `exp` (unix seconds, no clock skew), and `tenant_id` for tenant roles.
 - `admin` becomes the same admin principal as the admin key, without copying the token into `api_key`.
 - A tenant role loads that tenant. The API key stored for the tenant is cleared on the principal so `GET /tenants/me` does not return it. The token's `role` is the role for that request. It does not rewrite `tenant_role_overrides`, and the tenant API key keeps the override.
 
@@ -76,7 +83,7 @@ Rate-limit buckets for a JWT still hash the bearer. They are not keyed by tenant
 
 - Authorization-code login against `PROAGENT_OIDC_ISSUER`, with the client secret in a secret manager, not in git or in `.env.example`.
 - Signature checks against the issuer's JWKS (RS256 or the alg the issuer advertises), not the HS256 test double.
-- Group or claim mapping into the three roles, and an audit row when an override changes.
+- Group or claim mapping into the tenant-key roles, and an audit row when an override changes.
 - `enforce` on every mutating route, so `tenant_readonly` cannot ingest, run a task, or update the brand profile.
 - Rate-limit identity for an OIDC bearer taken from `tenant_id` / `sub` rather than a hash of the token.
 

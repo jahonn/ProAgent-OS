@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 
 from proagent_os.auth import TenantDep, enforce
@@ -20,6 +22,7 @@ from proagent_os.rbac import Permission
 from proagent_os.services import get_services
 
 router = APIRouter()
+logger = logging.getLogger("proagent.tasks")
 
 
 def _decode_task_row(row: dict) -> dict:
@@ -58,10 +61,24 @@ def _with_execute_receipts(rows: list[dict]) -> list[dict]:
     return enriched
 
 
+def _audit_task_decide(action: str, tenant: dict, task_id: str) -> None:
+    """Record who decided a HITL pause. Does not log the API key secret."""
+    logger.info(
+        "task_decide action=%s task_id=%s tenant_id=%s actor=%s role=%s auth_method=%s",
+        action,
+        task_id,
+        tenant.get("id") or "",
+        tenant.get("id") or tenant.get("sub") or "",
+        tenant.get("role") or "",
+        tenant.get("auth_method") or "",
+    )
+
+
 @router.post("")
 async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key to run tasks")
+    enforce(tenant, Permission.TASK_WRITE)
     svc = get_services()
     result = await svc.orchestrator.run_task(
         tenant["id"],
@@ -78,7 +95,9 @@ def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
     Each item includes ``hitl_execute_receipts``: tool name, fingerprint
     prefix, args hash, status, timestamps, and a capped observation and
     error. Raw arguments are omitted. Same read access as this list.
+    Requires ``task.read``.
     """
+    enforce(tenant, Permission.TASK_READ)
     tid = tenant["id"]
     if tenant.get("is_admin"):
         rows = get_db().fetchall(
@@ -103,7 +122,9 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     or the admin key. Another tenant receives 404. The receipt array is a
     summary (fingerprint prefix, tool name, status, timestamps, capped
     observation and error). It does not include raw arguments or secrets.
+    Requires ``task.read``.
     """
+    enforce(tenant, Permission.TASK_READ)
     row = _get_owned_task(task_id, tenant)
     return _with_execute_receipts([_decode_task_row(row)])[0]
 
@@ -151,12 +172,13 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
-    enforce(tenant, Permission.RECOMMENDATION_DECIDE)
+    enforce(tenant, Permission.TASK_DECIDE)
     row = _get_owned_task(task_id, tenant)
     if row["tenant_id"] != tenant["id"]:
         raise HTTPException(404, "task not found")
     note = (body.note if body else "") or ""
     reexecute = bool(body.reexecute) if body else False
+    _audit_task_decide("resume", tenant, task_id)
     try:
         return await get_services().orchestrator.resume_after_hitl(
             tenant["id"],
@@ -184,11 +206,12 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
-    enforce(tenant, Permission.RECOMMENDATION_DECIDE)
+    enforce(tenant, Permission.TASK_DECIDE)
     row = _get_owned_task(task_id, tenant)
     if row["tenant_id"] != tenant["id"]:
         raise HTTPException(404, "task not found")
     note = (body.note if body else "") or ""
+    _audit_task_decide("reject", tenant, task_id)
     try:
         return get_services().hitl.reject_task(
             tenant["id"], task_id, actor=tenant["id"], note=note

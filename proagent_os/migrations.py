@@ -223,6 +223,43 @@ def _migration_0007_hitl_execute_receipts(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _HITL_EXECUTE_RECEIPTS_SQL)
 
 
+# Expand the tenant-key role CHECK so runner and approver can be stored.
+# SQLite cannot ALTER a CHECK in place. Existing operator/readonly rows copy over.
+_TENANT_ROLE_OVERRIDES_V2_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_role_overrides_v2 (
+    tenant_id TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (
+        role IN (
+            'tenant_operator',
+            'tenant_runner',
+            'tenant_approver',
+            'tenant_readonly'
+        )
+    ),
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+"""
+
+
+def _migration_0008_tenant_hitl_roles(conn: sqlite3.Connection) -> None:
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "tenant_role_overrides" not in tables:
+        _exec_script(conn, _TENANT_ROLE_OVERRIDES_SQL)
+    _exec_script(conn, _TENANT_ROLE_OVERRIDES_V2_SQL)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO tenant_role_overrides_v2 (tenant_id, role, updated_at)
+        SELECT tenant_id, role, updated_at FROM tenant_role_overrides
+        """
+    )
+    conn.execute("DROP TABLE tenant_role_overrides")
+    conn.execute("ALTER TABLE tenant_role_overrides_v2 RENAME TO tenant_role_overrides")
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -231,6 +268,7 @@ MIGRATIONS: List[Migration] = [
     Migration(5, "0005_task_hitl_pause", _migration_0005_task_hitl_pause),
     Migration(6, "0006_hitl_checkpoint", _migration_0006_hitl_checkpoint),
     Migration(7, "0007_hitl_execute_receipts", _migration_0007_hitl_execute_receipts),
+    Migration(8, "0008_tenant_hitl_roles", _migration_0008_tenant_hitl_roles),
 ]
 
 

@@ -142,7 +142,7 @@ uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
 
 ### Human in the loop on the task console
 
-The task console lists recent tasks from `GET /api/v1/tasks`. A row in `awaiting_human` shows that badge and the pause reason. **Resume** and **Reject** are on the card only when the saved key is a tenant operator (`recommendation.decide`). A readonly key or the admin key can read the row and does not get those buttons. **Reject** cancels the run and does not execute the gated tool. **Resume** approves it. With the mock provider and the default noop executor, nothing is sent to the network.
+The task console lists recent tasks from `GET /api/v1/tasks`. A row in `awaiting_human` shows that badge and the pause reason. **Resume** and **Reject** are on the card only when the saved key has `task.decide` (`tenant_operator` or `tenant_approver`). A runner, readonly, or admin key can read the row and does not get those buttons. **Reject** cancels the run and does not execute the gated tool. **Resume** approves it. With the mock provider and the default noop executor, nothing is sent to the network.
 
 **Run mock approval** fills the task box with text that includes the marker `proagent-hitl-demo` and runs it. The mock planner pauses on `request_run_approval` before that tool's body runs. The card's `hitl_execute_receipts` list is empty until **Resume**. After **Resume**, the same list shows the tool name and status (`succeeded` on this path). Raw arguments are not shown. If a receipt is still `started`, the card adds a checkbox to send `reexecute` with Resume; leave it unchecked and Resume stays fail-closed.
 

@@ -155,7 +155,8 @@ def claims_from_payload(
 
     Required: ``iss`` equal to the configured issuer, ``aud`` equal to the
     configured audience (a string or a list that contains it), ``sub``,
-    ``role`` (``admin``, ``tenant_operator``, or ``tenant_readonly``), and
+    ``role`` (``admin``, ``tenant_operator``, ``tenant_runner``,
+    ``tenant_approver``, or ``tenant_readonly``), and
     ``exp`` (unix seconds, not expired). Tenant roles also require
     ``tenant_id``. ``name`` is optional.
 
@@ -176,7 +177,8 @@ def claims_from_payload(
         role = Role(payload.get("role"))
     except ValueError:
         raise InvalidToken(
-            "JWT role must be admin, tenant_operator, or tenant_readonly"
+            "JWT role must be admin, tenant_operator, tenant_runner, "
+            "tenant_approver, or tenant_readonly"
         ) from None
     exp = payload.get("exp")
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
