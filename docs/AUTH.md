@@ -46,7 +46,7 @@ A default tenant key stays `tenant_operator`, so the README curl commands, the m
 | `GET /api/v1/recommendations` | `recommendation.read` | allowed |
 | `POST .../approve`, `.../reject`, `.../decide` | `recommendation.decide` | 403, and the row stays `pending` |
 | `POST /api/v1/tasks` | `task.write` | 403 |
-| `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}` | `task.read` | allowed |
+| `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`, `GET /api/v1/tasks/{id}/replay` | `task.read` | allowed |
 | `POST /api/v1/tasks/{id}/pause` | `recommendation.decide` | 403; task status unchanged |
 | `POST /api/v1/tasks/{id}/resume` / `reject` | `task.decide` (including recover of a stuck `running` task, `reexecute`, and reject of `running` when an open checkpoint is stored) | 403; task status unchanged, no receipt claimed |
 | `GET /api/v1/usage` | `usage.read` | allowed for that tenant only |

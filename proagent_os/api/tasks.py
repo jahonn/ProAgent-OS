@@ -11,6 +11,7 @@ from proagent_os.harness.hitl import (
     TaskHitlService,
     public_execute_receipts,
 )
+from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
 from proagent_os.models.schemas import (
     TaskCreate,
     TaskHitlNote,
@@ -127,6 +128,25 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     enforce(tenant, Permission.TASK_READ)
     row = _get_owned_task(task_id, tenant)
     return _with_execute_receipts([_decode_task_row(row)])[0]
+
+
+@router.get("/{task_id}/replay")
+def get_task_replay(task_id: str, tenant: TenantDep) -> dict:
+    """Return a redacted, versioned replay bundle for one task.
+
+    Same tenant scope as ``GET /api/v1/tasks/{task_id}``: the owning tenant
+    (including ``tenant_readonly``) or the admin key. A missing task and a
+    non-admin cross-tenant read both return 404. ``redact=True`` is always
+    enforced so secrets never leave this route. Requires ``task.read``.
+    This read does not invoke tools or change task status.
+    """
+    enforce(tenant, Permission.TASK_READ)
+    row = _get_owned_task(task_id, tenant)
+    tenant_id = None if tenant.get("is_admin") else str(tenant["id"])
+    try:
+        return build_replay_bundle(str(row["id"]), tenant_id=tenant_id, redact=True)
+    except TaskNotFound:
+        raise HTTPException(404, "task not found") from None
 
 
 @router.post("/{task_id}/pause")

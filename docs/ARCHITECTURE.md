@@ -38,6 +38,8 @@ trace rows through `event(...)`. Helpers `tool_trajectory` / `summarize_run`
 feed the golden-task eval in `proagent_os/eval/`. The default score is
 ordered-subset. `PROAGENT_EVAL_JUDGE=llm` adds an optional chat judge after
 that check (mock stays deterministic; failures fall back to ordered-subset).
+A finished or paused task can also be exported as a versioned replay bundle
+and re-run offline against recorded tool stubs; see the replay section below.
 
 ## Inner loop (specialist tool rounds)
 
@@ -123,7 +125,7 @@ flowchart LR
 | Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Dedicated task audit table |
 | Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution. | Typed action schemas + dry-run previews |
-| Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, and `gated_arguments` copied from the snapshot | Full message-history / tool-call replay |
+| Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, and `gated_arguments` copied from the snapshot | Full message-history replay of the specialist window |
 | Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Cross-process fence while the original continue is still alive |
 | Decide API | `POST .../resume`, `POST .../reject` require `task.decide`. `task.write` / `task.run` can create a run and cannot approve it. In-flight receipt while `awaiting_human` → HTTP 409 unless `{"reexecute": true}`. Same routes recover or fail-closed a stuck `running` task (below) | Approval that lasts across later calls in the same run |
 | Tenant policy | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. `merge` unions tenant patterns with the global list. `replace` (admin only) uses the tenant list, including `[]`. No override keeps the process-wide policy | Per-tenant MCP sessions |
@@ -358,6 +360,41 @@ Remote tools stay ungated unless the server entry sets `require_approval` or
 name. A gated MCP tool pauses on the same HITL path as `request_run_approval`.
 Invalid approval fields skip that server. Details: [TOOLS.md](TOOLS.md).
 
+## Structured run replay and offline tool-stub eval
+
+A persisted task already has the plan, phase trace, HITL checkpoint /
+decision, and execute receipts. `build_replay_bundle` in
+`proagent_os/harness/replay.py` turns that row into a self-contained JSON
+bundle (`schema_version: "1.0"`) with the task goal and result, a normalized
+timeline (`plan`, `specialist`, `tool_call`, `compaction`, `hitl_pause`,
+`hitl_resume` / `hitl_reject`, `execute_receipt`, …), ordered `tool_stubs`
+(`tool_name`, `arguments`, `output`, `ok`, `error`), and a short summary.
+`GET /api/v1/tasks/{id}/replay` returns that bundle under the same
+`task.read` scope as `GET /api/v1/tasks/{id}` (readonly allowed; missing or
+cross-tenant non-admin → 404). The HTTP route always redacts secrets.
+
+`redact_secrets` walks the bundle and replaces values under sensitive keys
+(`authorization`, `api_key`, `token`, `password`, `x-admin-key`, …) and
+inline `Bearer …` / `sk-…` / `ghp_…` patterns with `[redacted]`, so a
+bundle can be committed as a golden CI fixture.
+
+Offline replay does not call live tool handlers. `StubToolRegistry` clones
+the process `ToolRegistry` and returns recorded stub outputs. Matching
+prefers `(tool_name, canonical_arguments)`, then a FIFO queue per tool
+name. With `strict=True` (default), an unstubbed call returns a stub-miss
+failure and is listed on the report. `replay_task_bundle` re-runs the
+recorded goal through `Orchestrator` with `MockLLM` (or an injected LLM)
+and those stubs, then `evaluate_replay` compares status, tool path, and
+optional assertions (`required_tools`, `forbidden_tools`,
+`output_contains`, `max_tool_calls`, `match_tool_sequence`).
+
+```bash
+python -m proagent_os.harness.replay path/to/bundle.json
+```
+
+Exit 0 means the evaluation passed; exit 1 means a check failed. Default
+task-run behavior is unchanged: export and replay are read / offline paths.
+
 ## Golden-task judge (optional)
 
 LangSmith and ADK can score a trajectory with an LLM judge. ProAgent’s default
@@ -378,8 +415,9 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Typed `LoopPhase` + `event()` trace hooks | Richer phase dashboards / live traces |
 | `tool_trajectory` / `summarize_run` helpers | Exact-match / ADK numeric trajectory scores |
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
+| Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`) | Full specialist message-history replay; hosted trajectory dashboards |
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
-| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, and dedicated `task.decide` RBAC on resume/reject | Full tool-call replay; approval that survives later calls; cross-process fence while the original continue is still alive |
+| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, and dedicated `task.decide` RBAC on resume/reject | Approval that survives later calls; cross-process fence while the original continue is still alive |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing | Per-tenant token budgets; optional tiktoken |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
@@ -395,6 +433,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
+- `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
