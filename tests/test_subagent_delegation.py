@@ -11,15 +11,17 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
 from proagent_os.config import get_settings
-from proagent_os.db import get_db
-from proagent_os.harness.budget import RunBudget
+from proagent_os.db import get_db, new_id, utcnow
+from proagent_os.harness.budget import RunBudget, bind_run_budget, unbind_run_budget
 from proagent_os.harness.subagent import (
     ERROR_MAX_CHILDREN,
     ERROR_MAX_DEPTH,
     _clamp_child_budget,
+    run_delegate_subagent,
     subagent_max_children,
     subagent_max_depth,
 )
+from proagent_os.professional.tools.base import ToolContext
 from proagent_os.llm.base import LLMMessage, LLMResponse, ToolCall
 from proagent_os.main import create_app
 from proagent_os.migrations import apply_migrations
@@ -625,3 +627,90 @@ async def test_audit_log_delegated_and_completed(monkeypatch: pytest.MonkeyPatch
         assert details["child_task_id"]
         assert details["root_task_id"] == parent_id
         assert int(details["delegation_depth"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_children_cannot_exceed_shared_parent_budget() -> None:
+    parent = RunBudget(max_tokens=100, max_cost_usd=1.0)
+    child_a = RunBudget(max_tokens=100, max_cost_usd=1.0, parent=parent)
+    child_b = RunBudget(max_tokens=100, max_cost_usd=1.0, parent=parent)
+
+    async def _spend(child: RunBudget) -> None:
+        while child.exceeded() is None:
+            remaining = child.remaining_tokens()
+            if remaining is not None and remaining <= 0:
+                break
+            child.record(10, 0, 0.05)
+            await asyncio.sleep(0)
+
+    await asyncio.gather(_spend(child_a), _spend(child_b))
+    assert parent.total_tokens <= 100
+    assert parent.cost_usd <= 1.0 + 1e-9
+    assert child_a.total_tokens + child_b.total_tokens == parent.total_tokens
+    assert parent.exceeded() is not None
+    assert child_a.exceeded() is not None
+    assert child_b.exceeded() is not None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delegation_still_charges_parent_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    tenant_id = new_id("ten")
+    parent_id = new_id("task")
+    now = utcnow()
+    get_db().insert(
+        "tenants",
+        {
+            "id": tenant_id,
+            "name": "Cancel Budget Co",
+            "api_key": f"pk_{tenant_id}",
+            "goals": "",
+            "constraints": "",
+            "tone": "concise",
+            "created_at": now,
+            "key_status": "active",
+        },
+    )
+    get_db().insert(
+        "tasks",
+        {
+            "id": parent_id,
+            "tenant_id": tenant_id,
+            "conversation_id": None,
+            "status": "running",
+            "input": "parent",
+            "plan_json": "[]",
+            "result": "",
+            "trace_json": "[]",
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+    class _PartialThenCancel:
+        async def run_task(self, tenant_id: str, input_text: str, **kwargs: Any) -> dict:
+            del tenant_id, input_text
+            budget = kwargs.get("run_budget")
+            assert isinstance(budget, RunBudget)
+            budget.record(12, 8, 0.04)
+            raise asyncio.CancelledError()
+
+    parent_budget = RunBudget(max_tokens=500, max_cost_usd=2.0)
+    token = bind_run_budget(parent_budget)
+    try:
+        ctx = ToolContext(
+            tenant_id=tenant_id,
+            task_id=parent_id,
+            extras={"orchestrator": _PartialThenCancel()},
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await run_delegate_subagent({"goal": "partial child work"}, ctx)
+    finally:
+        unbind_run_budget(token)
+
+    assert parent_budget.total_tokens == 20
+    assert parent_budget.cost_usd == pytest.approx(0.04)
+    assert parent_budget.own_usage()["total_tokens"] == 0
+    assert parent_budget.delegated_total_tokens == 20

@@ -30,13 +30,20 @@ _run_budget: ContextVar[Optional["RunBudget"]] = ContextVar(
 class RunBudget:
     """Cumulative prompt/completion tokens and estimated USD for one task run."""
 
-    def __init__(self, *, max_tokens: int = 0, max_cost_usd: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_tokens: int = 0,
+        max_cost_usd: float = 0.0,
+        parent: Optional["RunBudget"] = None,
+    ) -> None:
         self.max_tokens = max(0, int(max_tokens or 0))
         try:
             cost_cap = float(max_cost_usd or 0.0)
         except (TypeError, ValueError):
             cost_cap = 0.0
         self.max_cost_usd = cost_cap if cost_cap > 0 else 0.0
+        self.parent = parent
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.total_tokens = 0
@@ -52,6 +59,41 @@ class RunBudget:
         self.delegated_cache_write_tokens = 0
         self.delegated_cost_usd = 0.0
 
+    def _apply_local(
+        self,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float = 0.0,
+        *,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        total_tokens: Optional[int] = None,
+    ) -> tuple[int, int, int, float, int, int]:
+        prompt = max(0, int(prompt_tokens or 0))
+        completion = max(0, int(completion_tokens or 0))
+        cached = max(0, int(cached_input_tokens or 0))
+        write = max(0, int(cache_write_tokens or 0))
+        try:
+            cost = max(0.0, float(cost_usd or 0.0))
+        except (TypeError, ValueError):
+            cost = 0.0
+        total = prompt + completion
+        if total_tokens is not None:
+            requested = max(0, int(total_tokens or 0))
+            if requested > total:
+                completion += requested - total
+                total = requested
+            elif prompt + completion == 0:
+                completion = requested
+                total = requested
+        self.prompt_tokens += prompt
+        self.completion_tokens += completion
+        self.total_tokens += total
+        self.cached_input_tokens += cached
+        self.cache_write_tokens += write
+        self.cost_usd += cost
+        return prompt, completion, total, cost, cached, write
+
     def record(
         self,
         prompt_tokens: int = 0,
@@ -61,32 +103,54 @@ class RunBudget:
         cached_input_tokens: int = 0,
         cache_write_tokens: int = 0,
     ) -> None:
-        prompt = max(0, int(prompt_tokens or 0))
-        completion = max(0, int(completion_tokens or 0))
-        cached = max(0, int(cached_input_tokens or 0))
-        write = max(0, int(cache_write_tokens or 0))
-        try:
-            cost = max(0.0, float(cost_usd or 0.0))
-        except (TypeError, ValueError):
-            cost = 0.0
-        self.prompt_tokens += prompt
-        self.completion_tokens += completion
-        self.total_tokens += prompt + completion
-        self.cached_input_tokens += cached
-        self.cache_write_tokens += write
-        self.cost_usd += cost
+        prompt, completion, total, cost, cached, write = self._apply_local(
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+        )
+        if self.parent is not None:
+            self.parent.record_delegated_usage(
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=total,
+                cost_usd=cost,
+                cached_input_tokens=cached,
+                cache_write_tokens=write,
+            )
 
     def remaining_tokens(self) -> Optional[int]:
-        """Tokens left under ``max_tokens``. ``None`` means unlimited."""
+        """Tokens left under this cap and any ancestor cap. ``None`` means unlimited."""
+        own: Optional[int]
         if self.max_tokens <= 0:
-            return None
-        return max(0, int(self.max_tokens) - int(self.total_tokens or 0))
+            own = None
+        else:
+            own = max(0, int(self.max_tokens) - int(self.total_tokens or 0))
+        if self.parent is None:
+            return own
+        parent_remaining = self.parent.remaining_tokens()
+        if own is None:
+            return parent_remaining
+        if parent_remaining is None:
+            return own
+        return min(own, parent_remaining)
 
     def remaining_cost_usd(self) -> Optional[float]:
-        """USD left under ``max_cost_usd``. ``None`` means unlimited."""
+        """USD left under this cap and any ancestor cap. ``None`` means unlimited."""
+        own: Optional[float]
         if self.max_cost_usd <= 0:
-            return None
-        return max(0.0, float(self.max_cost_usd) - float(self.cost_usd or 0.0))
+            own = None
+        else:
+            own = max(0.0, float(self.max_cost_usd) - float(self.cost_usd or 0.0))
+        if self.parent is None:
+            return own
+        parent_remaining = self.parent.remaining_cost_usd()
+        if own is None:
+            return parent_remaining
+        if parent_remaining is None:
+            return own
+        return min(own, parent_remaining)
 
     def record_delegated_usage(
         self,
@@ -99,35 +163,29 @@ class RunBudget:
         cache_write_tokens: int = 0,
     ) -> None:
         """Roll a child run into this budget and mark it as delegated."""
-        prompt = max(0, int(prompt_tokens or 0))
-        completion = max(0, int(completion_tokens or 0))
-        total = max(0, int(total_tokens or 0))
-        if total <= 0:
-            total = prompt + completion
-        elif prompt + completion == 0:
-            completion = total
-        cached = max(0, int(cached_input_tokens or 0))
-        write = max(0, int(cache_write_tokens or 0))
-        try:
-            cost = max(0.0, float(cost_usd or 0.0))
-        except (TypeError, ValueError):
-            cost = 0.0
-        self.record(
-            prompt,
-            completion,
-            cost,
-            cached_input_tokens=cached,
-            cache_write_tokens=write,
+        prompt, completion, total, cost, cached, write = self._apply_local(
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+            total_tokens=total_tokens,
         )
-        # ``record`` uses prompt+completion; keep totals aligned with the child.
-        if total > prompt + completion:
-            self.total_tokens += total - (prompt + completion)
         self.delegated_prompt_tokens += prompt
         self.delegated_completion_tokens += completion
         self.delegated_total_tokens += total
         self.delegated_cached_input_tokens += cached
         self.delegated_cache_write_tokens += write
         self.delegated_cost_usd += cost
+        if self.parent is not None:
+            self.parent.record_delegated_usage(
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=total,
+                cost_usd=cost,
+                cached_input_tokens=cached,
+                cache_write_tokens=write,
+            )
 
     def own_usage(self) -> Dict[str, Any]:
         """Usage from this run's own LLM calls, excluding rolled-up children."""
@@ -186,11 +244,23 @@ class RunBudget:
         )
 
     def exceeded(self) -> Optional[str]:
-        """``token_budget_exceeded``, ``cost_budget_exceeded``, or ``None``."""
+        """``token_budget_exceeded``, ``cost_budget_exceeded``, or ``None``.
+
+        A child budget also reports an ancestor cap once combined spend
+        reaches that ancestor's limit.
+        """
         if self.max_tokens > 0 and self.total_tokens >= self.max_tokens:
             return TOKEN_BUDGET_EXCEEDED
         if self.max_cost_usd > 0 and self.cost_usd >= self.max_cost_usd:
             return COST_BUDGET_EXCEEDED
+        if self.parent is not None:
+            parent_remaining_tokens = self.parent.remaining_tokens()
+            if parent_remaining_tokens is not None and parent_remaining_tokens <= 0:
+                return TOKEN_BUDGET_EXCEEDED
+            parent_remaining_cost = self.parent.remaining_cost_usd()
+            if parent_remaining_cost is not None and parent_remaining_cost <= 0:
+                return COST_BUDGET_EXCEEDED
+            return self.parent.exceeded()
         return None
 
     def snapshot(self) -> Dict[str, Any]:

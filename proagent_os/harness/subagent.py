@@ -192,7 +192,11 @@ def _clamp_child_budget(
         if remaining_cost is not None:
             child_cost = remaining_cost if child_cost <= 0 else min(child_cost, remaining_cost)
 
-    return RunBudget(max_tokens=max(0, int(child_tokens or 0)), max_cost_usd=max(0.0, float(child_cost or 0.0)))
+    return RunBudget(
+        max_tokens=max(0, int(child_tokens or 0)),
+        max_cost_usd=max(0.0, float(child_cost or 0.0)),
+        parent=parent_budget,
+    )
 
 
 def _budget_exhausted(parent_budget: Optional[RunBudget]) -> Optional[str]:
@@ -433,16 +437,6 @@ async def run_delegate_subagent(arguments: Dict[str, Any], ctx: ToolContext) -> 
         delegation_depth=child_depth,
         extra={"goal": goal[:240], "role": role or ""},
     )
-
-    if parent_budget is not None:
-        parent_budget.record_delegated_usage(
-            prompt_tokens=int(child_budget.prompt_tokens or 0),
-            completion_tokens=int(child_budget.completion_tokens or 0),
-            total_tokens=int(child_budget.total_tokens or 0),
-            cost_usd=float(child_budget.cost_usd or 0.0),
-            cached_input_tokens=int(child_budget.cached_input_tokens or 0),
-            cache_write_tokens=int(child_budget.cache_write_tokens or 0),
-        )
 
     if is_cancel_requested(tenant_id, parent_task_id) and status not in {
         STATUS_CANCELED,
