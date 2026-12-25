@@ -39,6 +39,9 @@ EVENT_TENANT_MCP_SERVER_DELETED = "tenant.mcp_server.deleted"
 EVENT_QUOTA_UPDATED = "quota.updated"
 EVENT_QUOTA_DELETED = "quota.deleted"
 EVENT_QUOTA_EXCEEDED = "quota.exceeded"
+EVENT_API_KEY_CREATED = "api_key.created"
+EVENT_API_KEY_ROTATED = "api_key.rotated"
+EVENT_API_KEY_REVOKED = "api_key.revoked"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.
@@ -51,6 +54,7 @@ _DROPPED_DETAIL_KEYS = frozenset(
         "gated_arguments",
         "pending_action",
         "api_key",
+        "key_hash",
         "access_token",
         "refresh_token",
         "id_token",

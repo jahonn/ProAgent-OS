@@ -696,6 +696,39 @@ def _migration_0022_kb_fts5(conn: sqlite3.Connection) -> None:
         backfill_chunks(conn)
 
 
+# Named scoped tenant API keys. The raw secret is never stored: ``key_hash``
+# is the SHA-256 hex digest, and ``key_prefix`` is a short display prefix.
+# ``scopes_json`` is a JSON list of ``Permission`` values. Optional timestamps
+# are ISO-8601 UTC. ``rotated_from_key_id`` links a replacement key to the
+# key it replaced. Primary ``tenants.api_key`` rows are unchanged.
+_TENANT_API_KEYS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_api_keys (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked_at TEXT,
+    last_used_at TEXT,
+    rotated_from_key_id TEXT,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_api_keys_hash
+    ON tenant_api_keys(key_hash);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_api_keys_tenant
+    ON tenant_api_keys(tenant_id, created_at);
+"""
+
+
+def _migration_0023_tenant_api_keys(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_API_KEYS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -719,6 +752,7 @@ MIGRATIONS: List[Migration] = [
     Migration(20, "0020_agent_memories", _migration_0020_agent_memories),
     Migration(21, "0021_usage_ledger_cache_tokens", _migration_0021_usage_ledger_cache_tokens),
     Migration(22, "0022_kb_fts5", _migration_0022_kb_fts5),
+    Migration(23, "0023_tenant_api_keys", _migration_0023_tenant_api_keys),
 ]
 
 

@@ -608,3 +608,34 @@ Each hit includes the historical fields plus `doc_id`, `snippet`, and
 the same optional `mode` and `filters`. Details: [ARCHITECTURE.md](ARCHITECTURE.md)
 and [DATABASE.md](DATABASE.md).
 
+## 17. Named scoped API keys and zero-downtime rotation
+
+The tenant primary key is unchanged. Mint an extra named key with a
+least-privilege scope list. The create response includes `api_key` once.
+List, rotate, and revoke never return the secret or the hash.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tenants/me/keys \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"readonly-ci","scopes":["task.read"],"ttl_s":86400}'
+```
+
+Call tenant APIs with that secret as `Authorization: Bearer` or `X-API-Key`.
+A key scoped to `["task.read"]` can list tasks, memories, and KB documents,
+and receives HTTP 403 on `task.write`, `task.decide`, or key management.
+
+Rotate with a grace window so both keys work until the old `expires_at`:
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/tenants/me/keys/${KEY_ID}/rotate \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"grace_period_s":3600}'
+```
+
+`grace_period_s` defaults to `0` (immediate revoke of the old key) and is
+clamped to 7 days. `DELETE /api/v1/tenants/me/keys/${KEY_ID}` revokes
+immediately. Cross-tenant or missing ids return 404. Details:
+[AUTH.md](AUTH.md) and [DATABASE.md](DATABASE.md).
+

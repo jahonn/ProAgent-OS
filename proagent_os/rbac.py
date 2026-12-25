@@ -45,6 +45,7 @@ class Permission(str, Enum):
     API_KEY_REVOKE_SELF = "apikey.revoke_self"
     API_KEY_ROTATE_ANY = "apikey.rotate_any"
     API_KEY_REVOKE_ANY = "apikey.revoke_any"
+    API_KEY_MANAGE = "apikey.manage"
     RECOMMENDATION_READ = "recommendation.read"
     RECOMMENDATION_DECIDE = "recommendation.decide"
     USAGE_READ = "usage.read"
@@ -78,6 +79,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
         {
             Permission.API_KEY_ROTATE_SELF,
             Permission.API_KEY_REVOKE_SELF,
+            Permission.API_KEY_MANAGE,
             Permission.RECOMMENDATION_READ,
             Permission.RECOMMENDATION_DECIDE,
             Permission.USAGE_READ,
@@ -129,6 +131,8 @@ _TENANT_KEY_ROLES = frozenset(
 
 TENANT_KEY_ROLE_VALUES = tuple(sorted(role.value for role in _TENANT_KEY_ROLES))
 
+KNOWN_PERMISSION_VALUES = frozenset(permission.value for permission in Permission)
+
 
 def has_permission(role: str | None, permission: Permission) -> bool:
     try:
@@ -136,6 +140,15 @@ def has_permission(role: str | None, permission: Permission) -> bool:
     except ValueError:
         return False
     return permission in ROLE_PERMISSIONS[parsed]
+
+
+def role_permission_values(role: str | None) -> frozenset[str]:
+    """Permission strings granted to ``role``. Unknown roles grant nothing."""
+    try:
+        parsed = Role(role or "")
+    except ValueError:
+        return frozenset()
+    return frozenset(permission.value for permission in ROLE_PERMISSIONS[parsed])
 
 
 def effective_tenant_role(stored: str | None) -> Role:
