@@ -33,6 +33,7 @@ class LoopPhase(str, Enum):
     HITL = "hitl"
     COMPACTION = "compaction"
     REPLAN = "replan"
+    BUDGET = "budget"
 
 
 # Documented outer-loop order (specialist may emit many TOOL rows between).

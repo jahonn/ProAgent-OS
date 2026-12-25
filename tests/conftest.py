@@ -82,6 +82,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_REPLAN_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_REPLAN_MAX", "1")
     monkeypatch.setenv("PROAGENT_REPLAN_FORCE", "false")
+    # Default heuristic judge and unlimited run budgets: mock CI stays unchanged.
+    monkeypatch.setenv("PROAGENT_REPLAN_JUDGE", "heuristic")
+    monkeypatch.setenv("PROAGENT_RUN_MAX_TOKENS", "0")
+    monkeypatch.setenv("PROAGENT_RUN_MAX_COST_USD", "0")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.

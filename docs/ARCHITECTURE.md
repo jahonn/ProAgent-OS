@@ -31,7 +31,8 @@ flowchart LR
 | Specialist | `specialist` | Researcher / analyst / vertical | One LLM turn; may request tools |
 | Tool | `tool` | Tool registry | Execute, return observation to the specialist |
 | Aggregate | `aggregate` | Aggregator (text-only) | Synthesize step results |
-| Replan | `replan` | Planner again (optional) | After specialists; heuristic triggers; capped |
+| Replan | `replan` | Planner again (optional) | After specialists; heuristic or optional LLM sufficiency judge; capped |
+| Budget | `budget` | Orchestrator | Opt-in per-run token/cost cap; halt extra rounds |
 
 Constants: `LoopPhase` in `proagent_os/harness/loop.py`. Orchestrator writes
 trace rows through `event(...)`. Helpers `tool_trajectory` / `summarize_run`
@@ -391,7 +392,7 @@ Code: `proagent_os/harness/context_compaction.py`, tenant store in
 | `PROAGENT_CONTEXT_COMPACT_PREVIEW_CHARS` | `240` | Head/tail preview length on pruned stubs |
 | `PROAGENT_CONTEXT_COMPACT_TOKENIZER` | `auto` | `auto`, `heuristic`, or `tiktoken`. Missing `tiktoken` falls back to `heuristic` |
 
-## Plan-and-replan outer loop (stub)
+## Plan-and-replan outer loop
 
 Aligns with **LangGraph plan-and-execute** (execute then optionally replan) and
 **Plan-and-Solve** (arxiv 2305.04091: revise the plan). The specialist
@@ -399,24 +400,30 @@ ReAct-style tool loop is unchanged; this is the OUTER planner ring.
 
 ```mermaid
 flowchart LR
-  steps[Specialist steps done] --> trig{Trigger?}
-  trig -->|empty plan / empty or failed results / force| cap{attempt < max?}
-  trig -->|sufficient or disabled| agg[AGGREGATE]
+  steps[Specialist steps done] --> budget{Run budget exceeded?}
+  budget -->|yes| agg[AGGREGATE]
+  budget -->|no| trig{Trigger?}
+  trig -->|heuristic empty/failed or LLM insufficient / force| cap{attempt < max?}
+  trig -->|sufficient or disabled| agg
   cap -->|yes| replan[REPLAN: planner + prior plan + observations]
   cap -->|no| agg
   replan --> steps
 ```
 
-| Piece | Now (stub) | Planned |
-| --- | --- | --- |
-| Knob | `PROAGENT_REPLAN_ENABLED` default **false** (zero behavior change); `PROAGENT_REPLAN_MAX` default 1; `PROAGENT_REPLAN_FORCE` fixtures/demos only | Per-tenant / per-vertical policy |
-| Triggers | Empty plan; empty step results; empty aggregate inputs; all steps failed (heuristic); force | LLM judge of sufficiency; structured critique |
-| Planner input | Prior plan JSON + observations summary | Diff-aware revision; step-level retry only |
-| Trace | `LoopPhase.REPLAN` decision event + planner output (`replan: true`) | Cost / latency budgets on replan ring |
-| Scope | Whole-plan re-call then re-run steps | DAG replanning; skip succeeded steps |
+| Piece | Behavior |
+| --- | --- |
+| Knob | `PROAGENT_REPLAN_ENABLED` default **false** (zero behavior change); `PROAGENT_REPLAN_MAX` default 1; `PROAGENT_REPLAN_FORCE` fixtures/demos only |
+| Judge | `PROAGENT_REPLAN_JUDGE=heuristic` (default): empty plan, empty step results, empty aggregate inputs, all steps failed, or force. Zero extra LLM calls. `llm`: one low-temperature chat call after specialists; JSON `{sufficient, reason, follow_up_hint}`. Invalid judge env values fall back to `heuristic`. LLM transport/parse failure (including mock non-JSON) logs a warning and uses the heuristic (`judge=heuristic_fallback`) |
+| Planner input | Prior plan JSON + observations summary; LLM `follow_up_hint` is appended when the judge says insufficient |
+| Trace | `LoopPhase.REPLAN` decision event + planner output (`replan: true`). LLM path records `judge` (`llm` or `heuristic_fallback`) and `reason` |
+| Budgets | `PROAGENT_RUN_MAX_TOKENS` / `PROAGENT_RUN_MAX_COST_USD` default `0` (unlimited). A positive cap stops extra specialist tool rounds and outer replans, writes `LoopPhase.BUDGET` with `status=budget_exceeded`, and still aggregates the best partial answer |
+| Scope | Whole-plan re-call then re-run steps. DAG replanning (skip succeeded steps) is still planned |
 
-Code: `proagent_os/harness/replan.py`, hooks in `orchestrator.py`. HITL pause
-still short-circuits the replan ring (human decides next).
+Code: `proagent_os/harness/replan.py`, `proagent_os/harness/budget.py`, hooks
+in `orchestrator.py`. HITL pause still short-circuits the replan ring (human
+decides next). Token totals reuse `llm_usage_breakdown` so they match
+`usage_events` `llm_tokens` quantities. Cost prefers a provider
+`usage.cost_usd` when present, otherwise a shared per-million estimate.
 
 ## Tool schema hardening
 
@@ -546,7 +553,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
-| Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
+| Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited) | DAG replan that skips succeeded steps |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
@@ -556,6 +563,8 @@ for fixture layout and matching rules.
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
+- `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge
+- `proagent_os/harness/budget.py` — per-run token and cost budget helper
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`

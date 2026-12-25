@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, List, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("proagent.config")
 
 
 class Settings(BaseSettings):
@@ -108,6 +111,17 @@ class Settings(BaseSettings):
     # Test/demo only: force one replan cycle while attempt < replan_max.
     # Production should leave this false and rely on heuristic triggers.
     replan_force: bool = False
+    # heuristic (default): existing empty/failed-step triggers, zero extra LLM
+    # calls. llm: after specialists, ask the configured chat client whether
+    # observations are sufficient. Invalid values fall back to heuristic.
+    # See docs/ARCHITECTURE.md.
+    replan_judge: str = "heuristic"
+
+    # Per-run token and cost caps. 0 / 0.0 (default) is unlimited, so mock
+    # demos and CI keep the historical loop. A positive cap stops extra
+    # specialist tool rounds and outer replans and still completes the task.
+    run_max_tokens: int = 0
+    run_max_cost_usd: float = 0.0
 
     # HITL mid-loop resume (OpenAI Agents interruption / LangGraph Command(resume)).
     # Default true: POST .../resume after awaiting_human re-enters the specialist
@@ -340,6 +354,69 @@ class Settings(BaseSettings):
         if parsed != parsed:
             return 60.0
         return parsed if parsed >= 1.0 else 1.0
+
+    @field_validator("replan_judge", mode="before")
+    @classmethod
+    def _coerce_replan_judge(cls, value: object) -> object:
+        if value is None or value == "":
+            return "heuristic"
+        text = str(value).strip().lower()
+        if text in {"heuristic", "llm"}:
+            return text
+        logger.warning(
+            "invalid PROAGENT_REPLAN_JUDGE=%r; falling back to heuristic",
+            value,
+        )
+        return "heuristic"
+
+    @field_validator("run_max_tokens", mode="before")
+    @classmethod
+    def _coerce_run_max_tokens(cls, value: object) -> object:
+        # Invalid / negative / empty → unlimited (0). Keep startup alive.
+        if value is None or value == "":
+            return 0
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 0
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 0
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
+
+    @field_validator("run_max_cost_usd", mode="before")
+    @classmethod
+    def _coerce_run_max_cost_usd(cls, value: object) -> object:
+        # Invalid / negative / empty → unlimited (0.0). Keep startup alive.
+        if value is None or value == "":
+            return 0.0
+        if isinstance(value, bool):
+            return 0.0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 0.0
+            try:
+                value = float(text)
+            except ValueError:
+                return 0.0
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0.0
+        if parsed != parsed:
+            return 0.0
+        return parsed if parsed > 0 else 0.0
 
     @field_validator("tool_timeout_s", mode="before")
     @classmethod

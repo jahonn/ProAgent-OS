@@ -22,6 +22,7 @@ def test_loop_phase_wire_values_stable():
     assert LoopPhase.HITL.value == "hitl"
     assert LoopPhase.COMPACTION.value == "compaction"
     assert LoopPhase.REPLAN.value == "replan"
+    assert LoopPhase.BUDGET.value == "budget"
     assert [p.value for p in OUTER_LOOP_PHASES] == [
         "plan",
         "specialist",

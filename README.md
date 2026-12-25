@@ -94,7 +94,7 @@ ProAgent OS is a runnable product harness: private KB, proactive human-in-the-lo
 | Proactive HITL | Interval monitors file recommendations; approve can run a noop or one configured webhook | Human-input steps you add to your graph | Human-input steps you add to your crew or flow |
 | Task-run HITL | Pause to `awaiting_human`; approve runs the gated tool once, then continues mid-loop when checkpointed (OpenAI / LangGraph / Anthropic shaped); resume `scope` is `once` (default) or `run` for later calls to that same tool in this task; reject cancels without running it | Interrupt / human-in-the-loop nodes you wire | Human-input / approval steps you add |
 | Session compaction | Stub: summarize older turns, keep last N raw (`PROAGENT_COMPACTION_*`) | Session / thread memory you configure | Memory / context window tools you add |
-| Plan-and-replan | Stub: optional outer replan after specialists (`PROAGENT_REPLAN_*`, default off) | Plan-and-execute / replan nodes you wire | Crew replanning you add |
+| Plan-and-replan | Optional outer replan after specialists (`PROAGENT_REPLAN_*`, default off); optional LLM sufficiency judge and per-run token/cost budgets | Plan-and-execute / replan nodes you wire | Crew replanning you add |
 | Outcome loop | `record_outcome` stores a metric and nudges a skill weight | Evaluation in the tools you place around the library | Evaluation in the tools you place around the library |
 | Run replay | `GET /api/v1/tasks/{id}/replay` exports a redacted bundle; `python -m proagent_os.harness.replay` re-runs it offline with recorded tool stubs | Trace export and fixture replay you add around the library | Trace export and fixture replay you add around the crew |
 | Tenancy | FastAPI `/api/v1` and one Bearer API key per tenant | Your service owns auth and tenancy | Your service owns auth and tenancy |
@@ -214,9 +214,12 @@ docker compose up --build
 | `PROAGENT_MCP_ENABLED` | `false` | Opt-in MCP client (stdio and Streamable HTTP). `false` does not import the adapter, start a process, or open an HTTP session ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MCP_SERVERS` | empty | JSON array of stdio and/or Streamable HTTP servers. Ignored when MCP is off |
 | `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per MCP JSON-RPC read timeout in seconds |
-| `PROAGENT_REPLAN_ENABLED` | `false` | Outer plan-and-replan stub; default off = zero behavior change ([ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
+| `PROAGENT_REPLAN_ENABLED` | `false` | Outer plan-and-replan loop; default off = zero behavior change ([ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
 | `PROAGENT_REPLAN_MAX` | `1` | Max replan cycles per task when enabled |
 | `PROAGENT_REPLAN_FORCE` | `false` | Fixture/demo only: force replan while under max |
+| `PROAGENT_REPLAN_JUDGE` | `heuristic` | `heuristic` (default, no extra LLM calls) or `llm` sufficiency judge. Invalid values fall back to `heuristic` |
+| `PROAGENT_RUN_MAX_TOKENS` | `0` | Per-run prompt+completion token cap. `0` is unlimited |
+| `PROAGENT_RUN_MAX_COST_USD` | `0.0` | Per-run estimated USD cap. `0.0` is unlimited |
 | `PROAGENT_EXECUTOR_MODE` | `noop` | `off`, `noop`, or `webhook` |
 | `PROAGENT_EXECUTOR_ON_APPROVE` | `true` | Run the executor as part of approve when mode is not `off` |
 | `PROAGENT_EXECUTOR_WEBHOOK_URL` | empty | Absolute http(s) URL. Required for `webhook`. This is the only request target |

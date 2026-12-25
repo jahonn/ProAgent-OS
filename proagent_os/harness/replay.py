@@ -250,6 +250,8 @@ def _timeline_kind(row: Mapping[str, Any]) -> str:
         return "hitl"
     if phase == LoopPhase.COMPACTION.value:
         return "compaction"
+    if phase == LoopPhase.BUDGET.value:
+        return "budget"
     if phase in {
         LoopPhase.PLAN.value,
         LoopPhase.SPECIALIST.value,
@@ -289,6 +291,11 @@ def _normalize_timeline_event(index: int, row: Mapping[str, Any]) -> Dict[str, A
         "args_summary",
         "output_preview",
         "kind",
+        "status",
+        "boundary",
+        "judge",
+        "follow_up_hint",
+        "budget",
     ):
         if key in row and key != "kind":
             value = row.get(key)
@@ -457,6 +464,11 @@ def build_replay_bundle(
         task.get("status") or ""
     ) == "awaiting_human"
     had_compaction = any(item.get("kind") == "compaction" for item in timeline)
+    budget_summary = None
+    for row in reversed(trace):
+        if row.get("phase") == LoopPhase.BUDGET.value and isinstance(row.get("budget"), dict):
+            budget_summary = row.get("budget")
+            break
     result_text = task.get("result") or ""
     plan = task.get("plan")
     bundle: Dict[str, Any] = {
@@ -502,6 +514,7 @@ def build_replay_bundle(
             "hitl_paused": hitl_paused,
             "had_compaction": had_compaction,
             "hitl_approved_tools": public_approved_tools(checkpoint),
+            "budget": budget_summary,
         },
     }
     if redact:

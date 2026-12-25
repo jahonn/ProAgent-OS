@@ -44,10 +44,17 @@ from proagent_os.harness.context_policy import (
     policy_from_resolved_config,
     resolve_context_compaction_config,
 )
+from proagent_os.harness.budget import (
+    bind_run_budget,
+    budget_from_settings,
+    current_run_budget,
+    record_run_usage,
+    unbind_run_budget,
+)
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
 from proagent_os.harness.registry import AgentRegistry
-from proagent_os.harness.replan import observations_summary, should_replan
+from proagent_os.harness.replan import decide_replan, observations_summary
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
 from proagent_os.metering import bind_tenant, unbind_tenant
 from proagent_os.professional.brand.store import BrandStore
@@ -156,6 +163,10 @@ class Orchestrator:
     Optional outer **plan-and-replan** ring (``PROAGENT_REPLAN_*``, default off):
     after specialist steps, heuristic triggers may re-call the planner with the
     prior plan + observations (capped by ``replan_max``).
+    ``PROAGENT_REPLAN_JUDGE=llm`` asks the chat client whether observations
+    are sufficient; failures fall back to the heuristic. Optional per-run
+    token / cost caps (``PROAGENT_RUN_MAX_*``, default unlimited) stop extra
+    specialist tool rounds and outer replans without raising.
     """
 
     def __init__(
@@ -176,6 +187,66 @@ class Orchestrator:
         self.db = get_db()
         settings = get_settings()
         self.max_tool_rounds = max_tool_rounds if max_tool_rounds is not None else settings.max_tool_rounds
+
+    async def chat(
+        self,
+        messages: List[LLMMessage],
+        **kwargs: Any,
+    ) -> LLMResponse:
+        """LLMClient-shaped alias so the sufficiency judge records run usage."""
+        return await self._chat(messages, **kwargs)
+
+    async def _chat(
+        self,
+        messages: List[LLMMessage],
+        **kwargs: Any,
+    ) -> LLMResponse:
+        """Call the configured LLM and record usage on the active run budget."""
+        resp = await self.llm.chat(messages, **kwargs)
+        record_run_usage(resp, messages=messages)
+        return resp
+
+    def _budget_snapshot(self) -> Dict[str, Any]:
+        budget = current_run_budget()
+        if budget is None:
+            return budget_from_settings(get_settings()).snapshot()
+        return budget.snapshot()
+
+    def _note_budget_exceeded(
+        self,
+        trace: List[Dict[str, Any]],
+        *,
+        boundary: str,
+        noted: Dict[str, bool],
+        **fields: Any,
+    ) -> Optional[str]:
+        """Append one budget trace row when a cap is hit. Never raises."""
+        budget = current_run_budget()
+        if budget is None:
+            return None
+        reason = budget.exceeded()
+        if not reason:
+            return None
+        if not noted.get("budget"):
+            trace.append(
+                event(
+                    LoopPhase.BUDGET,
+                    status="budget_exceeded",
+                    reason=reason,
+                    boundary=boundary,
+                    budget=budget.snapshot(),
+                    **fields,
+                )
+            )
+            noted["budget"] = True
+            logger.info(
+                "run_budget_exceeded reason=%s boundary=%s used_tokens=%s used_cost_usd=%s",
+                reason,
+                boundary,
+                budget.total_tokens,
+                budget.cost_usd,
+            )
+        return reason
 
     async def run_task(
         self,
@@ -254,6 +325,40 @@ class Orchestrator:
             trace.append(event(LoopPhase.COMPACTION, **compaction_event))
 
         settings = get_settings()
+        budget = budget_from_settings(settings)
+        budget_token = bind_run_budget(budget)
+        budget_noted = {"budget": False}
+        follow_up_hint = ""
+        try:
+            return await self._run_task_loop(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                input_text=input_text,
+                brand_block=brand_block,
+                prior_block=prior_block,
+                trace=trace,
+                settings=settings,
+                budget_noted=budget_noted,
+                follow_up_hint=follow_up_hint,
+            )
+        finally:
+            unbind_run_budget(budget_token)
+
+    async def _run_task_loop(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        conversation_id: str,
+        input_text: str,
+        brand_block: str,
+        prior_block: str,
+        trace: List[Dict[str, Any]],
+        settings: Any,
+        budget_noted: Dict[str, bool],
+        follow_up_hint: str,
+    ) -> Dict[str, Any]:
         plan = await self._plan(input_text, brand_block, trace, prior_context=prior_block)
         self.db.update(
             "tasks",
@@ -270,6 +375,13 @@ class Orchestrator:
             step_results = []
             try:
                 for step_index, step in enumerate(plan.get("steps", [])):
+                    if self._note_budget_exceeded(
+                        trace,
+                        boundary="specialist_step",
+                        noted=budget_noted,
+                        step_index=step_index,
+                    ):
+                        break
                     agent_id = step.get("agent", "researcher")
                     goal = step.get("goal", input_text)
                     result = await self._run_specialist(
@@ -281,6 +393,7 @@ class Orchestrator:
                         trace,
                         prior_context=prior_block,
                         step_index=step_index,
+                        follow_up_hint=follow_up_hint,
                     )
                     step_results.append({"agent": agent_id, "goal": goal, "result": result})
             except RunPaused as paused:
@@ -296,29 +409,52 @@ class Orchestrator:
                     paused=paused,
                 )
 
-            do_replan, reason = should_replan(
+            budget_reason = None
+            budget = current_run_budget()
+            if budget is not None:
+                budget_reason = budget.exceeded()
+            if budget_reason:
+                self._note_budget_exceeded(
+                    trace, boundary="replan", noted=budget_noted
+                )
+                break
+
+            decision = await decide_replan(
                 plan,
                 step_results,
                 enabled=settings.replan_enabled,
                 attempt=replan_attempt,
                 max_replans=settings.replan_max,
                 force=settings.replan_force,
+                judge=settings.replan_judge,
+                llm=self,
+                task=input_text,
             )
-            if not do_replan:
+            if not decision.do_replan:
                 break
 
             obs = observations_summary(plan, step_results)
-            next_attempt = replan_attempt + 1
-            trace.append(
-                event(
-                    LoopPhase.REPLAN,
-                    attempt=next_attempt,
-                    reason=reason,
-                    prior_steps=len(plan.get("steps") or []),
-                    prior_step_results=len(step_results),
-                    observations_preview=obs[:500],
+            follow_up_hint = decision.follow_up_hint or ""
+            if follow_up_hint:
+                obs = (
+                    obs
+                    + "\n\nFollow-up hint from sufficiency judge:\n"
+                    + follow_up_hint[:1000]
                 )
-            )
+            next_attempt = replan_attempt + 1
+            replan_fields: Dict[str, Any] = {
+                "attempt": next_attempt,
+                "reason": decision.reason,
+                "prior_steps": len(plan.get("steps") or []),
+                "prior_step_results": len(step_results),
+                "observations_preview": obs[:500],
+            }
+            # Default heuristic traces stay unchanged (no judge field).
+            if decision.judge != "heuristic":
+                replan_fields["judge"] = decision.judge
+            if follow_up_hint:
+                replan_fields["follow_up_hint"] = follow_up_hint[:500]
+            trace.append(event(LoopPhase.REPLAN, **replan_fields))
             plan = await self._plan(
                 input_text,
                 brand_block,
@@ -351,7 +487,7 @@ class Orchestrator:
         )
         self.memory.add_message(conversation_id, "assistant", final, meta={"task_id": task_id})
 
-        return {
+        payload: Dict[str, Any] = {
             "task_id": task_id,
             "conversation_id": conversation_id,
             "status": "completed",
@@ -359,6 +495,10 @@ class Orchestrator:
             "result": final,
             "trace": trace,
         }
+        snapshot = self._budget_snapshot()
+        if snapshot.get("max_tokens") or snapshot.get("max_cost_usd") or snapshot.get("exceeded"):
+            payload["budget"] = snapshot
+        return payload
 
     def _pause_for_hitl(
         self,
@@ -495,6 +635,7 @@ class Orchestrator:
         stored on the checkpoint and does not add a new grant from this call.
         """
         token = bind_tenant(tenant_id)
+        budget_token = bind_run_budget(budget_from_settings(get_settings()))
         try:
             hitl = TaskHitlService()
             row = hitl.get_task(tenant_id, task_id)
@@ -512,6 +653,7 @@ class Orchestrator:
                         lease=lease,
                     )
         finally:
+            unbind_run_budget(budget_token)
             unbind_tenant(token)
 
     async def _resume_after_hitl(
@@ -696,11 +838,19 @@ class Orchestrator:
             )
 
             steps = list(plan.get("steps") or [])
+            budget_noted = {"budget": False}
             for step_index, step in enumerate(steps):
                 if step_index <= paused_idx:
                     continue
                 if lease is not None:
                     require_hitl_lease(lease)
+                if self._note_budget_exceeded(
+                    trace,
+                    boundary="specialist_step",
+                    noted=budget_noted,
+                    step_index=step_index,
+                ):
+                    break
                 agent_id = step.get("agent", "researcher")
                 goal = step.get("goal", input_text)
                 step_out = await self._run_specialist(
@@ -1457,7 +1607,7 @@ class Orchestrator:
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(role="user", content=user_content),
         ]
-        resp = await self.llm.chat(messages)
+        resp = await self._chat(messages)
         parsed = _extract_json(resp.content) or {
             "steps": [
                 {"agent": "researcher", "goal": task, "tools": ["kb_search", "clock"]},
@@ -1493,6 +1643,7 @@ class Orchestrator:
         hitl_seed_tool_call_id: str = "",
         hitl_seed_arguments: Optional[Dict[str, Any]] = None,
         approved_tools: Optional[List[str]] = None,
+        follow_up_hint: str = "",
     ) -> str:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
@@ -1510,6 +1661,8 @@ class Orchestrator:
             f"\nAllowed tools: {tools_allowed}\n\n{brand_block}\n\nSkills:\n{skill_bits}"
         )
         user_blob = f"Overall task: {task}\nYour goal: {goal}"
+        if follow_up_hint:
+            user_blob += f"\nFollow-up hint: {follow_up_hint[:1000]}"
         if prior_context:
             user_blob = (
                 f"Prior conversation (compacted):\n{prior_context}\n\n{user_blob}"
@@ -1555,7 +1708,23 @@ class Orchestrator:
             )
 
         answer = ""
+        last_content = ""
+        budget_noted = {"budget": False}
         for round_i in range(self.max_tool_rounds):
+            halt = self._note_budget_exceeded(
+                trace,
+                boundary="specialist_tool_round",
+                noted=budget_noted,
+                agent=agent_id,
+                round=round_i,
+            )
+            if halt:
+                if not answer:
+                    answer = last_content or (
+                        f"[{agent_id}] stopped before further tool rounds "
+                        f"({halt}); partial results retained."
+                    )
+                break
             wire = self._compact_specialist_messages(
                 messages,
                 trace,
@@ -1563,7 +1732,9 @@ class Orchestrator:
                 round_i=round_i,
                 tenant_id=ctx.tenant_id,
             )
-            resp = await self.llm.chat(wire, tools=schemas or None, tool_choice="auto" if schemas else None)
+            resp = await self._chat(wire, tools=schemas or None, tool_choice="auto" if schemas else None)
+            if resp.content:
+                last_content = str(resp.content).strip()
             tool_calls = list(resp.tool_calls or [])
             legacy_answer: Optional[str] = None
 
@@ -1738,32 +1909,46 @@ class Orchestrator:
                 trace.append(tool_event)
         else:
             # Max rounds exhausted — ask once more without tools for a final answer
-            final_messages = messages + [
-                LLMMessage(role="user", content="Max tool rounds reached. Provide your final answer now.")
-            ]
-            wire = self._compact_specialist_messages(
-                final_messages,
+            halt = self._note_budget_exceeded(
                 trace,
-                agent_id=agent_id,
-                round_i=self.max_tool_rounds,
-                tenant_id=ctx.tenant_id,
+                boundary="specialist_tool_round",
+                noted=budget_noted,
+                agent=agent_id,
+                round=self.max_tool_rounds,
             )
-            resp = await self.llm.chat(
-                wire,
-                tools=None,
-                tool_choice=None,
-            )
-            answer = (resp.content or "").strip()
-            trace.append(
-                event(
-                    LoopPhase.SPECIALIST,
-                    agent=agent_id,
-                    round=self.max_tool_rounds,
-                    model=resp.model,
-                    note="max_tool_rounds_forced_final",
-                    content_preview=answer[:500],
+            if halt:
+                if not answer:
+                    answer = last_content or (
+                        f"[{agent_id}] stopped before a forced final turn "
+                        f"({halt}); partial results retained."
+                    )
+            else:
+                final_messages = messages + [
+                    LLMMessage(role="user", content="Max tool rounds reached. Provide your final answer now.")
+                ]
+                wire = self._compact_specialist_messages(
+                    final_messages,
+                    trace,
+                    agent_id=agent_id,
+                    round_i=self.max_tool_rounds,
+                    tenant_id=ctx.tenant_id,
                 )
-            )
+                resp = await self._chat(
+                    wire,
+                    tools=None,
+                    tool_choice=None,
+                )
+                answer = (resp.content or "").strip()
+                trace.append(
+                    event(
+                        LoopPhase.SPECIALIST,
+                        agent=agent_id,
+                        round=self.max_tool_rounds,
+                        model=resp.model,
+                        note="max_tool_rounds_forced_final",
+                        content_preview=answer[:500],
+                    )
+                )
 
         if not answer:
             tool_count = sum(
@@ -1839,7 +2024,7 @@ class Orchestrator:
                 content=f"Task: {task}\n\nSpecialist results:\n{json.dumps(step_results, ensure_ascii=False)[:6000]}",
             ),
         ]
-        resp = await self.llm.chat(messages)
+        resp = await self._chat(messages)
         raw = resp.content or ""
         trace.append(event(LoopPhase.AGGREGATE, model=resp.model, raw=raw[:2000]))
         return raw
