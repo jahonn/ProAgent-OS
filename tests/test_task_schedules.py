@@ -111,7 +111,7 @@ def test_migration_0024_schema() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 24
+    assert versions[-1] == 25
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=24")["name"]
         == "0024_task_schedules"

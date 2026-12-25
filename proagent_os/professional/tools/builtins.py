@@ -441,6 +441,10 @@ def build_builtin_registry(*, strict_schema: bool | None = None) -> ToolRegistry
         RequestRunApprovalTool(),
     ):
         registry.register(tool)
+    from proagent_os.harness.subagent import DelegateSubagentTool, subagent_enabled
+
+    if subagent_enabled(settings):
+        registry.register(DelegateSubagentTool())
     _apply_global_approval_policy(registry)
     return registry
 

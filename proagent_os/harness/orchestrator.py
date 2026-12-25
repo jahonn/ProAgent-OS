@@ -22,10 +22,12 @@ from proagent_os.harness.cancellation import (
     STATUS_CANCELED,
     TaskCanceledError,
     bind_cancel_scope,
+    is_cancel_requested,
     mark_task_canceled,
     raise_if_canceled,
     raise_if_current_canceled,
     register_active_task,
+    request_task_cancellation,
     unbind_cancel_scope,
     unregister_active_task,
 )
@@ -212,6 +214,7 @@ _ALWAYS_ALLOWED_TOOLS = frozenset(
     }
 )
 _MEMORY_TOOLS = ("memory_search", "memory_save")
+_SUBAGENT_TOOL = "delegate_subagent"
 
 
 def _extract_json(text: Optional[str]) -> Any:
@@ -703,12 +706,21 @@ class Orchestrator:
         cached = write = 0
         cost = 0.0
         if budget is not None:
-            prompt = int(budget.prompt_tokens or 0)
-            completion = int(budget.completion_tokens or 0)
-            total = int(budget.total_tokens or 0)
-            cached = int(getattr(budget, "cached_input_tokens", 0) or 0)
-            write = int(getattr(budget, "cache_write_tokens", 0) or 0)
-            cost = float(budget.cost_usd or 0.0)
+            own = budget.own_usage() if hasattr(budget, "own_usage") else None
+            if isinstance(own, dict):
+                prompt = int(own.get("prompt_tokens") or 0)
+                completion = int(own.get("completion_tokens") or 0)
+                total = int(own.get("total_tokens") or 0)
+                cached = int(own.get("cached_input_tokens") or 0)
+                write = int(own.get("cache_write_tokens") or 0)
+                cost = float(own.get("cost_usd") or 0.0)
+            else:
+                prompt = int(budget.prompt_tokens or 0)
+                completion = int(budget.completion_tokens or 0)
+                total = int(budget.total_tokens or 0)
+                cached = int(getattr(budget, "cached_input_tokens", 0) or 0)
+                write = int(getattr(budget, "cache_write_tokens", 0) or 0)
+                cost = float(budget.cost_usd or 0.0)
         record_run_usage_safe(
             tenant_id,
             task_id,
@@ -777,6 +789,10 @@ class Orchestrator:
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
         precreated_task_id: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        delegation_depth: int = 0,
+        run_budget: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
@@ -807,6 +823,10 @@ class Orchestrator:
                         output_schema=output_schema,
                         output_schema_name=output_schema_name,
                         precreated_task_id=precreated_task_id,
+                        parent_task_id=parent_task_id,
+                        root_task_id=root_task_id,
+                        delegation_depth=delegation_depth,
+                        run_budget=run_budget,
                     )
                 except TaskCanceledError as exc:
                     canceled_task_id = str(exc.task_id or "") or (
@@ -850,6 +870,10 @@ class Orchestrator:
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
         precreated_task_id: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        delegation_depth: int = 0,
+        run_budget: Optional[Any] = None,
     ) -> Dict[str, Any]:
         precreated_id = str(precreated_task_id or "").strip()
         if precreated_id:
@@ -896,6 +920,10 @@ class Orchestrator:
                 compaction=compaction,
                 now=now,
                 precreated=bool(precreated_id),
+                parent_task_id=parent_task_id,
+                root_task_id=root_task_id,
+                delegation_depth=delegation_depth,
+                run_budget=run_budget,
             )
         finally:
             unregister_active_task(tenant_id, task_id)
@@ -915,6 +943,10 @@ class Orchestrator:
         compaction: Any,
         now: str,
         precreated: bool = False,
+        parent_task_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        delegation_depth: int = 0,
+        run_budget: Optional[Any] = None,
     ) -> Dict[str, Any]:
         row_fields = {
             "conversation_id": conversation_id,
@@ -957,7 +989,24 @@ class Orchestrator:
             insert_fields["id"] = task_id
             insert_fields["tenant_id"] = tenant_id
             insert_fields["created_at"] = now
+            stored_parent = str(parent_task_id or "").strip() or None
+            stored_root = str(root_task_id or "").strip() or None
+            try:
+                stored_depth = max(0, int(delegation_depth or 0))
+            except (TypeError, ValueError):
+                stored_depth = 0
+            if stored_parent:
+                insert_fields["parent_task_id"] = stored_parent
+                insert_fields["root_task_id"] = stored_root or stored_parent
+                insert_fields["delegation_depth"] = stored_depth
             self.db.insert("tasks", insert_fields)
+            if stored_parent and is_cancel_requested(tenant_id, stored_parent):
+                request_task_cancellation(
+                    tenant_id,
+                    task_id,
+                    reason=f"parent task {stored_parent} canceled",
+                )
+                raise_if_canceled(tenant_id, task_id)
 
         trace: List[Dict[str, Any]] = []
         brand = self.brand.get(tenant_id)
@@ -993,16 +1042,23 @@ class Orchestrator:
             await emit_task_event(EVENT_TASK_STARTED, started, task_id=task_id)
 
         settings = get_settings()
-        budget = budget_from_settings(settings)
+        budget = run_budget if run_budget is not None else budget_from_settings(settings)
         budget_token = bind_run_budget(budget)
         budget_noted = {"budget": False}
         follow_up_hint = ""
         try:
+            span_parent = str(parent_task_id or "").strip() or None
+            try:
+                span_depth = int(delegation_depth or 0)
+            except (TypeError, ValueError):
+                span_depth = 0
             with invoke_agent_span(
                 agent_name="orchestrator",
                 tenant_id=tenant_id,
                 task_id=task_id,
                 session_id=stored_session_id or None,
+                parent_task_id=span_parent,
+                delegation_depth=span_depth if span_parent or span_depth else None,
             ) as agent_span:
                 maybe_capture_content(agent_span, "gen_ai.prompt", input_text)
                 if stored_schema is not None:
@@ -1159,7 +1215,10 @@ class Orchestrator:
         ctx = ToolContext(
             tenant_id=tenant_id,
             task_id=task_id,
-            extras={"session_id": normalize_session_id(session_id)},
+            extras={
+                "session_id": normalize_session_id(session_id),
+                "orchestrator": self,
+            },
         )
         hitl = TaskHitlService()
         replan_attempt = 0
@@ -1731,7 +1790,7 @@ class Orchestrator:
         ctx = ToolContext(
             tenant_id=tenant_id,
             task_id=task_id,
-            extras={"session_id": session_id},
+            extras={"session_id": session_id, "orchestrator": self},
         )
         base_len = len(trace)
         if lease is not None:
@@ -1784,7 +1843,7 @@ class Orchestrator:
         ctx = ToolContext(
             tenant_id=tenant_id,
             task_id=task_id,
-            extras={"session_id": session_id},
+            extras={"session_id": session_id, "orchestrator": self},
         )
         plan = checkpoint.get("plan") if isinstance(checkpoint.get("plan"), dict) else (row.get("plan") or {})
         if not isinstance(plan, dict):
@@ -2179,6 +2238,8 @@ class Orchestrator:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
         if tool_name in tools_allowed or tool_name in _ALWAYS_ALLOWED_TOOLS:
+            return True
+        if tool_name == _SUBAGENT_TOOL and self._run_tools().get(_SUBAGENT_TOOL) is not None:
             return True
         return tool_name in tenant_mcp_tool_names(self._run_tools())
 
@@ -3314,6 +3375,8 @@ class Orchestrator:
         for name in _MEMORY_TOOLS:
             if name not in tools_allowed and registry.get(name) is not None:
                 tools_allowed.append(name)
+        if _SUBAGENT_TOOL not in tools_allowed and registry.get(_SUBAGENT_TOOL) is not None:
+            tools_allowed.append(_SUBAGENT_TOOL)
         for name in sorted(tenant_mcp_tool_names(registry)):
             if name not in tools_allowed:
                 tools_allowed.append(name)

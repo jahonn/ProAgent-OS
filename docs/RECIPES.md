@@ -677,3 +677,32 @@ Default `overlap_policy=skip` records `last_status=skipped_overlap` when
 row is disabled. Fired tasks include `_schedule_id` and `_schedule_name`
 in the schedule context. Details: [DATABASE.md](DATABASE.md).
 
+## 19. Opt-in context-isolated sub-agent delegation
+
+Leave `PROAGENT_SUBAGENT_ENABLED=false` (default) to keep the historical specialist tool list. When enabled, specialists may call `delegate_subagent`. The child does not inherit the parent message history.
+
+```bash
+export PROAGENT_SUBAGENT_ENABLED=true
+export PROAGENT_SUBAGENT_MAX_DEPTH=2
+export PROAGENT_SUBAGENT_MAX_CHILDREN_PER_TASK=8
+```
+
+The parent tool call looks like:
+
+```json
+{"goal": "Extract the refund window from the KB", "context": {"sku": "A-19"}, "role": "researcher"}
+```
+
+The parent observation is compact JSON: `child_task_id`, `status`, `summary`/`result`, `usage.total_tokens`, `usage.cost_usd`, `delegation_depth`. Depth or fan-out refusals return `subagent_max_depth_exceeded` or `subagent_max_children_exceeded` without failing the parent run.
+
+```bash
+curl -s http://localhost:8080/api/v1/tasks/${TASK_ID}/children \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s "http://localhost:8080/api/v1/tasks?top_level_only=true" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Reads require `task.read`. Cross-tenant parent ids return 404. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
+

@@ -286,9 +286,69 @@ def request_task_cancellation(
     active = _active_task(tenant_id, task_id)
     if active is not None:
         _signal(active)
+    _propagate_cancel_to_children(
+        tenant_id, task_id, reason=cleaned_reason, requested_by=actor
+    )
     record = dict(record)
     record["created"] = created
     return record
+
+
+def _propagate_cancel_to_children(
+    tenant_id: str,
+    parent_task_id: str,
+    *,
+    reason: str = "",
+    requested_by: str = "",
+) -> None:
+    """Cancel in-flight delegated children of ``parent_task_id``.
+
+    Missing ``parent_task_id`` column (pre-0025) is a no-op. Nested children
+    are reached because each child cancel walks its own descendants.
+    """
+    if not tenant_id or not parent_task_id:
+        return
+    db = get_db()
+    try:
+        rows = db.fetchall(
+            """
+            SELECT id, status FROM tasks
+            WHERE tenant_id=? AND parent_task_id=?
+            """,
+            (str(tenant_id), str(parent_task_id)),
+        )
+    except Exception:
+        return
+    child_reason = reason or f"parent task {parent_task_id} canceled"
+    for row in rows:
+        child_id = str(row.get("id") or "")
+        status = str(row.get("status") or "")
+        if not child_id:
+            continue
+        if status in TERMINAL_STATUSES:
+            continue
+        try:
+            if status == STATUS_AWAITING_HUMAN:
+                cancel_awaiting_human_task(
+                    tenant_id,
+                    child_id,
+                    reason=child_reason,
+                    requested_by=requested_by,
+                )
+            else:
+                request_task_cancellation(
+                    tenant_id,
+                    child_id,
+                    reason=child_reason,
+                    requested_by=requested_by,
+                )
+        except Exception:
+            logger.exception(
+                "failed to propagate cancel to child tenant_id=%s parent=%s child=%s",
+                tenant_id,
+                parent_task_id,
+                child_id,
+            )
 
 
 def mark_task_canceled(

@@ -49,6 +49,10 @@ EVENT_SCHEDULE_PAUSED = "schedule.paused"
 EVENT_SCHEDULE_RESUMED = "schedule.resumed"
 EVENT_SCHEDULE_TRIGGERED = "schedule.triggered"
 EVENT_SCHEDULE_SKIPPED_OVERLAP = "schedule.skipped_overlap"
+EVENT_SUBAGENT_DELEGATED = "subagent.delegated"
+EVENT_SUBAGENT_COMPLETED = "subagent.completed"
+EVENT_SUBAGENT_FAILED = "subagent.failed"
+EVENT_SUBAGENT_REJECTED = "subagent.rejected"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.
