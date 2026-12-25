@@ -82,6 +82,11 @@ def create_app() -> FastAPI:
 
     # /api/v1 includes tenant prompt registry, DLP policy, and task feedback routes.
     app.include_router(api_router)
+    from proagent_os.api.a2a import discovery_router as a2a_discovery_router
+
+    # Public A2A Agent Card discovery. Handlers return 404 unless
+    # PROAGENT_A2A_ENABLED is true.
+    app.include_router(a2a_discovery_router)
 
     from proagent_os.harness.dlp import DlpBlockedError
 

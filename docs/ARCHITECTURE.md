@@ -50,6 +50,32 @@ and re-run offline against recorded tool stubs; see the replay section below.
 same loop on a bounded in-process queue. See the background section
 below.
 
+## A2A protocol server (opt-in)
+
+`PROAGENT_A2A_ENABLED` defaults to **false**. Discovery
+(`GET /.well-known/agent.json`, `GET /.well-known/agent-card.json`) and
+`POST /api/v1/a2a` return HTTP 404, so existing REST clients stay
+unchanged. When enabled, `proagent_os/harness/a2a.py` publishes a public
+Agent Card (`protocolVersion` `0.2.5`) whose `skills` come from the
+loaded skill registry. The card lists Bearer and `X-API-Key` auth and
+never includes tenant ids or API keys. `PROAGENT_A2A_PUBLIC_URL`
+overrides the card `url`; otherwise the request base URL plus
+`/api/v1/a2a` is used.
+
+The JSON-RPC endpoint requires tenant auth. `message/send` /
+`tasks/send` and `message/stream` / `tasks/sendSubscribe` require
+`task.write` and run the same orchestrator path as `POST /api/v1/tasks`
+(quotas, DLP, prompt registry). Default `configuration.blocking` is
+true. `blocking: false` submits through the background queue and
+returns `submitted` / `working`. `tasks/get` requires `task.read`.
+`tasks/cancel` requires `task.write` and reuses cooperative
+cancellation. ProAgent statuses map to A2A states: `queued` →
+`submitted`, `running` → `working`, `awaiting_human` →
+`input-required`, `completed` → `completed`, `failed` → `failed`,
+`canceled` → `canceled`. Cross-tenant task ids return JSON-RPC
+`-32001`. Streaming emits `status-update` and `artifact-update` events
+and ends with `final: true`.
+
 ## Inner loop (specialist tool rounds)
 
 Matches the industry agentic tool loop:
@@ -1091,6 +1117,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
+| Opt-in A2A protocol server (`PROAGENT_A2A_ENABLED` default off): public Agent Card, JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` / `message/stream`, HITL `input-required` mapping | Push notifications, gRPC, authenticated extended card |
 | Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
 | Named scoped tenant API keys (`tenant_api_keys`, SHA-256 at rest, `apikey.manage`, grace-period rotation) | Per-key IP allowlists / hosted key dashboards |
 | Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
@@ -1152,6 +1179,8 @@ Migration `0028_task_feedback` stores ratings, thumbs, labels, comments, and opt
 - `proagent_os/api/dlp.py` — tenant-scoped `/api/v1/dlp` policy and dry-run routes
 - `proagent_os/harness/feedback.py` — task feedback store, prompt-quality summary, and DLP-safe dataset export
 - `proagent_os/api/feedback.py` — tenant-scoped `/api/v1/feedback` and `/api/v1/tasks/{id}/feedback` routes
+- `proagent_os/harness/a2a.py` — A2A Agent Card, Task mapping, and JSON-RPC helpers
+- `proagent_os/api/a2a.py` — opt-in A2A discovery and `POST /api/v1/a2a`
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

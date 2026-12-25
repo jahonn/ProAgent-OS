@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from proagent_os.api import (
+    a2a,
     agents,
     dashboard,
     dlp,
@@ -39,3 +40,4 @@ api_router.include_router(recommendations.router, prefix="/recommendations", tag
 api_router.include_router(metrics.router, prefix="/metrics", tags=["metrics"])
 api_router.include_router(usage.router, prefix="/usage", tags=["usage"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
+api_router.include_router(a2a.rpc_router, prefix="/a2a", tags=["a2a"])

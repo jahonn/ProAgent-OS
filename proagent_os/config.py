@@ -195,6 +195,14 @@ class Settings(BaseSettings):
     # See docs/RECIPES.md.
     scheduler_enabled: bool = False
     scheduler_poll_seconds: float = 15.0
+    # Opt-in Agent2Agent (A2A) protocol server. Default false so existing
+    # REST, auth, and harness behavior stay unchanged. When false,
+    # ``/.well-known/agent.json``, ``/.well-known/agent-card.json``, and
+    # ``POST /api/v1/a2a`` return HTTP 404. See docs/ARCHITECTURE.md.
+    a2a_enabled: bool = False
+    # Optional Agent Card ``url`` override. Empty falls back to the request
+    # base URL plus ``/api/v1/a2a``. A bare origin is rewritten to that path.
+    a2a_public_url: str = ""
     # Opt-in context-isolated sub-agent delegation (``delegate_subagent``).
     # Default false so existing runs and tests never register the tool.
     # See docs/ARCHITECTURE.md.
@@ -880,6 +888,32 @@ class Settings(BaseSettings):
             if text in {"0", "false", "no", "off"}:
                 return False
         return value
+
+    @field_validator("a2a_enabled", mode="before")
+    @classmethod
+    def _coerce_a2a_enabled(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("a2a_public_url", mode="before")
+    @classmethod
+    def _strip_a2a_public_url(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return str(value).strip()
 
     @field_validator("subagent_enabled", mode="before")
     @classmethod
