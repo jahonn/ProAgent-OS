@@ -386,7 +386,37 @@ terminal cancel event. SSE `POST /api/v1/tasks/stream` ends with
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## 10. LLM provider fallback chain and circuit breaker
+## 10. Run a task in the background (`background: true`)
+
+Leave `background` omitted or `false` to keep the historical synchronous
+HTTP 200 create. Set `"background": true` to accept the task immediately
+with HTTP 202, then poll `GET /api/v1/tasks/{task_id}` until
+`completed`, `awaiting_human`, `canceled`, or `failed`. The create
+response includes `poll_url`. Concurrent runs are capped by
+`PROAGENT_BG_MAX_CONCURRENCY` (default 4). A full queue
+(`PROAGENT_BG_MAX_QUEUE`, default 64) returns HTTP 429. The same
+`Idempotency-Key` with `background` flipped returns HTTP 409.
+`POST /api/v1/tasks/stream` rejects `background: true` with HTTP 422.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_BG_MAX_CONCURRENCY=4
+export PROAGENT_BG_MAX_QUEUE=64
+
+curl -s -D - -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Summarize conversion risks from the private KB","background":true}'
+```
+
+The 202 body includes `task_id`, `status: "queued"`, `background: true`,
+and `poll_url`. Poll that URL with the same tenant bearer. Cancel a
+`queued` or `running` background task with
+`POST /api/v1/tasks/{id}/cancel`.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 11. LLM provider fallback chain and circuit breaker
 
 Leave `PROAGENT_LLM_FALLBACKS_JSON` empty (the default) to keep the
 primary client unwrapped. To fail over on timeouts, connection errors,

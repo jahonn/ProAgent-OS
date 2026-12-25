@@ -29,6 +29,10 @@ async def lifespan(_app: FastAPI):
     yield
     if get_services.cache_info().currsize:
         try:
+            await get_services().background.shutdown(timeout_s=10.0)
+        except Exception:
+            logging.getLogger("proagent").exception("background task runner shutdown failed")
+        try:
             get_services().tools.close()
         except Exception:
             logging.getLogger("proagent").exception("tool registry close failed")

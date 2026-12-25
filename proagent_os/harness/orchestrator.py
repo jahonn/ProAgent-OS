@@ -716,6 +716,7 @@ class Orchestrator:
         event_sink: Optional[Any] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
+        precreated_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a task and attribute LLM usage rows to ``tenant_id``.
 
@@ -726,6 +727,10 @@ class Orchestrator:
         ``output_schema`` is optional. ``None`` keeps the historical free-text
         aggregator path. When set, the final answer is validated and may be
         repaired up to ``PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES``.
+
+        ``precreated_task_id`` is optional. ``None`` (default) inserts a new
+        ``tasks`` row. When set, the orchestrator reuses that id and updates
+        the pre-created row instead of inserting a duplicate.
         """
         sink = event_sink if event_sink is not None else self.event_sink
         token = bind_tenant(tenant_id)
@@ -741,6 +746,7 @@ class Orchestrator:
                         session_id=session_id,
                         output_schema=output_schema,
                         output_schema_name=output_schema_name,
+                        precreated_task_id=precreated_task_id,
                     )
                 except TaskCanceledError as exc:
                     canceled_task_id = str(exc.task_id or "") or (
@@ -783,7 +789,18 @@ class Orchestrator:
         session_id: Optional[str] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
+        precreated_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        precreated_id = str(precreated_task_id or "").strip()
+        if precreated_id:
+            existing = self.db.fetchone(
+                "SELECT id, conversation_id, status FROM tasks WHERE id=? AND tenant_id=?",
+                (precreated_id, tenant_id),
+            )
+            if existing is None:
+                raise KeyError("task not found")
+            if not conversation_id:
+                conversation_id = str(existing.get("conversation_id") or "") or None
         if not conversation_id:
             conversation_id = self.memory.create_conversation(tenant_id, title=input_text[:80])
         self.memory.add_message(conversation_id, "user", input_text)
@@ -798,7 +815,7 @@ class Orchestrator:
         )
         prior_block = self.memory.prior_context_block(conversation_id)
 
-        task_id = new_id("task")
+        task_id = precreated_id or new_id("task")
         _webhook_task_id.set(task_id)
         now = utcnow()
         cancel_token = bind_cancel_scope(tenant_id, task_id)
@@ -815,6 +832,7 @@ class Orchestrator:
                 prior_block=prior_block,
                 compaction=compaction,
                 now=now,
+                precreated=bool(precreated_id),
             )
         finally:
             unregister_active_task(tenant_id, task_id)
@@ -833,28 +851,50 @@ class Orchestrator:
         prior_block: str,
         compaction: Any,
         now: str,
+        precreated: bool = False,
     ) -> Dict[str, Any]:
-        self.db.insert(
-            "tasks",
-            {
-                "id": task_id,
-                "tenant_id": tenant_id,
-                "conversation_id": conversation_id,
-                "session_id": stored_session_id,
-                "status": "running",
-                "input": input_text,
-                "plan_json": "[]",
-                "result": "",
-                "trace_json": "[]",
-                "output_schema_json": dumps(stored_schema) if stored_schema else "",
-                "output_schema_name": stored_schema_name,
-                "structured_output_json": "",
-                "structured_output_valid": None,
-                "structured_output_error": "",
-                "created_at": now,
-                "updated_at": now,
-            },
-        )
+        row_fields = {
+            "conversation_id": conversation_id,
+            "session_id": stored_session_id,
+            "status": "running",
+            "input": input_text,
+            "plan_json": "[]",
+            "result": "",
+            "trace_json": "[]",
+            "output_schema_json": dumps(stored_schema) if stored_schema else "",
+            "output_schema_name": stored_schema_name,
+            "structured_output_json": "",
+            "structured_output_valid": None,
+            "structured_output_error": "",
+            "updated_at": now,
+        }
+        if precreated:
+            raise_if_canceled(tenant_id, task_id)
+            updated = self.db.update(
+                "tasks",
+                row_fields,
+                "id=? AND tenant_id=? AND status=?",
+                (task_id, tenant_id, "queued"),
+            )
+            if not updated:
+                raise_if_canceled(tenant_id, task_id)
+                current = self.db.fetchone(
+                    "SELECT status FROM tasks WHERE id=? AND tenant_id=?",
+                    (task_id, tenant_id),
+                )
+                status = str((current or {}).get("status") or "")
+                if status == STATUS_CANCELED:
+                    raise TaskCanceledError(task_id, tenant_id=tenant_id)
+                if status != "running":
+                    raise RuntimeError(
+                        f"precreated task {task_id} is not queued (status={status!r})"
+                    )
+        else:
+            insert_fields = dict(row_fields)
+            insert_fields["id"] = task_id
+            insert_fields["tenant_id"] = tenant_id
+            insert_fields["created_at"] = now
+            self.db.insert("tasks", insert_fields)
 
         trace: List[Dict[str, Any]] = []
         brand = self.brand.get(tenant_id)

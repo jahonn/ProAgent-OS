@@ -117,6 +117,7 @@ class TaskCreate(BaseModel):
     session_id: Optional[str] = None
     output_schema: Optional[Dict[str, Any]] = None
     output_schema_name: Optional[str] = None
+    background: bool = False
 
 
 class KbIngestUrl(BaseModel):

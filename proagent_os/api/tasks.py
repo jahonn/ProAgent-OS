@@ -28,6 +28,10 @@ from proagent_os.harness.audit import (
     record_principal_audit_event,
     resolve_audit_actor,
 )
+from proagent_os.harness.background import (
+    BackgroundQueueFull,
+    BackgroundRunnerClosed,
+)
 from proagent_os.harness.cancellation import (
     ACTIVE_STATUSES,
     MAX_CANCEL_REASON_CHARS,
@@ -203,6 +207,30 @@ def _idempotency_headers(key: str, *, replayed: bool) -> dict[str, str]:
     }
 
 
+async def _submit_background_task(
+    svc: Any,
+    tenant_id: str,
+    body: TaskCreate,
+    *,
+    session_id: Optional[str],
+    output_schema: Optional[dict],
+    output_schema_name: Optional[str],
+) -> dict:
+    try:
+        return await svc.background.submit(
+            tenant_id,
+            body.input,
+            conversation_id=body.conversation_id,
+            session_id=session_id,
+            output_schema=output_schema,
+            output_schema_name=output_schema_name,
+        )
+    except BackgroundQueueFull as exc:
+        raise HTTPException(429, exc.detail) from None
+    except BackgroundRunnerClosed as exc:
+        raise HTTPException(503, exc.detail) from None
+
+
 @router.post("")
 async def create_task(
     body: TaskCreate,
@@ -216,6 +244,16 @@ async def create_task(
     stored_session_id = session_id or None
     # Header omitted: historical path, zero extra idempotency DB I/O.
     if idempotency_key is None:
+        if body.background:
+            accepted = await _submit_background_task(
+                svc,
+                str(tenant["id"]),
+                body,
+                session_id=stored_session_id,
+                output_schema=output_schema,
+                output_schema_name=output_schema_name,
+            )
+            return JSONResponse(content=accepted, status_code=202)
         return await svc.orchestrator.run_task(
             tenant["id"],
             body.input,
@@ -237,6 +275,7 @@ async def create_task(
         session_id=stored_session_id,
         output_schema=output_schema,
         output_schema_name=output_schema_name,
+        background=bool(body.background),
     )
     try:
         claim = claim_idempotency_key(tenant_id, key, request_hash)
@@ -248,6 +287,33 @@ async def create_task(
             content=claim.response or {},
             status_code=claim.http_status,
             headers=_idempotency_headers(key, replayed=True),
+        )
+
+    if body.background:
+        try:
+            accepted = await _submit_background_task(
+                svc,
+                tenant_id,
+                body,
+                session_id=stored_session_id,
+                output_schema=output_schema,
+                output_schema_name=output_schema_name,
+            )
+        except Exception:
+            release_idempotency_key(tenant_id, key)
+            raise
+        public = public_idempotent_payload(accepted)
+        complete_idempotency_key(
+            tenant_id,
+            key,
+            task_id=str(public.get("task_id") or accepted.get("task_id") or ""),
+            response=public,
+            http_status=202,
+        )
+        return JSONResponse(
+            content=public,
+            status_code=202,
+            headers=_idempotency_headers(key, replayed=False),
         )
 
     try:
@@ -288,6 +354,8 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
     ``task.canceled``, or ``task.failed``. Payloads are secret-redacted.
     """
     _require_task_writer(tenant)
+    if body.background:
+        raise HTTPException(422, "background=true is not supported on /tasks/stream")
     session_id = _normalized_create_session_id(body)
     output_schema, output_schema_name = _normalized_output_schema(body)
     settings = get_settings()
@@ -691,9 +759,11 @@ def cancel_task(task_id: str, tenant: TenantDep, body: TaskCancel | None = None)
     """Request cooperative cancellation of a task.
 
     ``awaiting_human`` transitions to ``canceled`` immediately and fences
-    pending HITL state. Active runs persist a cancel request and stop at the
-    next planner / step / LLM / tool boundary. Already ``canceled`` is
-    idempotent HTTP 200. Other terminal statuses return HTTP 409.
+    pending HITL state. Active runs, including ``queued`` background tasks,
+    persist a cancel request and stop at the next planner / step / LLM /
+    tool boundary (queued tasks stop before the orchestrator starts).
+    Already ``canceled`` is idempotent HTTP 200. Other terminal statuses
+    return HTTP 409.
     Requires ``task.write``. Cross-tenant or missing tasks return 404.
     """
     _require_task_writer(tenant)
