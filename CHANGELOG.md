@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP Streamable HTTP `proagent_search_kb` now runs the synchronous KB search in a worker thread so OpenAI embedding HTTP calls cannot block the event loop. `resources/read` applies the tenant outbound DLP policy to skill and KB payloads, matching `tools/call`.
 - KB review follow-ups: `update_document` embeds before replacing chunks, `PROAGENT_KB_RETRIEVAL_MODE` is read from Settings/`.env` (explicit `bm25` skips embeddings), filtered FTS search applies allowed chunk ids before `LIMIT`, and `SqliteVecVectorStore.delete` removes stale `kb_vec_d*` rows on update/delete. Package version stays `0.1.1`.
 - Scoped tenant API keys now require matching write permissions on remaining mutating routes, and grace-period rotation keeps an earlier key expiry and rejects expired keys.
 

@@ -408,6 +408,78 @@ def test_scoped_key_cannot_call_write_tools(monkeypatch: pytest.MonkeyPatch):
         assert allowed["skills"]
 
 
+def test_kb_resource_read_applies_outbound_dlp(monkeypatch: pytest.MonkeyPatch):
+    _enable_mcp_server(monkeypatch)
+    email = "alice.dlp@example.com"
+    with _client() as client:
+        tenant = _create_tenant(client, "DLP KB Co")
+        key = tenant["api_key"]
+        ingested = client.post(
+            "/api/v1/kb/ingest/text",
+            headers=_auth(key),
+            json={
+                "title": "Contact sheet",
+                "content": f"Escalate billing questions to {email} today",
+                "source": "manual",
+            },
+        )
+        assert ingested.status_code == 200, ingested.text
+        doc_id = ingested.json()["document_id"]
+
+        policy = client.put(
+            "/api/v1/dlp/policy",
+            headers=_auth(key),
+            json={
+                "enabled": True,
+                "mode": "redact",
+                "detectors": ["email"],
+                "scopes": ["tool_output"],
+            },
+        )
+        assert policy.status_code == 200, policy.text
+
+        listed = _post_rpc(
+            client,
+            key,
+            _rpc("resources/read", {"uri": "proagent://kb/documents"}),
+        )
+        assert listed.status_code == 200, listed.text
+        assert email not in listed.text
+
+        read = _post_rpc(
+            client,
+            key,
+            _rpc("resources/read", {"uri": f"proagent://kb/documents/{doc_id}"}),
+        )
+        assert read.status_code == 200, read.text
+        assert "error" not in read.json()
+        assert email not in read.text
+        document = json.loads(read.json()["result"]["contents"][0]["text"])
+        assert document["id"] == doc_id
+        assert email not in document["content"]
+
+        blocked_policy = client.put(
+            "/api/v1/dlp/policy",
+            headers=_auth(key),
+            json={
+                "enabled": True,
+                "mode": "block",
+                "detectors": ["email"],
+                "scopes": ["tool_output"],
+            },
+        )
+        assert blocked_policy.status_code == 200, blocked_policy.text
+        blocked = _post_rpc(
+            client,
+            key,
+            _rpc("resources/read", {"uri": f"proagent://kb/documents/{doc_id}"}),
+        )
+        assert blocked.status_code == 200, blocked.text
+        assert email not in blocked.text
+        assert "error" in blocked.json()
+        assert blocked.json()["error"]["message"] == "DLP blocked this request"
+
+
 def test_jsonrpc_error_cases(monkeypatch: pytest.MonkeyPatch):
     _enable_mcp_server(monkeypatch)
     with _client() as client:

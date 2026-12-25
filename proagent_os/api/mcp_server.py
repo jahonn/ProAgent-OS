@@ -7,6 +7,7 @@ JSON-RPC 2.0. Notifications (no ``id``) return HTTP 202 with an empty body.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, Optional
 
@@ -225,7 +226,7 @@ def _call_get_task(tenant: dict, arguments: Dict[str, Any]) -> Dict[str, Any]:
     return tool_result_payload(scrub_outbound(tenant_id, public_task_view(row)))
 
 
-def _call_search_kb(tenant: dict, arguments: Dict[str, Any]) -> Dict[str, Any]:
+async def _call_search_kb(tenant: dict, arguments: Dict[str, Any]) -> Dict[str, Any]:
     require_tool_permission(tenant, TOOL_SEARCH_KB)
     query = require_nonempty_str(arguments, "query")
     limit = optional_int(arguments, "limit", 5, minimum=1, maximum=20)
@@ -238,7 +239,9 @@ def _call_search_kb(tenant: dict, arguments: Dict[str, Any]) -> Dict[str, Any]:
         filters.update(metadata)
     tenant_id = str(tenant["id"])
     try:
-        hits = get_services().kb.search(
+        # Hybrid search may call the OpenAI embeddings HTTP client (blocking).
+        hits = await asyncio.to_thread(
+            get_services().kb.search,
             tenant_id,
             query,
             top_k=limit,
@@ -328,7 +331,7 @@ async def _dispatch_tool(tenant: dict, params: Dict[str, Any]) -> Dict[str, Any]
     if tool_name == TOOL_GET_TASK:
         return _call_get_task(tenant, arguments)
     if tool_name == TOOL_SEARCH_KB:
-        return _call_search_kb(tenant, arguments)
+        return await _call_search_kb(tenant, arguments)
     if tool_name == TOOL_LIST_SKILLS:
         return _call_list_skills(tenant, arguments)
     if tool_name == TOOL_RECALL_MEMORY:
@@ -352,21 +355,24 @@ def _dispatch_resources_read(tenant: dict, params: Dict[str, Any]) -> Dict[str, 
     kind, doc_id = parse_resource_uri(uri)
     require_resource_permission(tenant, kind)
     uri_text = str(uri).strip()
+    tenant_id = str(tenant.get("id") or "")
     if kind == "skills":
         catalog = skill_catalog(list(get_services().skills.list()))
-        return resource_contents(uri_text, {"skills": catalog})
-    tenant_id = str(tenant["id"])
+        return resource_contents(
+            uri_text,
+            scrub_outbound(tenant_id, {"skills": catalog}),
+        )
     if kind == "kb_documents":
         return resource_contents(
             RESOURCE_KB_DOCUMENTS,
-            {"documents": kb_document_metadata(tenant_id)},
+            scrub_outbound(tenant_id, {"documents": kb_document_metadata(tenant_id)}),
         )
     if kind == "kb_document" and doc_id:
         try:
             document = read_kb_document(tenant_id, doc_id)
         except McpError:
             raise
-        return resource_contents(uri_text, document)
+        return resource_contents(uri_text, scrub_outbound(tenant_id, document))
     raise McpError(MCP_NOT_FOUND, "Resource not found")
 
 
