@@ -260,6 +260,26 @@ def _migration_0008_tenant_hitl_roles(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE tenant_role_overrides_v2 RENAME TO tenant_role_overrides")
 
 
+# Per-tenant HITL tool approval overrides. Empty table means every tenant
+# uses the process-wide PROAGENT_TOOL_APPROVAL_REQUIRED policy.
+# ``merge`` unions tenant patterns with that global list (safe default).
+# ``replace`` uses tenant patterns only, including [] to drop the global list.
+_TENANT_APPROVAL_POLICIES_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_approval_policies (
+    tenant_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('merge', 'replace')) DEFAULT 'merge',
+    patterns_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+"""
+
+
+def _migration_0009_tenant_approval_policies(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_APPROVAL_POLICIES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -269,6 +289,7 @@ MIGRATIONS: List[Migration] = [
     Migration(6, "0006_hitl_checkpoint", _migration_0006_hitl_checkpoint),
     Migration(7, "0007_hitl_execute_receipts", _migration_0007_hitl_execute_receipts),
     Migration(8, "0008_tenant_hitl_roles", _migration_0008_tenant_hitl_roles),
+    Migration(9, "0009_tenant_approval_policies", _migration_0009_tenant_approval_policies),
 ]
 
 

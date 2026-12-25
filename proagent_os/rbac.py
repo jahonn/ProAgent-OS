@@ -52,6 +52,8 @@ class Permission(str, Enum):
     TASK_WRITE = "task.write"
     TASK_RUN = "task.run"
     TASK_DECIDE = "task.decide"
+    TENANT_POLICY_READ = "tenant.policy.read"
+    TENANT_POLICY_WRITE = "tenant.policy.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -68,6 +70,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.USAGE_READ,
             Permission.TASK_READ,
             Permission.TASK_DECIDE,
+            Permission.TENANT_POLICY_READ,
+            Permission.TENANT_POLICY_WRITE,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(
@@ -81,6 +85,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_WRITE,
             Permission.TASK_RUN,
             Permission.TASK_DECIDE,
+            Permission.TENANT_POLICY_READ,
+            Permission.TENANT_POLICY_WRITE,
         }
     ),
     Role.TENANT_RUNNER: frozenset(
@@ -90,6 +96,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.TASK_READ,
             Permission.TASK_WRITE,
             Permission.TASK_RUN,
+            Permission.TENANT_POLICY_READ,
         }
     ),
     Role.TENANT_APPROVER: frozenset(
@@ -98,6 +105,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.USAGE_READ,
             Permission.TASK_READ,
             Permission.TASK_DECIDE,
+            Permission.TENANT_POLICY_READ,
         }
     ),
     Role.TENANT_READONLY: frozenset(
@@ -105,6 +113,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.RECOMMENDATION_READ,
             Permission.USAGE_READ,
             Permission.TASK_READ,
+            Permission.TENANT_POLICY_READ,
         }
     ),
 }

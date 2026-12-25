@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 
 from proagent_os.auth import AdminDep, TenantDep, enforce
@@ -8,15 +10,26 @@ from proagent_os.keys import audit_issued, log_key_action, mint_api_key, revoke_
 from proagent_os.models.schemas import (
     ApiKeyRevokeOut,
     ApiKeyRotateOut,
+    TenantApprovalPolicyUpdate,
     TenantCreate,
     TenantOut,
     TenantRoleUpdate,
     TenantUpdate,
 )
 from proagent_os.professional.brand.store import BrandStore
+from proagent_os.professional.tools.approval import (
+    current_global_approval_policy,
+    delete_tenant_approval_policy,
+    get_tenant_approval_policy,
+    normalize_approval_patterns,
+    patterns_from_policy,
+    resolve_tool_approval_policy,
+    upsert_tenant_approval_policy,
+)
 from proagent_os.rbac import Permission, Role, load_role_overrides, set_tenant_role
 
 router = APIRouter()
+logger = logging.getLogger("proagent.tenants")
 
 _ME_FIELDS = (
     "id",
@@ -33,6 +46,36 @@ _ME_FIELDS = (
 
 def _missing_tenant(exc: KeyError) -> HTTPException:
     return HTTPException(404, "tenant not found")
+
+
+def _audit_actor(principal: dict) -> str:
+    """Prefer OIDC ``sub``; API-key callers fall back to the tenant id."""
+    return str(principal.get("sub") or principal.get("id") or "")
+
+
+def _require_tenant_scope(tenant_id: str, principal: dict) -> None:
+    """404 when the tenant is missing or a non-admin key names another tenant."""
+    found = get_db().fetchone("SELECT id FROM tenants WHERE id=?", (tenant_id,))
+    if found is None:
+        raise HTTPException(404, "tenant not found")
+    if not principal.get("is_admin") and principal.get("id") != tenant_id:
+        raise HTTPException(404, "tenant not found")
+
+
+def _approval_policy_payload(tenant_id: str) -> dict:
+    override = get_tenant_approval_policy(tenant_id)
+    global_policy = current_global_approval_policy()
+    effective = resolve_tool_approval_policy(global_policy, tenant_id)
+    return {
+        "tenant_id": tenant_id,
+        "override": override,
+        "mode": None if override is None else override["mode"],
+        "patterns": [] if override is None else list(override["patterns"]),
+        "effective_patterns": patterns_from_policy(effective),
+        "global_patterns": patterns_from_policy(global_policy),
+        "updated_at": None if override is None else override["updated_at"],
+        "updated_by": None if override is None else override["updated_by"],
+    }
 
 
 @router.post("", response_model=TenantOut)
@@ -115,6 +158,73 @@ def put_tenant_role(tenant_id: str, body: TenantRoleUpdate, admin: AdminDep) -> 
         return set_tenant_role(tenant_id, body.role)
     except KeyError as exc:
         raise _missing_tenant(exc) from None
+
+
+@router.get("/{tenant_id}/approval-policy")
+def get_tenant_approval_policy_route(tenant_id: str, tenant: TenantDep) -> dict:
+    """Return the tenant override, global patterns, and the effective list."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_READ)
+    return _approval_policy_payload(tenant_id)
+
+
+@router.put("/{tenant_id}/approval-policy")
+def put_tenant_approval_policy_route(
+    tenant_id: str, body: TenantApprovalPolicyUpdate, tenant: TenantDep
+) -> dict:
+    """Save a tenant override.
+
+    ``merge`` unions tenant patterns with ``PROAGENT_TOOL_APPROVAL_REQUIRED``
+    and cannot drop the process-wide baseline. ``replace`` uses the tenant
+    list only, including ``[]`` to disable global gating, and requires admin.
+    """
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    if body.mode == "replace" and not tenant.get("is_admin"):
+        raise HTTPException(
+            403,
+            "mode replace requires admin; it can drop the global approval baseline",
+        )
+    try:
+        patterns = normalize_approval_patterns(body.patterns)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    actor = _audit_actor(tenant)
+    try:
+        upsert_tenant_approval_policy(
+            tenant_id, mode=body.mode, patterns=patterns, updated_by=actor
+        )
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    logger.info(
+        "tenant_approval_policy_updated tenant_id=%s actor=%s mode=%s count=%s",
+        tenant_id,
+        actor,
+        body.mode,
+        len(patterns),
+    )
+    return _approval_policy_payload(tenant_id)
+
+
+@router.delete("/{tenant_id}/approval-policy")
+def delete_tenant_approval_policy_route(tenant_id: str, tenant: TenantDep) -> dict:
+    """Drop the override so this tenant uses the global defaults again."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    actor = _audit_actor(tenant)
+    try:
+        deleted = delete_tenant_approval_policy(tenant_id)
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    logger.info(
+        "tenant_approval_policy_deleted tenant_id=%s actor=%s deleted=%s",
+        tenant_id,
+        actor,
+        deleted,
+    )
+    return _approval_policy_payload(tenant_id)
 
 
 @router.get("")
