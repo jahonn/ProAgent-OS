@@ -129,6 +129,12 @@ class Settings(BaseSettings):
     # specialist tool rounds and outer replans and still completes the task.
     run_max_tokens: int = 0
     run_max_cost_usd: float = 0.0
+    # Opt-in parallel DAG wave execution. Default 1 keeps specialist steps
+    # strictly sequential (zero extra task overhead). Values > 1 run ready
+    # steps in the same valid DAG wave concurrently, bounded by this cap.
+    # Flat plans and invalid DAGs stay sequential. Clamped to >= 1.
+    # See docs/ARCHITECTURE.md.
+    dag_max_concurrency: int = 1
 
     # HITL mid-loop resume (OpenAI Agents interruption / LangGraph Command(resume)).
     # Default true: POST .../resume after awaiting_human re-enters the specialist
@@ -454,6 +460,12 @@ class Settings(BaseSettings):
         except (TypeError, ValueError):
             return 0
         return parsed if parsed > 0 else 0
+
+    @field_validator("dag_max_concurrency", mode="before")
+    @classmethod
+    def _coerce_dag_max_concurrency(cls, value: object) -> object:
+        # Invalid / empty → sequential default (1). Values < 1 clamp to 1.
+        return _coerce_positive_int(value, default=1)
 
     @field_validator("run_max_cost_usd", mode="before")
     @classmethod

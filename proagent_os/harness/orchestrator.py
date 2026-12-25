@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from proagent_os.config import get_settings
 from proagent_os.db import dumps, get_db, new_id, utcnow
@@ -64,6 +65,7 @@ from proagent_os.harness.budget import (
 )
 from proagent_os.harness.dag import (
     apply_plan_order,
+    group_plan_waves,
     normalize_plan,
     select_reusable_steps,
     step_id_of,
@@ -184,6 +186,123 @@ def _step_result_row(
     if reused:
         row["reused"] = True
     return row
+
+
+def _completed_result_ids(step_results: Sequence[Any]) -> Set[str]:
+    ids: Set[str] = set()
+    for row in step_results:
+        if isinstance(row, dict) and row.get("id"):
+            ids.add(str(row["id"]))
+    return ids
+
+
+def _match_result_to_step_index(
+    steps: Sequence[Any],
+    result: Mapping[str, Any],
+    used: Set[int],
+) -> Optional[int]:
+    rid = result.get("id")
+    if rid:
+        for index, step in enumerate(steps):
+            if index in used or not isinstance(step, dict):
+                continue
+            if step_id_of(step) == str(rid):
+                return index
+    agent = str(result.get("agent") or "")
+    goal = str(result.get("goal") or "")
+    for index, step in enumerate(steps):
+        if index in used or not isinstance(step, dict):
+            continue
+        if str(step.get("agent") or "") == agent and str(step.get("goal") or "") == goal:
+            return index
+    return None
+
+
+def completed_step_indices_from_results(
+    steps: Sequence[Any],
+    step_results: Sequence[Any],
+) -> List[int]:
+    """Map completed result rows back onto plan-step indices."""
+    used: Set[int] = set()
+    indices: List[int] = []
+    for result in step_results:
+        if not isinstance(result, dict):
+            continue
+        matched = _match_result_to_step_index(steps, result, used)
+        if matched is None:
+            continue
+        used.add(matched)
+        indices.append(matched)
+    return indices
+
+
+def order_step_results_like_plan(
+    steps: Sequence[Any],
+    step_results: Sequence[Any],
+) -> List[Dict[str, Any]]:
+    """Return completed rows in plan order when they can be matched."""
+    unused = [row for row in step_results if isinstance(row, dict)]
+    ordered: List[Dict[str, Any]] = []
+    used_ids: Set[int] = set()
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        sid = step_id_of(step)
+        match_at: Optional[int] = None
+        if sid:
+            for offset, row in enumerate(unused):
+                if str(row.get("id") or "") == sid:
+                    match_at = offset
+                    break
+        if match_at is None:
+            agent = str(step.get("agent") or "")
+            goal = str(step.get("goal") or "")
+            for offset, row in enumerate(unused):
+                if str(row.get("agent") or "") == agent and str(row.get("goal") or "") == goal:
+                    match_at = offset
+                    break
+        if match_at is None:
+            continue
+        ordered.append(unused.pop(match_at))
+        used_ids.add(index)
+    ordered.extend(unused)
+    return ordered
+
+
+def _stamp_wave_trace(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    wave_index: int,
+    parallel_wave_size: int,
+) -> None:
+    if parallel_wave_size <= 1:
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("phase") != LoopPhase.SPECIALIST.value:
+            continue
+        row["wave_index"] = wave_index
+        row["parallel_wave_size"] = parallel_wave_size
+
+
+def _should_skip_plan_step(
+    step: Any,
+    step_index: int,
+    *,
+    start_index: int,
+    skip_indices: Optional[Set[int]],
+    completed_ids: Set[str],
+) -> bool:
+    if step_index < start_index:
+        return True
+    if skip_indices and step_index in skip_indices:
+        return True
+    if isinstance(step, dict):
+        sid = step_id_of(step)
+        if sid and sid in completed_ids:
+            return True
+    return False
 
 
 def _args_summary(arguments: Dict[str, Any], limit: int = 240) -> str:
@@ -328,6 +447,7 @@ class Orchestrator:
         *,
         max_tool_rounds: Optional[int] = None,
         guardrails: Optional[GuardrailEngine] = None,
+        dag_max_concurrency: Optional[int] = None,
     ) -> None:
         self.llm = llm
         self.agents = agents
@@ -342,6 +462,19 @@ class Orchestrator:
         # engine (including an empty one) is used as-is. Default env is empty,
         # so existing tests keep the historical invoke path.
         self.guardrails = guardrails
+        # None reads PROAGENT_DAG_MAX_CONCURRENCY on each plan run. Default 1
+        # keeps specialist steps sequential with no extra asyncio tasks.
+        self.dag_max_concurrency = dag_max_concurrency
+
+    def _resolved_dag_max_concurrency(self) -> int:
+        raw = self.dag_max_concurrency
+        if raw is None:
+            raw = get_settings().dag_max_concurrency
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 1
+        return value if value >= 1 else 1
 
     async def chat(
         self,
@@ -699,6 +832,10 @@ class Orchestrator:
             "plan": plan,
             "completed_steps": step_results,
             "paused_step_index": paused.step_index,
+            "completed_step_indices": completed_step_indices_from_results(
+                plan.get("steps") or [],
+                step_results,
+            ),
             "paused_agent": paused.agent_id,
             "paused_goal": paused.step_goal or "",
             "tool_name": paused.tool_name,
@@ -1065,6 +1202,19 @@ class Orchestrator:
                 if paused_id:
                     resumed_row["id"] = paused_id
             step_results.append(resumed_row)
+            steps_now = list(plan.get("steps") or [])
+            step_results = order_step_results_like_plan(steps_now, step_results)
+            stored_indices = checkpoint.get("completed_step_indices")
+            skip_indices = set(
+                int(index)
+                for index in (stored_indices or [])
+                if isinstance(index, int) or (isinstance(index, str) and str(index).isdigit())
+            )
+            skip_indices.add(paused_idx)
+            skip_indices.update(completed_step_indices_from_results(steps_now, step_results))
+            # New checkpoints record completed indices so a parallel-wave pause
+            # can resume later siblings. Older checkpoints keep the prefix skip.
+            resume_start = 0 if isinstance(stored_indices, list) else paused_idx + 1
 
             budget_noted = {"budget": False}
             step_results = await self._run_plan(
@@ -1080,7 +1230,8 @@ class Orchestrator:
                 prior_plan=None,
                 prior_results=None,
                 step_results=step_results,
-                start_index=paused_idx + 1,
+                start_index=resume_start,
+                skip_indices=skip_indices,
                 approved_tools=approved_tools,
                 lease=lease,
             )
@@ -1876,6 +2027,7 @@ class Orchestrator:
         prior_results: Optional[List[Dict[str, Any]]],
         step_results: List[Dict[str, Any]],
         start_index: int = 0,
+        skip_indices: Optional[Set[int]] = None,
         approved_tools: Optional[List[str]] = None,
         lease: Optional[HitlLease] = None,
     ) -> List[Dict[str, Any]]:
@@ -1885,6 +2037,10 @@ class Orchestrator:
         finish so a HITL pause can persist the completed prefix. Reused
         steps inject the cached result, emit ``reused: True``, and do not
         call the specialist LLM or tools.
+
+        ``PROAGENT_DAG_MAX_CONCURRENCY`` defaults to 1, which keeps this
+        loop sequential. A value greater than 1 runs ready steps in the
+        same valid DAG wave concurrently, bounded by that cap.
         """
         ordered = apply_plan_order(plan)
         plan.clear()
@@ -1904,8 +2060,75 @@ class Orchestrator:
         if replan_round > 0 and prior_plan is not None and prior_results is not None:
             reusable = select_reusable_steps(prior_plan, prior_results, plan)
 
+        concurrency = self._resolved_dag_max_concurrency()
+        wave_info = group_plan_waves(plan)
+        use_waves = concurrency > 1 and wave_info.parallel and not wave_info.used_fallback
+        if not use_waves:
+            return await self._run_plan_sequential(
+                steps=steps,
+                input_text=input_text,
+                brand_block=brand_block,
+                ctx=ctx,
+                trace=trace,
+                prior_block=prior_block,
+                budget_noted=budget_noted,
+                follow_up_hint=follow_up_hint,
+                replan_round=replan_round,
+                reusable=reusable,
+                step_results=step_results,
+                start_index=start_index,
+                skip_indices=skip_indices,
+                approved_tools=approved_tools,
+                lease=lease,
+            )
+        return await self._run_plan_waves(
+            steps=steps,
+            waves=wave_info.waves,
+            input_text=input_text,
+            brand_block=brand_block,
+            ctx=ctx,
+            trace=trace,
+            prior_block=prior_block,
+            budget_noted=budget_noted,
+            follow_up_hint=follow_up_hint,
+            replan_round=replan_round,
+            reusable=reusable,
+            step_results=step_results,
+            start_index=start_index,
+            skip_indices=skip_indices,
+            approved_tools=approved_tools,
+            lease=lease,
+            concurrency=concurrency,
+        )
+
+    async def _run_plan_sequential(
+        self,
+        *,
+        steps: List[Any],
+        input_text: str,
+        brand_block: str,
+        ctx: ToolContext,
+        trace: List[Dict[str, Any]],
+        prior_block: str,
+        budget_noted: Dict[str, bool],
+        follow_up_hint: str,
+        replan_round: int,
+        reusable: Dict[int, Dict[str, Any]],
+        step_results: List[Dict[str, Any]],
+        start_index: int,
+        skip_indices: Optional[Set[int]],
+        approved_tools: Optional[List[str]],
+        lease: Optional[HitlLease],
+    ) -> List[Dict[str, Any]]:
+        completed_ids = _completed_result_ids(step_results)
         for step_index, step in enumerate(steps):
-            if step_index < start_index:
+            if _should_skip_plan_step(
+                step,
+                step_index,
+                start_index=start_index,
+                skip_indices=skip_indices,
+                completed_ids=completed_ids,
+            ):
                 continue
             if not isinstance(step, dict):
                 step = {}
@@ -1914,29 +2137,18 @@ class Orchestrator:
 
             cached = reusable.get(step_index)
             if cached is not None:
-                agent_id = str(step.get("agent") or cached.get("agent") or "researcher")
-                goal = str(step.get("goal") or cached.get("goal") or input_text)
-                cached_result = str(cached.get("result") or "")
-                row = _step_result_row(
-                    step,
-                    agent_id=agent_id,
-                    goal=goal,
-                    result=cached_result,
-                    reused=True,
+                self._inject_reused_step(
+                    step=step,
+                    step_index=step_index,
+                    cached=cached,
+                    input_text=input_text,
+                    replan_round=replan_round,
+                    step_results=step_results,
+                    trace=trace,
                 )
-                step_results.append(row)
-                reuse_fields: Dict[str, Any] = {
-                    "agent": agent_id,
-                    "reused": True,
-                    "replan_round": replan_round,
-                    "step_index": step_index,
-                    "content_preview": cached_result[:500],
-                    "tool_call_count": 0,
-                }
                 sid = step_id_of(step)
                 if sid:
-                    reuse_fields["step_id"] = sid
-                trace.append(event(LoopPhase.SPECIALIST, **reuse_fields))
+                    completed_ids.add(sid)
                 continue
 
             if self._note_budget_exceeded(
@@ -1964,7 +2176,280 @@ class Orchestrator:
             step_results.append(
                 _step_result_row(step, agent_id=agent_id, goal=goal, result=result)
             )
+            sid = step_id_of(step)
+            if sid:
+                completed_ids.add(sid)
         return step_results
+
+    def _inject_reused_step(
+        self,
+        *,
+        step: Dict[str, Any],
+        step_index: int,
+        cached: Dict[str, Any],
+        input_text: str,
+        replan_round: int,
+        step_results: List[Dict[str, Any]],
+        trace: List[Dict[str, Any]],
+        wave_index: Optional[int] = None,
+        parallel_wave_size: int = 1,
+    ) -> None:
+        agent_id = str(step.get("agent") or cached.get("agent") or "researcher")
+        goal = str(step.get("goal") or cached.get("goal") or input_text)
+        cached_result = str(cached.get("result") or "")
+        row = _step_result_row(
+            step,
+            agent_id=agent_id,
+            goal=goal,
+            result=cached_result,
+            reused=True,
+        )
+        step_results.append(row)
+        reuse_fields: Dict[str, Any] = {
+            "agent": agent_id,
+            "reused": True,
+            "replan_round": replan_round,
+            "step_index": step_index,
+            "content_preview": cached_result[:500],
+            "tool_call_count": 0,
+        }
+        sid = step_id_of(step)
+        if sid:
+            reuse_fields["step_id"] = sid
+        reuse_event = event(LoopPhase.SPECIALIST, **reuse_fields)
+        _stamp_wave_trace(
+            [reuse_event],
+            wave_index=wave_index or 0,
+            parallel_wave_size=parallel_wave_size,
+        )
+        trace.append(reuse_event)
+
+    async def _run_plan_waves(
+        self,
+        *,
+        steps: List[Any],
+        waves: List[List[int]],
+        input_text: str,
+        brand_block: str,
+        ctx: ToolContext,
+        trace: List[Dict[str, Any]],
+        prior_block: str,
+        budget_noted: Dict[str, bool],
+        follow_up_hint: str,
+        replan_round: int,
+        reusable: Dict[int, Dict[str, Any]],
+        step_results: List[Dict[str, Any]],
+        start_index: int,
+        skip_indices: Optional[Set[int]],
+        approved_tools: Optional[List[str]],
+        lease: Optional[HitlLease],
+        concurrency: int,
+    ) -> List[Dict[str, Any]]:
+        completed_ids = _completed_result_ids(step_results)
+        for wave_index, wave in enumerate(waves):
+            pending: List[int] = []
+            for step_index in wave:
+                step = steps[step_index] if 0 <= step_index < len(steps) else {}
+                if _should_skip_plan_step(
+                    step,
+                    step_index,
+                    start_index=start_index,
+                    skip_indices=skip_indices,
+                    completed_ids=completed_ids,
+                ):
+                    continue
+                pending.append(step_index)
+            if not pending:
+                continue
+
+            wave_size = len(wave)
+            reused_indices = [index for index in pending if reusable.get(index) is not None]
+            run_indices = [index for index in pending if reusable.get(index) is None]
+
+            # Snapshot upstream results before any sibling in this wave mutates
+            # the shared completed_steps list.
+            upstream_snapshot = [dict(row) for row in step_results if isinstance(row, dict)]
+
+            wave_rows: Dict[int, Dict[str, Any]] = {}
+            wave_traces: Dict[int, List[Dict[str, Any]]] = {}
+
+            for step_index in reused_indices:
+                step = steps[step_index] if isinstance(steps[step_index], dict) else {}
+                cached = reusable[step_index]
+                local_results: List[Dict[str, Any]] = []
+                local_trace: List[Dict[str, Any]] = []
+                self._inject_reused_step(
+                    step=step,
+                    step_index=step_index,
+                    cached=cached,
+                    input_text=input_text,
+                    replan_round=replan_round,
+                    step_results=local_results,
+                    trace=local_trace,
+                    wave_index=wave_index,
+                    parallel_wave_size=wave_size,
+                )
+                wave_rows[step_index] = local_results[0]
+                wave_traces[step_index] = local_trace
+
+            if run_indices and self._note_budget_exceeded(
+                trace,
+                boundary="specialist_step",
+                noted=budget_noted,
+                step_index=run_indices[0],
+            ):
+                for step_index in wave:
+                    if step_index in wave_traces:
+                        trace.extend(wave_traces[step_index])
+                    if step_index in wave_rows:
+                        step_results.append(wave_rows[step_index])
+                break
+
+            paused: Optional[RunPaused] = None
+            first_error: Optional[BaseException] = None
+            if run_indices:
+                if lease is not None:
+                    require_hitl_lease(lease)
+                parallel = wave_size > 1 and len(run_indices) > 1 and concurrency > 1
+                if not parallel:
+                    for step_index in run_indices:
+                        outcome = await self._run_wave_step(
+                            steps=steps,
+                            step_index=step_index,
+                            input_text=input_text,
+                            brand_block=brand_block,
+                            ctx=ctx,
+                            prior_block=prior_block,
+                            follow_up_hint=follow_up_hint,
+                            approved_tools=approved_tools,
+                            prior_step_results=upstream_snapshot,
+                            wave_index=wave_index,
+                            parallel_wave_size=wave_size,
+                        )
+                        if outcome.get("paused") is not None:
+                            paused = outcome["paused"]
+                            wave_traces[step_index] = outcome["trace"]
+                            break
+                        if outcome.get("error") is not None:
+                            first_error = outcome["error"]
+                            wave_traces[step_index] = outcome["trace"]
+                            break
+                        wave_rows[step_index] = outcome["row"]
+                        wave_traces[step_index] = outcome["trace"]
+                else:
+                    semaphore = asyncio.Semaphore(concurrency)
+
+                    async def _bounded(index: int) -> Dict[str, Any]:
+                        async with semaphore:
+                            return await self._run_wave_step(
+                                steps=steps,
+                                step_index=index,
+                                input_text=input_text,
+                                brand_block=brand_block,
+                                ctx=ctx,
+                                prior_block=prior_block,
+                                follow_up_hint=follow_up_hint,
+                                approved_tools=approved_tools,
+                                prior_step_results=upstream_snapshot,
+                                wave_index=wave_index,
+                                parallel_wave_size=wave_size,
+                            )
+
+                    gathered = await asyncio.gather(
+                        *[_bounded(index) for index in run_indices],
+                        return_exceptions=True,
+                    )
+                    for index, outcome in zip(run_indices, gathered):
+                        if isinstance(outcome, BaseException):
+                            if first_error is None:
+                                first_error = outcome
+                            wave_traces[index] = []
+                            continue
+                        wave_traces[index] = list(outcome.get("trace") or [])
+                        if outcome.get("paused") is not None:
+                            candidate = outcome["paused"]
+                            if paused is None or int(candidate.step_index) < int(paused.step_index):
+                                paused = candidate
+                            continue
+                        if outcome.get("error") is not None:
+                            if first_error is None:
+                                first_error = outcome["error"]
+                            continue
+                        wave_rows[index] = outcome["row"]
+
+            for step_index in wave:
+                if step_index in wave_traces:
+                    trace.extend(wave_traces[step_index])
+                if step_index in wave_rows:
+                    step_results.append(wave_rows[step_index])
+                    sid = step_id_of(steps[step_index]) if isinstance(steps[step_index], dict) else None
+                    if sid:
+                        completed_ids.add(sid)
+
+            if paused is not None:
+                raise paused
+            if first_error is not None:
+                raise first_error
+        return step_results
+
+    async def _run_wave_step(
+        self,
+        *,
+        steps: List[Any],
+        step_index: int,
+        input_text: str,
+        brand_block: str,
+        ctx: ToolContext,
+        prior_block: str,
+        follow_up_hint: str,
+        approved_tools: Optional[List[str]],
+        prior_step_results: List[Dict[str, Any]],
+        wave_index: int,
+        parallel_wave_size: int,
+    ) -> Dict[str, Any]:
+        step = steps[step_index] if 0 <= step_index < len(steps) and isinstance(steps[step_index], dict) else {}
+        agent_id = step.get("agent", "researcher")
+        goal = step.get("goal", input_text)
+        local_trace: List[Dict[str, Any]] = []
+        try:
+            result = await self._run_specialist(
+                agent_id,
+                goal,
+                input_text,
+                brand_block,
+                ctx,
+                local_trace,
+                prior_context=prior_block,
+                step_index=step_index,
+                follow_up_hint=follow_up_hint,
+                approved_tools=approved_tools,
+                prior_step_results=prior_step_results,
+            )
+        except RunPaused as paused:
+            _stamp_wave_trace(
+                local_trace,
+                wave_index=wave_index,
+                parallel_wave_size=parallel_wave_size,
+            )
+            return {"paused": paused, "trace": local_trace, "row": None, "error": None}
+        except Exception as exc:
+            _stamp_wave_trace(
+                local_trace,
+                wave_index=wave_index,
+                parallel_wave_size=parallel_wave_size,
+            )
+            return {"paused": None, "trace": local_trace, "row": None, "error": exc}
+        _stamp_wave_trace(
+            local_trace,
+            wave_index=wave_index,
+            parallel_wave_size=parallel_wave_size,
+        )
+        return {
+            "paused": None,
+            "trace": local_trace,
+            "row": _step_result_row(step, agent_id=agent_id, goal=goal, result=result),
+            "error": None,
+        }
 
     async def _plan(
         self,

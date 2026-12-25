@@ -309,6 +309,8 @@ def _normalize_timeline_event(index: int, row: Mapping[str, Any]) -> Dict[str, A
         "replan_round",
         "step_index",
         "dag_order_fallback",
+        "wave_index",
+        "parallel_wave_size",
         "guardrail_action",
         "guardrail_rule",
         "guardrail_reason",

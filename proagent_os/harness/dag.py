@@ -1,9 +1,14 @@
-"""DAG plan ordering and selective replan step reuse.
+"""DAG plan ordering, wave decomposition, and selective replan step reuse.
 
 Plan steps may carry optional ``id`` and ``depends_on`` metadata. Plans
 without those fields keep the original sequential order. Invalid DAGs
 (cycles, duplicate ids, unknown ``depends_on``) never raise: callers get
 the original order plus a fallback reason.
+
+``group_plan_waves`` splits a valid DAG into deterministic topological
+waves (Kahn levels). Flat plans and invalid DAGs stay sequential
+single-step waves so order-dependent implicit steps never run in
+parallel by accident.
 
 On an outer replan, unchanged succeeded steps can be reused so the
 harness does not re-invoke specialist LLMs or tools. Downstream
@@ -157,6 +162,24 @@ class PlanOrderResult:
         return bool(self.fallback_reason)
 
 
+@dataclass(frozen=True)
+class DagWaveResult:
+    """Topological waves of plan-step indices plus an optional fallback reason.
+
+    ``waves[k]`` holds the indices of steps that become ready together.
+    Indices refer to the plan as passed in. Sequential fallbacks emit one
+    index per wave so callers can keep the historical execution order.
+    """
+
+    waves: List[List[int]]
+    fallback_reason: Optional[str] = None
+    parallel: bool = False
+
+    @property
+    def used_fallback(self) -> bool:
+        return bool(self.fallback_reason)
+
+
 def _plan_steps(plan: Any) -> List[Dict[str, Any]]:
     if isinstance(plan, list):
         steps: List[Dict[str, Any]] = []
@@ -258,6 +281,93 @@ def apply_plan_order(plan: Any) -> Dict[str, Any]:
     else:
         normalized.pop("dag_order_fallback", None)
     return normalized
+
+
+def _sequential_waves(step_count: int, reason: Optional[str] = None) -> DagWaveResult:
+    return DagWaveResult(
+        waves=[[index] for index in range(step_count)],
+        fallback_reason=reason,
+        parallel=False,
+    )
+
+
+def _plan_has_depends_on(steps: Sequence[Mapping[str, Any]]) -> bool:
+    for step in steps:
+        deps = step_depends_on(step)
+        if deps:
+            return True
+    return False
+
+
+def group_plan_waves(plan: Any) -> DagWaveResult:
+    """Group plan steps into deterministic topological waves.
+
+    A valid DAG with at least one ``depends_on`` edge is split with Kahn's
+    algorithm, level by level:
+
+    * Wave 0: every step with no unsatisfied dependencies, sorted by the
+      original plan index.
+    * Wave k: every step whose ``depends_on`` ids all landed in waves
+      ``< k``, sorted by the original plan index.
+
+    Flat plans without ``depends_on``, and invalid DAGs (cycles, duplicate
+    ids, unknown or non-list ``depends_on``), fall back to sequential
+    single-step waves in the original plan order. That keeps implicit
+    order-dependent steps from running in parallel. This function never
+    raises.
+    """
+    steps = _plan_steps(plan)
+    if not steps:
+        return DagWaveResult(waves=[], fallback_reason=None, parallel=False)
+
+    ordered = order_plan_steps(plan)
+    if ordered.fallback_reason or not _plan_has_depends_on(steps):
+        return _sequential_waves(len(steps), ordered.fallback_reason)
+
+    id_to_index: Dict[str, int] = {}
+    deps_by_index: List[List[str]] = []
+    for index, step in enumerate(steps):
+        deps = step_depends_on(step)
+        if deps is None:
+            return _sequential_waves(len(steps), FALLBACK_INVALID_DEPENDS_ON)
+        deps_by_index.append(deps)
+        sid = step_id_of(step)
+        if sid:
+            if sid in id_to_index:
+                return _sequential_waves(len(steps), FALLBACK_DUPLICATE_IDS)
+            id_to_index[sid] = index
+
+    n = len(steps)
+    outgoing: List[List[int]] = [[] for _ in range(n)]
+    indegree = [0] * n
+    for index, deps in enumerate(deps_by_index):
+        for dep in deps:
+            parent = id_to_index.get(dep)
+            if parent is None:
+                return _sequential_waves(n, FALLBACK_UNKNOWN_DEPENDS_ON)
+            if parent == index:
+                return _sequential_waves(n, FALLBACK_CYCLE)
+            outgoing[parent].append(index)
+            indegree[index] += 1
+
+    remaining = set(range(n))
+    waves: List[List[int]] = []
+    placed: set[int] = set()
+    while remaining:
+        ready = sorted(index for index in remaining if indegree[index] == 0)
+        if not ready:
+            return _sequential_waves(n, FALLBACK_CYCLE)
+        waves.append(ready)
+        for index in ready:
+            remaining.remove(index)
+            placed.add(index)
+            for child in outgoing[index]:
+                indegree[child] -= 1
+
+    if len(placed) != n:
+        return _sequential_waves(n, FALLBACK_CYCLE)
+
+    return DagWaveResult(waves=waves, fallback_reason=None, parallel=True)
 
 
 def _result_at(results: Sequence[Any], index: int) -> Optional[Mapping[str, Any]]:
