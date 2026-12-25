@@ -25,6 +25,12 @@ from proagent_os.professional.tools.timeout import (
     timeout_error_message,
     timeout_observation,
 )
+from proagent_os.professional.tools.strict_schema import (
+    invalid_arguments_error,
+    invalid_arguments_result_payload,
+    prepare_tool_arguments,
+    to_strict_openai_tool,
+)
 from proagent_os.professional.tools.validation import validate_tool_call
 
 
@@ -98,11 +104,17 @@ class ToolRegistry:
         rate_limiter: Optional[SlidingWindowRateLimiter] = None,
         clock: Optional[Clock] = None,
         max_tracked_keys: Optional[int] = None,
+        llm_strict_tools: Optional[bool] = None,
+        tool_validate_args: Optional[bool] = None,
     ) -> None:
         self._tools: Dict[str, Tool] = {}
         # When True, invoke validates arguments against the tool's JSON schema
         # before run (OpenAI FunctionTool / Anthropic tool_use style).
         self.strict_schema = strict_schema
+        # None means read PROAGENT_LLM_STRICT_TOOLS / PROAGENT_TOOL_VALIDATE_ARGS
+        # on each export / invoke so tests can flip env without reconstructing.
+        self.llm_strict_tools = llm_strict_tools
+        self.tool_validate_args = tool_validate_args
         # None means read PROAGENT_TOOL_TIMEOUT_S / PROAGENT_TOOL_TIMEOUTS on
         # each invoke so tests can change env without reconstructing. An
         # explicit 0 disables the registry default.
@@ -178,15 +190,74 @@ class ToolRegistry:
     def list(self) -> List[Dict[str, Any]]:
         return [t.schema() for t in self._tools.values()]
 
-    def openai_tools(self, names: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    def _settings_flag(self, stored: Optional[bool], attr: str) -> bool:
+        if stored is not None:
+            return bool(stored)
+        from proagent_os.config import get_settings
+
+        return bool(getattr(get_settings(), attr))
+
+    def llm_strict_tools_enabled(self) -> bool:
+        return self._settings_flag(self.llm_strict_tools, "llm_strict_tools")
+
+    def tool_validate_args_enabled(self) -> bool:
+        # Strict tool export implies the pre-invocation check so optional
+        # ``null`` values from a constrained decoder never reach handlers.
+        return self._settings_flag(self.tool_validate_args, "tool_validate_args") or (
+            self.llm_strict_tools_enabled()
+        )
+
+    def _prepare_arguments(
+        self, tool: Tool, arguments: Any
+    ) -> tuple[Any, Optional[ToolResult]]:
+        """Strip optional nulls and run the opt-in argument check.
+
+        Returns ``(arguments, None)`` when the check is off or succeeds.
+        Failures are ``invalid_arguments`` results and must not execute.
+        """
+        if not self.tool_validate_args_enabled():
+            return arguments, None
+        raw = arguments if arguments is not None else {}
+        cleaned, err = prepare_tool_arguments(
+            tool.parameters if isinstance(tool.parameters, dict) else {},
+            raw,  # type: ignore[arg-type]
+            strict_mode=self.llm_strict_tools_enabled(),
+        )
+        if err:
+            return raw, ToolResult(
+                ok=False,
+                output=invalid_arguments_result_payload(tool.name, err),
+                error=invalid_arguments_error(err),
+            )
+        return cleaned, None
+
+    def openai_tools(
+        self,
+        names: Optional[Sequence[str]] = None,
+        *,
+        strict: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
         if names is None:
-            return [t.openai_tool() for t in self._tools.values()]
-        out: List[Dict[str, Any]] = []
-        for name in names:
-            tool = self._tools.get(name)
-            if tool:
-                out.append(tool.openai_tool())
-        return out
+            exported = [t.openai_tool() for t in self._tools.values()]
+        else:
+            exported = []
+            for name in names:
+                tool = self._tools.get(name)
+                if tool:
+                    exported.append(tool.openai_tool())
+        use_strict = self.llm_strict_tools_enabled() if strict is None else bool(strict)
+        if not use_strict:
+            return exported
+        return [to_strict_openai_tool(item) for item in exported]
+
+    def to_openai_tools(
+        self,
+        names: Optional[Sequence[str]] = None,
+        *,
+        strict: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Alias for ``openai_tools`` (OpenAI function-tool export)."""
+        return self.openai_tools(names, strict=strict)
 
     def validate(
         self,
@@ -199,10 +270,13 @@ class ToolRegistry:
         tool = self.get(name)
         if not tool:
             return ToolResult(ok=False, output=None, error=f"Unknown tool: {name}")
+        prepared, prep_error = self._prepare_arguments(tool, arguments)
+        if prep_error is not None:
+            return prep_error
         use_strict = self.strict_schema if strict is None else strict
         result, observation = validate_tool_call(
             name,
-            arguments,
+            prepared,
             tool.parameters,
             strict=use_strict,
         )
@@ -214,7 +288,15 @@ class ToolRegistry:
         tool = self.get(name)
         if not tool:
             return ToolResult(ok=False, output=None, error=f"Unknown tool: {name}")
-        check = self.validate(name, arguments if arguments is not None else {})
+        # Fail fast on malformed args before schema validation, approval-side
+        # effects, rate-limit quota, or the timeout budget.
+        prepared, prep_error = self._prepare_arguments(
+            tool, arguments if arguments is not None else {}
+        )
+        if prep_error is not None:
+            return prep_error
+        arguments = prepared if isinstance(prepared, dict) else (arguments or {})
+        check = self.validate(name, arguments)
         if not check.ok:
             # Do not execute: no shell-out, no HTTP, no URL follow from bad args.
             # Schema failures also do not consume rate-limit quota.

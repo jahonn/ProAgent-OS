@@ -66,7 +66,14 @@ node), applied here to one tool call. It is not a LangGraph runtime.
 Opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`,
 default empty) run after schema validation and before that timeout
 budget. A limited call returns `tool_rate_limited` and does not execute.
-Pydantic strict mode is still planned. See
+Opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`,
+default false) rewrite compatible function definitions so a constrained
+decoder emits matching JSON. Originally optional fields become required
+and nullable; `ToolRegistry.invoke` strips those nulls before the Python
+handler runs. Free-form MCP or custom maps fall back to non-strict for
+that tool only. `PROAGENT_TOOL_VALIDATE_ARGS` (default false; also on
+when strict tools are enabled) fails malformed arguments with
+`invalid_arguments` before rate-limit, timeout, or `run`. See
 [TOOLS.md](TOOLS.md).
 
 ## Proactive HITL loop (separate from task runs)
@@ -308,12 +315,25 @@ flowchart LR
 Code: `proagent_os/harness/replan.py`, hooks in `orchestrator.py`. HITL pause
 still short-circuits the replan ring (human decides next).
 
-## Tool schema hardening (stub)
+## Tool schema hardening
 
 Arguments from the model are checked against each tool's `parameters` JSON schema
 before `Tool.run` (OpenAI FunctionTool / Anthropic tool_use). Failures become
 specialist observations with `schema_validation_failed`; the tool does not execute.
-Knob: `PROAGENT_TOOL_SCHEMA_STRICT` (default on). Details: [TOOLS.md](TOOLS.md).
+Knob: `PROAGENT_TOOL_SCHEMA_STRICT` (default on).
+
+OpenAI structured tool schemas are implemented as an opt-in. Default
+`PROAGENT_LLM_STRICT_TOOLS=false` leaves the historical function-tool wire
+format unchanged for mock and third-party OpenAI-compatible endpoints. When
+the flag is true, `ToolRegistry.openai_tools` runs compatible tools through
+`to_strict_openai_tool`: every object with `properties` sets
+`additionalProperties: false`, every property is listed in `required`, and
+originally optional properties accept `null`. Incompatible schemas (free-form
+objects, `additionalProperties: true`, `patternProperties`) stay non-strict
+for that tool only. Before `run`, optional `null` values are stripped so
+handlers keep their default arguments. The extra check
+(`PROAGENT_TOOL_VALIDATE_ARGS`, or automatically when strict tools are on)
+returns `invalid_arguments: ...` and does not execute. Details: [TOOLS.md](TOOLS.md).
 
 ## MCP client (opt-in)
 
@@ -357,7 +377,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, and dedicated `task.decide` RBAC on resume/reject | Full tool-call replay; approval that survives later calls; cross-process fence while the original continue is still alive |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing | Per-tenant token budgets; optional tiktoken |
-| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Pydantic models / OpenAI strict mode; per-tenant approval store |
+| Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool; per-tenant approval store |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant processes |
 | Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
@@ -370,7 +390,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
-- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
+- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
 - `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding

@@ -25,6 +25,45 @@ registry and builtins.
 | Knob | `PROAGENT_TOOL_SCHEMA_STRICT` (default `true`) |
 | Timeout | `ToolRegistry.invoke` wraps `tool.run` in `asyncio.wait_for` when the effective timeout is `> 0`. A timeout returns `{ok:false, output:{tool, error:tool_timeout, timeout_s}, error}` and does not crash the specialist loop. Outer `CancelledError` is re-raised. Custom `Tool.run` implementations should be non-blocking (`async` I/O or `asyncio.to_thread`) so the deadline can fire |
 | Rate limit | After schema validation and before the timeout budget, `invoke` may refuse a call with `{ok:false, output:{tool, error:tool_rate_limited, limit, window_s, retry_after_s}, error}`. Invalid arguments do not consume quota. Keys are `(tenant_id, tool_name)`. Default is unlimited |
+| Strict tools | Opt-in `PROAGENT_LLM_STRICT_TOOLS` (default `false`). Compatible tools export `strict: true` with a closed required/nullable schema. Incompatible free-form maps stay non-strict. Optional `null`s are stripped before `run`. Extra check: `PROAGENT_TOOL_VALIDATE_ARGS` (default `false`, also on when strict tools are enabled) |
+
+## OpenAI strict tool schemas (opt-in)
+
+OpenAI `strict: true` lets a constrained decoder emit arguments that match the
+schema. Default is off so mock CI and third-party OpenAI-compatible endpoints
+keep the historical wire format.
+
+When `PROAGENT_LLM_STRICT_TOOLS=true`, `ToolRegistry.openai_tools(..., strict=)`
+runs each exported function through `to_strict_openai_tool` in
+`strict_schema.py`:
+
+1. Every object schema with `properties` gets `additionalProperties: false`.
+2. Every property is listed in `required`.
+3. Originally optional properties accept `null` (`type: [T, "null"]`, or
+   `anyOf` with `{"type": "null"}`) so the model can omit them. `description`,
+   `enum`, `items`, and nested objects are preserved. A nullable enum also
+   lists `null`.
+
+`to_strict_parameters_schema` is pure and does not mutate the tool's stored
+`parameters`. Schemas that OpenAI strict mode cannot represent — `type:
+object` with no `properties` and `additionalProperties` not `false`,
+`additionalProperties: true`, dict-valued `additionalProperties`, or
+`patternProperties` — return incompatible. That tool is exported without
+`strict: true`. One free-form MCP map does not fail the rest of the request.
+
+`ToolRegistry.invoke` (and `validate`, used by the HITL pause path) then
+calls `prepare_tool_arguments` when `PROAGENT_TOOL_VALIDATE_ARGS` is true or
+when strict tools are enabled. Optional `null` values whose original schema
+did not allow null are stripped so handlers with default arguments do not
+receive `None`. The check requires a JSON object, originally required keys
+(non-null unless the schema is nullable), primitive types (`bool` is not
+`integer` or `number`), and `enum` membership. In strict mode, unknown keys
+are rejected. Failure is `ok=false`, `error="invalid_arguments: ..."`, and
+the handler does not run. Rate-limit quota is not consumed.
+
+Built-in `kb_search`, `file_read`, `http_fetch`, and `clock` normalize
+cleanly. `emit_recommendation` and `request_run_approval` keep a free-form
+`action` object and stay non-strict.
 
 ## Per-tool execution timeout
 
@@ -33,7 +72,7 @@ LangGraph 1.2 `TimeoutPolicy` is a per-node kill switch, and OpenAI Agents /
 Anthropic client loops likewise expect a tool result or a failure observation
 instead of an unbounded wait. ProAgent applies that idea at
 `ToolRegistry.invoke`. It is a per-invocation deadline, not a LangGraph
-runtime, not a per-tool rate limit, and not Pydantic strict mode.
+runtime, not a per-tool rate limit, and not OpenAI `strict: true` mode.
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
@@ -191,6 +230,8 @@ cannot be selected by rewriting `pending_action`.
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate before execute. Set `false` only for deliberate legacy / fixture looseness |
+| `PROAGENT_LLM_STRICT_TOOLS` | `false` | Opt-in OpenAI `strict: true` on compatible function tools. Default leaves mock and third-party wire format unchanged. See below |
+| `PROAGENT_TOOL_VALIDATE_ARGS` | `false` | Opt-in pre-invocation argument check and optional-null stripping. Also enabled when `PROAGENT_LLM_STRICT_TOOLS=true`. Failures return `invalid_arguments: ...` and do not execute |
 | `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `invoke` bound in seconds. `0` or `<= 0` disables. Positive values clamp to `300`. See above |
 | `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-name overrides. JSON object or `name=seconds`. Invalid entries skipped |
 | `PROAGENT_TOOL_RATE_LIMITS` | empty | Opt-in per-tool rate limits. JSON object or `pattern=max_calls/window_s`. Empty leaves invoke unlimited unless `Tool.rate_limit` is set. See above |
@@ -203,7 +244,7 @@ cannot be selected by rewriting `pending_action`.
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
 | Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`) | Per-tenant approval store |
-| OpenAI function wire format as today | OpenAI **strict** structured-outputs mode (`strict: true` on function tools) end-to-end |
+| Opt-in OpenAI **strict** structured-outputs mode (`PROAGENT_LLM_STRICT_TOOLS`) with schema normalize, incompatible-tool fallback, optional-null strip, and `PROAGENT_TOOL_VALIDATE_ARGS` | Generated Pydantic models per tool |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt | Approval that covers later calls in the same run; multi-process fencing beyond the SQLite unique fingerprint |
 | Builtins keep hand-written `parameters` dicts | Codegen from typed tool definitions |
@@ -277,6 +318,6 @@ Streamable HTTP follows MCP `2025-11-25` (and `2026-07-28` request headers). Eac
 
 ## Related
 
-- Code: `proagent_os/professional/tools/{base,validation,builtins,mcp_client,approval,timeout,rate_limit}.py`
+- Code: `proagent_os/professional/tools/{base,validation,strict_schema,builtins,mcp_client,approval,timeout,rate_limit}.py`
 - Architecture map: [ARCHITECTURE.md](ARCHITECTURE.md)
 - HITL pause/resume path: [ARCHITECTURE.md](ARCHITECTURE.md#task-run-hitl-pause--resume-mid-loop-continue)
