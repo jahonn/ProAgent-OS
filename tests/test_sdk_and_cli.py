@@ -181,9 +181,14 @@ def test_sync_auth_and_error_hierarchy(monkeypatch: pytest.MonkeyPatch) -> None:
             client.request("POST", "/api/v1/tasks", json={"input": 123})
         assert invalid.value.status_code == 422
 
+    monkeypatch.setenv("PROAGENT_RATE_LIMIT_ENABLED", "true")
     monkeypatch.setenv("PROAGENT_RATE_LIMIT_REQUESTS", "1")
+    monkeypatch.setenv("PROAGENT_RATE_LIMIT_WINDOW_SECONDS", "60")
     get_settings.cache_clear()
     reset_rate_limiter()
+    # Pin the fixed window so a minute-boundary rollover cannot turn the
+    # second tenant request into HTTP 200.
+    monkeypatch.setattr("proagent_os.ratelimit.time.time", lambda: 1_700_000_000.0)
     operator = _create_tenant("Rate Co")
     with _sync_sdk(operator["api_key"]) as client:
         client.usage.get()
