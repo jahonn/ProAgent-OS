@@ -1121,6 +1121,12 @@ Opt-in `PROAGENT_SUBAGENT_ENABLED=true` registers builtin tool `delegate_subagen
 
 `PROAGENT_SUBAGENT_MAX_DEPTH` (default 2, clamped `[1, 5]`) refuses a spawn when `parent.delegation_depth >= max_depth` with structured error `subagent_max_depth_exceeded`. `PROAGENT_SUBAGENT_MAX_CHILDREN_PER_TASK` (default 8, clamped `[1, 50]`) refuses with `subagent_max_children_exceeded`. Neither error crashes the parent run. The child inherits `tenant_id` and a `RunBudget` bounded by the parent's remaining tokens/cost; child usage rolls into the parent budget. Canceling the parent cooperatively cancels running children. HITL approval policies and guardrails apply to `delegate_subagent` and to the child's own tool calls. Audit events `subagent.delegated` / `subagent.completed` / `subagent.failed` / `subagent.rejected` record `parent_task_id`, `child_task_id`, `root_task_id`, and `delegation_depth`. `GET /api/v1/tasks/{id}/children` lists direct children (`task.read`). `GET /api/v1/tasks` accepts `parent_task_id` or `top_level_only=true`. Migration `0025_subagent_delegation` stores the parent/root/depth columns.
 
+## Per-tenant versioned prompt registry
+
+Migration `0026_prompt_registry` stores immutable prompt versions and a per-name deployment row. `proagent_os/harness/prompts.py` allocates `MAX(version)+1` under `BEGIN IMMEDIATE`, promotes or rolls back `active_version`, and can split traffic with a deterministic canary: `sha256("{tenant_id}:{name}:{seed}") mod 100 < canary_percent`. Task runs use `task_id` as the seed so one run keeps a stable channel. `{{var}}` substitution leaves literal JSON `{...}` braces unchanged.
+
+`POST/GET /api/v1/prompts` and the nested version, promote, rollback, canary, resolve, and delete routes are tenant-scoped. Reads require `prompt.read`; writes require `prompt.write`. Named scoped keys must carry the matching permission. When no tenant override is active, planner, specialist, replan judge, and synthesizer keep the built-in system prompts. A resolved registry version writes `prompt.resolved` on the task audit log and, when GenAI tracing is on, sets `proagent.prompt.name`, `proagent.prompt.version`, and `proagent.prompt.channel` on the active span.
+
 ## Related code
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
@@ -1130,6 +1136,8 @@ Opt-in `PROAGENT_SUBAGENT_ENABLED=true` registers builtin tool `delegate_subagen
 - `proagent_os/harness/background.py` — bounded-concurrency background runner for `POST /api/v1/tasks` with `background: true`
 - `proagent_os/proactive/scheduler.py` — monitor poller plus per-tenant cron / interval task schedules
 - `proagent_os/harness/subagent.py` — opt-in `delegate_subagent` tool, depth/fan-out guards, budget rollup
+- `proagent_os/harness/prompts.py` — per-tenant immutable prompt versions, promote/rollback, and canary resolve
+- `proagent_os/api/prompts.py` — tenant-scoped `/api/v1/prompts` registry routes
 - `proagent_os/llm/fallback.py` — opt-in fallback router, per-target circuit breaker, secret-safe snapshots
 - `proagent_os/llm/router.py` — opt-in role-based LLM routing (`planner` / `specialist` / `judge` / `synthesizer`)
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing

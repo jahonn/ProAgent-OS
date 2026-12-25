@@ -53,6 +53,11 @@ EVENT_SUBAGENT_DELEGATED = "subagent.delegated"
 EVENT_SUBAGENT_COMPLETED = "subagent.completed"
 EVENT_SUBAGENT_FAILED = "subagent.failed"
 EVENT_SUBAGENT_REJECTED = "subagent.rejected"
+EVENT_PROMPT_PROMOTED = "prompt.promoted"
+EVENT_PROMPT_ROLLED_BACK = "prompt.rolled_back"
+EVENT_PROMPT_CANARY_UPDATED = "prompt.canary_updated"
+EVENT_PROMPT_DELETED = "prompt.deleted"
+EVENT_PROMPT_RESOLVED = "prompt.resolved"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

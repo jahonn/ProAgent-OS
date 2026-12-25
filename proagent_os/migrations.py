@@ -796,6 +796,43 @@ def _migration_0025_subagent_delegation(conn: sqlite3.Connection) -> None:
     )
 
 
+_PROMPT_REGISTRY_SQL = """
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    template TEXT NOT NULL,
+    variables_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(tenant_id, name, version),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE TABLE IF NOT EXISTS prompt_deployments (
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    active_version INTEGER,
+    canary_version INTEGER,
+    canary_percent INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, name),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (canary_percent >= 0 AND canary_percent <= 100)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prompt_versions_tenant_name
+    ON prompt_versions(tenant_id, name, version);
+"""
+
+
+def _migration_0026_prompt_registry(conn: sqlite3.Connection) -> None:
+    """Per-tenant immutable prompt versions and active/canary deployments."""
+    _exec_script(conn, _PROMPT_REGISTRY_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -822,6 +859,7 @@ MIGRATIONS: List[Migration] = [
     Migration(23, "0023_tenant_api_keys", _migration_0023_tenant_api_keys),
     Migration(24, "0024_task_schedules", _migration_0024_task_schedules),
     Migration(25, "0025_subagent_delegation", _migration_0025_subagent_delegation),
+    Migration(26, "0026_prompt_registry", _migration_0026_prompt_registry),
 ]
 
 

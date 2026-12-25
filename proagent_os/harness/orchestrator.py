@@ -131,9 +131,15 @@ from proagent_os.harness.structured_output import (
     structured_instruction,
 )
 from proagent_os.harness.registry import AgentRegistry
+from proagent_os.harness.prompts import (
+    apply_harness_prompt,
+    prompt_resolution_metadata,
+    remembered_prompt_resolution,
+    restore_prompt_resolution,
+)
 from proagent_os.harness.replan import decide_replan, observations_summary
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
-from proagent_os.metering import bind_tenant, unbind_tenant
+from proagent_os.metering import bind_tenant, current_tenant_id, unbind_tenant
 from proagent_os.professional.brand.store import BrandStore
 from proagent_os.professional.skills.loader import SkillLoader
 from proagent_os.professional.tools.approval import tool_requires_approval_for_tenant
@@ -1285,6 +1291,8 @@ class Orchestrator:
                 judge=settings.replan_judge,
                 llm=self,
                 task=input_text,
+                tenant_id=tenant_id,
+                task_id=task_id,
             )
             if not decision.do_replan:
                 break
@@ -1459,6 +1467,9 @@ class Orchestrator:
         )
         if stored_messages:
             checkpoint["specialist_messages"] = stored_messages
+        stored_prompt = prompt_resolution_metadata(remembered_prompt_resolution("specialist"))
+        if stored_prompt:
+            checkpoint["prompt_resolution"] = stored_prompt
         checkpoint = checkpoint_with_approved_tools(checkpoint, approved_tools)
         self.db.update(
             "tasks",
@@ -1898,6 +1909,11 @@ class Orchestrator:
                 hitl_seed_tool_call_id=gated.get("seed_tool_call_id") or "",
                 hitl_seed_arguments=gated.get("seed_arguments"),
                 hitl_specialist_messages=specialist_messages_from_checkpoint(checkpoint),
+                hitl_prompt_resolution=(
+                    checkpoint.get("prompt_resolution")
+                    if isinstance(checkpoint.get("prompt_resolution"), dict)
+                    else None
+                ),
                 approved_tools=approved_tools,
                 prior_step_results=step_results,
             )
@@ -3299,6 +3315,12 @@ class Orchestrator:
             "You are the Planner agent. Create a short plan as JSON with keys "
             "`steps` (list of {agent, goal, tools}) and `summary`."
         )
+        system = apply_harness_prompt(
+            "planner",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
+        )
         system += (
             " Steps may include optional `id` (string) and `depends_on` "
             "(list of earlier step ids) so independent work can be ordered as a DAG."
@@ -3364,6 +3386,7 @@ class Orchestrator:
         hitl_seed_tool_call_id: str = "",
         hitl_seed_arguments: Optional[Dict[str, Any]] = None,
         hitl_specialist_messages: Optional[List[Any]] = None,
+        hitl_prompt_resolution: Optional[Dict[str, Any]] = None,
         approved_tools: Optional[List[str]] = None,
         follow_up_hint: str = "",
         prior_step_results: Optional[List[Dict[str, Any]]] = None,
@@ -3390,13 +3413,26 @@ class Orchestrator:
         if cache_on:
             skill_source = sorted(skill_source, key=lambda skill: str(getattr(skill, "id", "") or ""))
         skill_bits = "\n\n".join(s.prompt_snippet() for s in skill_source[:5])
-        system = (spec.system_prompt if spec else "") or f"You are the {agent_id} specialist."
-        system += (
-            "\nUse the provided tools via native function calling when helpful. "
-            "After tools return, continue until you can give a final textual answer "
-            "with no further tool calls."
-            f"\nAllowed tools: {tools_allowed}\n\n{brand_block}\n\nSkills:\n{skill_bits}"
-        )
+        restored = deserialize_specialist_messages(hitl_specialist_messages or [])
+        if restored:
+            # Resume continues the checkpointed window. Do not resolve a newer
+            # deployment or the audit/span would disagree with the prompt sent.
+            restore_prompt_resolution(hitl_prompt_resolution)
+            system = ""
+        else:
+            system = (spec.system_prompt if spec else "") or f"You are the {agent_id} specialist."
+            system = apply_harness_prompt(
+                "specialist",
+                system,
+                tenant_id=str(ctx.tenant_id or ""),
+                task_id=str(ctx.task_id or ""),
+            )
+            system += (
+                "\nUse the provided tools via native function calling when helpful. "
+                "After tools return, continue until you can give a final textual answer "
+                "with no further tool calls."
+                f"\nAllowed tools: {tools_allowed}\n\n{brand_block}\n\nSkills:\n{skill_bits}"
+            )
         user_blob = f"Overall task: {task}\nYour goal: {goal}"
         if follow_up_hint:
             user_blob += f"\nFollow-up hint: {follow_up_hint[:1000]}"
@@ -3407,7 +3443,6 @@ class Orchestrator:
             user_blob = (
                 f"Prior conversation (compacted):\n{prior_context}\n\n{user_blob}"
             )
-        restored = deserialize_specialist_messages(hitl_specialist_messages or [])
         if restored:
             messages = list(restored)
             seed_name = hitl_seed_tool_name or "request_run_approval"
@@ -4325,6 +4360,12 @@ class Orchestrator:
         system = (agg.system_prompt if agg else "") or (
             "You are the Aggregator. Synthesize specialist results into a clear final answer."
         )
+        system = apply_harness_prompt(
+            "synthesizer",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
+        )
         messages = [
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(
@@ -4362,6 +4403,12 @@ class Orchestrator:
         agg = self.agents.get("aggregator")
         system = (agg.system_prompt if agg else "") or (
             "You are the Aggregator. Synthesize specialist results into a clear final answer."
+        )
+        system = apply_harness_prompt(
+            "synthesizer",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
         )
         user = (
             f"Task: {task}\n\nSpecialist results:\n"

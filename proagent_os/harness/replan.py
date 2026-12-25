@@ -241,12 +241,21 @@ async def judge_sufficiency(
     task: str,
     plan: Optional[Mapping[str, Any]],
     step_results: Sequence[Mapping[str, Any]],
+    tenant_id: str = "",
+    task_id: str = "",
 ) -> SufficiencyVerdict:
     """One low-temperature chat call. Raises on transport or parse failure."""
+    from proagent_os.harness.prompts import apply_harness_prompt
     from proagent_os.llm.base import LLMMessage
 
+    system = apply_harness_prompt(
+        "replan_judge",
+        REPLAN_JUDGE_SYSTEM,
+        tenant_id=tenant_id,
+        task_id=task_id,
+    )
     messages = [
-        LLMMessage(role="system", content=REPLAN_JUDGE_SYSTEM),
+        LLMMessage(role="system", content=system),
         LLMMessage(
             role="user",
             content=sufficiency_user_payload(task, plan, step_results),
@@ -278,6 +287,8 @@ async def decide_replan(
     judge: str = "heuristic",
     llm: Any = None,
     task: str = "",
+    tenant_id: str = "",
+    task_id: str = "",
 ) -> ReplanDecision:
     """Heuristic by default; optional LLM sufficiency judge with safe fallback.
 
@@ -319,7 +330,12 @@ async def decide_replan(
         if llm is None:
             raise RuntimeError("no LLM client for sufficiency judge")
         verdict = await judge_sufficiency(
-            llm, task=task, plan=plan, step_results=step_results
+            llm,
+            task=task,
+            plan=plan,
+            step_results=step_results,
+            tenant_id=tenant_id,
+            task_id=task_id,
         )
     except Exception as exc:
         fallback = _fallback_reason(exc)
