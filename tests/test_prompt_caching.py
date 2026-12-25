@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from proagent_os.config import get_settings
-from proagent_os.db import get_db, new_id, utcnow
+from proagent_os.db import dumps, get_db, new_id, utcnow
 from proagent_os.harness.budget import RunBudget
 from proagent_os.harness.quotas import get_tenant_usage_summary, record_task_usage
 from proagent_os.harness.replay import build_replay_bundle
@@ -502,6 +502,95 @@ async def test_replay_export_includes_cache_usage(monkeypatch: pytest.MonkeyPatc
     assert bundle["summary"]["cached_input_tokens"] == usage["cached_input_tokens"]
     exported = build_replay_bundle(task_id, tenant_id=tid, redact=True)
     assert exported["summary"]["usage"]["cache_hit_rate"] == usage["cache_hit_rate"]
+
+
+def _insert_budget_snapshot_task(
+    tenant_id: str, task_id: str, budget: Dict[str, Any]
+) -> None:
+    now = utcnow()
+    get_db().insert(
+        "tasks",
+        {
+            "id": task_id,
+            "tenant_id": tenant_id,
+            "status": "completed",
+            "input": "replay usage ledger",
+            "plan_json": "[]",
+            "result": "done",
+            "trace_json": dumps(
+                [
+                    {
+                        "phase": "budget",
+                        "status": "budget_exceeded",
+                        "reason": "max_tokens",
+                        "boundary": "aggregate",
+                        "budget": budget,
+                    }
+                ]
+            ),
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+
+def test_replay_usage_prefers_ledger_over_budget_exhaustion_snapshot() -> None:
+    tid, _ = _tenant("Replay Ledger")
+    snapshot = {
+        "prompt_tokens": 80,
+        "completion_tokens": 20,
+        "used_tokens": 100,
+        "cached_input_tokens": 40,
+        "cache_write_tokens": 5,
+        "used_cost_usd": 0.01,
+        "cache_hit_rate": 0.5,
+    }
+
+    ledger_task = new_id("task")
+    _insert_budget_snapshot_task(tid, ledger_task, snapshot)
+    record_task_usage(
+        tid,
+        ledger_task,
+        prompt_tokens=80,
+        completion_tokens=20,
+        total_tokens=100,
+        cost_usd=0.01,
+        status="budget_exceeded",
+        cached_input_tokens=40,
+        cache_write_tokens=5,
+    )
+    record_task_usage(
+        tid,
+        ledger_task,
+        prompt_tokens=40,
+        completion_tokens=10,
+        total_tokens=50,
+        cost_usd=0.004,
+        status="completed",
+        cached_input_tokens=20,
+        cache_write_tokens=2,
+    )
+    usage = build_replay_bundle(ledger_task, tenant_id=tid, redact=True)["summary"]["usage"]
+    assert usage["prompt_tokens"] == 120
+    assert usage["completion_tokens"] == 30
+    assert usage["total_tokens"] == 150
+    assert usage["cached_input_tokens"] == 60
+    assert usage["cache_write_tokens"] == 7
+    assert usage["cost_usd"] == pytest.approx(0.014)
+    assert usage["cache_hit_rate"] == pytest.approx(cache_hit_rate(60, 120))
+
+    fallback_task = new_id("task")
+    _insert_budget_snapshot_task(tid, fallback_task, snapshot)
+    fallback = build_replay_bundle(fallback_task, tenant_id=tid, redact=True)["summary"][
+        "usage"
+    ]
+    assert fallback["prompt_tokens"] == 80
+    assert fallback["completion_tokens"] == 20
+    assert fallback["total_tokens"] == 100
+    assert fallback["cached_input_tokens"] == 40
+    assert fallback["cache_write_tokens"] == 5
+    assert fallback["cost_usd"] == pytest.approx(0.01)
+    assert fallback["cache_hit_rate"] == pytest.approx(cache_hit_rate(40, 80))
 
 
 @pytest.mark.asyncio

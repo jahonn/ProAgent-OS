@@ -156,14 +156,49 @@ def _replay_usage_summary(
 ) -> Dict[str, Any]:
     """Cache-aware usage totals for a replay bundle.
 
-    Prefers a budget snapshot when the run recorded one, otherwise sums the
-    tenant usage ledger for this task. Missing values stay 0 / 0.0.
+    Prefers the tenant usage ledger for this task when it has recorded
+    rows, otherwise falls back to a budget snapshot. Missing values stay
+    0 / 0.0.
     """
     from proagent_os.metering import cache_hit_rate
 
     prompt = completion = total = cached = write = 0
     cost = 0.0
-    if isinstance(budget_summary, dict):
+    ledger_row = None
+    try:
+        ledger_row = get_db().fetchone(
+            """
+            SELECT COUNT(*) AS row_count,
+                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                   COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM tenant_usage_ledger
+            WHERE tenant_id=? AND task_id=?
+            """,
+            (tenant_id, task_id),
+        )
+    except Exception:
+        ledger_row = None
+    used_ledger = False
+    if ledger_row is not None:
+        try:
+            used_ledger = int(ledger_row.get("row_count") or 0) > 0
+        except (TypeError, ValueError):
+            used_ledger = False
+    if used_ledger:
+        prompt = int(ledger_row.get("prompt_tokens") or 0)
+        completion = int(ledger_row.get("completion_tokens") or 0)
+        total = int(ledger_row.get("total_tokens") or 0)
+        cached = int(ledger_row.get("cached_input_tokens") or 0)
+        write = int(ledger_row.get("cache_write_tokens") or 0)
+        try:
+            cost = float(ledger_row.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            cost = 0.0
+    elif isinstance(budget_summary, dict):
         prompt = int(budget_summary.get("prompt_tokens") or 0)
         completion = int(budget_summary.get("completion_tokens") or 0)
         total = int(budget_summary.get("used_tokens") or budget_summary.get("total_tokens") or 0)
@@ -173,33 +208,6 @@ def _replay_usage_summary(
             cost = float(budget_summary.get("used_cost_usd") or budget_summary.get("cost_usd") or 0.0)
         except (TypeError, ValueError):
             cost = 0.0
-    if prompt == 0 and cached == 0 and write == 0:
-        try:
-            row = get_db().fetchone(
-                """
-                SELECT COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                       COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
-                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-                FROM tenant_usage_ledger
-                WHERE tenant_id=? AND task_id=?
-                """,
-                (tenant_id, task_id),
-            )
-        except Exception:
-            row = None
-        if row is not None:
-            prompt = int(row.get("prompt_tokens") or 0)
-            completion = int(row.get("completion_tokens") or 0)
-            total = int(row.get("total_tokens") or 0)
-            cached = int(row.get("cached_input_tokens") or 0)
-            write = int(row.get("cache_write_tokens") or 0)
-            try:
-                cost = float(row.get("cost_usd") or 0.0)
-            except (TypeError, ValueError):
-                cost = 0.0
     if total == 0:
         total = prompt + completion
     return {
