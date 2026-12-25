@@ -58,6 +58,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
         (21, "0021_usage_ledger_cache_tokens", "applied"),
+        (22, "0022_kb_fts5", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -106,6 +107,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "idx_agent_memories_expires",
         "idx_agent_memories_upsert_key",
         "cached_input_tokens",
+        "kb_chunks_fts",
     ):
         if required == "cached_input_tokens":
             ledger_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(tenant_usage_ledger)")}
@@ -263,6 +265,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
         (21, "0021_usage_ledger_cache_tokens", "applied"),
+        (22, "0022_kb_fts5", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -347,6 +350,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (19, "applied"),
         (20, "applied"),
         (21, "applied"),
+        (22, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -357,7 +361,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -473,6 +477,7 @@ def test_version_2_database_applies_later_migrations():
         (19, "0019_tenant_quotas", "applied"),
         (20, "0020_agent_memories", "applied"),
         (21, "0021_usage_ledger_cache_tokens", "applied"),
+        (22, "0022_kb_fts5", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -526,4 +531,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0019_tenant_quotas" in out
     assert "0020_agent_memories" in out
     assert "0021_usage_ledger_cache_tokens" in out
+    assert "0022_kb_fts5" in out
     assert str(get_db().path) in out

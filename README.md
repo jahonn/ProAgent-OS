@@ -289,6 +289,8 @@ docker compose up --build
 | `PROAGENT_EXECUTOR_WEBHOOK_TIMEOUT_S` | `5` | Webhook timeout in seconds |
 | `PROAGENT_EXECUTOR_WEBHOOK_TOKEN` | empty | Optional Bearer token for the webhook |
 | `PROAGENT_KB_RETRIEVAL` | `bm25` | `bm25`, `hybrid`, or `vector` |
+| `PROAGENT_KB_RETRIEVAL_MODE` | unset | Optional FTS5/RRF stack: `hybrid` (default when set), `bm25`, or `vector`. Unset keeps `PROAGENT_KB_RETRIEVAL` |
+| `PROAGENT_KB_RRF_K` | `60` | Reciprocal Rank Fusion constant `k` in `sum(1 / (k + rank))` |
 | `PROAGENT_KB_EMBED_BACKEND` | `stub` | `stub` (offline hash-bag) or `openai` (`POST /v1/embeddings`) |
 | `PROAGENT_KB_EMBED_DIMS` | `64` | Vector width, 1–4096. Sent as `dimensions` for `openai` |
 | `PROAGENT_KB_EMBED_MODEL` | `text-embedding-3-small` | Model id for `openai`. Ignored by `stub` |
@@ -354,10 +356,12 @@ Usage events are rows in `usage_events` (migration `0003_usage_events`): `tenant
 
 Search defaults to offline BM25. That path does not write embeddings and does not call an embeddings API. CI runs this path with `PROAGENT_LLM_PROVIDER=mock` and `PROAGENT_KB_EMBED_BACKEND=stub`. See [Knowledge base embeddings](docs/KB_EMBEDDINGS.md) for OpenAI-compatible setup, the optional sqlite-vec index, and reindexing.
 
+Set `PROAGENT_KB_RETRIEVAL_MODE` to use the SQLite FTS5 BM25 index and Reciprocal Rank Fusion. `hybrid` (the default for that variable) ranks with FTS5 BM25 and the existing vector retriever, then fuses the two lists with `score = sum(1 / (k + rank_i))` (`PROAGENT_KB_RRF_K`, default 60). `POST /api/v1/kb/search` and `kb.search(...)` accept optional `mode` and `filters` (`source`, `tags`, or document metadata keys). Hits keep the historical fields and add `doc_id`, `snippet`, and `retrieval_methods`. User queries are quoted before FTS5 `MATCH`, so punctuation and operators cannot raise a SQLite syntax error. If FTS5 is unavailable, search falls back to in-process BM25.
+
 | Mode | Behavior |
 |------|----------|
-| `bm25` | Lexical BM25 only. Does not call the embeddings backend. |
-| `hybrid` | `α * norm(cosine) + (1 - α) * norm(BM25)`. Each signal is divided by its max over the candidate set (non-positive values contribute 0). |
+| `bm25` | Lexical BM25 only. Does not call the embeddings backend. With `PROAGENT_KB_RETRIEVAL_MODE=bm25`, ranking uses the FTS5 index. |
+| `hybrid` | Historical path: `α * norm(cosine) + (1 - α) * norm(BM25)`. With `PROAGENT_KB_RETRIEVAL_MODE=hybrid`, FTS5 BM25 and vector ranks are fused with Reciprocal Rank Fusion. |
 | `vector` | Cosine similarity on stored embeddings. |
 
 `stub` (the default) is a pure-Python hash-bag, not a semantic model. `openai` POSTs to `{base}/embeddings` on an OpenAI-compatible `/v1` root. The base URL and API key come from `PROAGENT_KB_EMBED_BASE_URL` and `PROAGENT_KB_EMBED_API_KEY` when those are set, and otherwise from `PROAGENT_LLM_BASE_URL` and `PROAGENT_LLM_API_KEY`. The JSON body sends `model` (`PROAGENT_KB_EMBED_MODEL`) and `dimensions` (`PROAGENT_KB_EMBED_DIMS`). `text-embedding-3-*` accepts `dimensions`; set the width to a size that model allows (1536 is the native width of `text-embedding-3-small`). The call times out after 90 seconds. The error text for a failed call does not include the API key.

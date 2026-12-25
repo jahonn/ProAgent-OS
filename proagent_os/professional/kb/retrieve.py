@@ -146,6 +146,92 @@ def rank_chunks(query: str, chunks: Sequence[Dict], top_k: int = 5) -> List[Tupl
     return [(c, s) for c, s in ranked[:top_k] if s > 0]
 
 
+def bm25_scores_lexical(
+    query: str,
+    documents: Sequence[str],
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> List[float]:
+    """BM25 using English tokens plus CJK unigrams and bigrams.
+
+    Used when SQLite FTS5 is unavailable. The historical :func:`bm25_scores`
+    path stays ASCII-token based so existing default ranking is unchanged.
+    """
+    from proagent_os.professional.kb.fts import lexical_tokens
+
+    q_tokens = lexical_tokens(query)
+    if not q_tokens or not documents:
+        return [0.0] * len(documents)
+
+    docs_tokens = [lexical_tokens(d) for d in documents]
+    N = len(docs_tokens)
+    avgdl = sum(len(d) for d in docs_tokens) / max(N, 1)
+
+    df: Dict[str, int] = Counter()
+    for toks in docs_tokens:
+        for term in set(toks):
+            df[term] += 1
+
+    scores: List[float] = []
+    for toks in docs_tokens:
+        tf = Counter(toks)
+        dl = len(toks) or 1
+        score = 0.0
+        for term in q_tokens:
+            if term not in tf:
+                continue
+            n_qi = df.get(term, 0)
+            idf = math.log(1 + (N - n_qi + 0.5) / (n_qi + 0.5))
+            freq = tf[term]
+            denom = freq + k1 * (1 - b + b * dl / avgdl)
+            score += idf * (freq * (k1 + 1)) / denom
+        scores.append(score)
+    return scores
+
+
+def rank_chunks_lexical(
+    query: str, chunks: Sequence[Dict], top_k: int = 5
+) -> List[Tuple[Dict, float]]:
+    docs = [c.get("content", "") for c in chunks]
+    scores = bm25_scores_lexical(query, docs)
+    ranked = sorted(zip(chunks, scores), key=lambda x: x[1], reverse=True)
+    return [(c, s) for c, s in ranked[:top_k] if s > 0]
+
+
+def rrf_fuse(
+    rankings: Sequence[Tuple[str, Sequence[str]]],
+    *,
+    k: int = 60,
+) -> List[Tuple[str, float, List[str]]]:
+    """Reciprocal Rank Fusion.
+
+    ``rankings`` is ``(method, chunk_ids_best_first)``. Rank is 1-based.
+    ``score = sum(1 / (k + rank_i))`` over every retriever that returned
+    the chunk. Ties keep the first-seen chunk id order stable by sorting
+    on score then id.
+    """
+    width = max(1, int(k))
+    scores: Dict[str, float] = {}
+    methods: Dict[str, List[str]] = {}
+    for method, chunk_ids in rankings:
+        seen = set()
+        rank = 0
+        for chunk_id in chunk_ids:
+            if not chunk_id or chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+            rank += 1
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (width + rank)
+            methods.setdefault(chunk_id, []).append(method)
+    fused = [
+        (chunk_id, score, methods.get(chunk_id, []))
+        for chunk_id, score in scores.items()
+    ]
+    fused.sort(key=lambda item: (-item[1], item[0]))
+    return fused
+
+
 def rank_chunks_with_similarities(
     query: str,
     chunks: Sequence[Dict],

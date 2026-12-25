@@ -674,6 +674,28 @@ def _migration_0021_usage_ledger_cache_tokens(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_0022_kb_fts5(conn: sqlite3.Connection) -> None:
+    """Tenant-aware FTS5 index over KB chunks, plus document metadata.
+
+    Additive ALTERs skip columns that already exist. FTS5 table creation is
+    skipped when this SQLite build has no FTS5; search then falls back to
+    in-process BM25. Existing chunks are backfilled into the index.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(kb_documents)")}
+    if "metadata_json" not in cols:
+        conn.execute(
+            "ALTER TABLE kb_documents ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    if "tags_json" not in cols:
+        conn.execute(
+            "ALTER TABLE kb_documents ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    from proagent_os.professional.kb.fts import backfill_chunks, ensure_fts_schema
+
+    if ensure_fts_schema(conn):
+        backfill_chunks(conn)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -696,6 +718,7 @@ MIGRATIONS: List[Migration] = [
     Migration(19, "0019_tenant_quotas", _migration_0019_tenant_quotas),
     Migration(20, "0020_agent_memories", _migration_0020_agent_memories),
     Migration(21, "0021_usage_ledger_cache_tokens", _migration_0021_usage_ledger_cache_tokens),
+    Migration(22, "0022_kb_fts5", _migration_0022_kb_fts5),
 ]
 
 

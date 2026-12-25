@@ -145,11 +145,15 @@ class KbIngestText(BaseModel):
     title: str
     content: str
     source: str = "manual"
+    metadata: Optional[Dict[str, Any]] = None
+    tags: Optional[List[str]] = None
 
 
 class KbSearchQuery(BaseModel):
     query: str
     top_k: int = 5
+    mode: Optional[Literal["hybrid", "bm25", "vector"]] = None
+    filters: Optional[Dict[str, Any]] = None
 
 
 class MemoryCreate(BaseModel):

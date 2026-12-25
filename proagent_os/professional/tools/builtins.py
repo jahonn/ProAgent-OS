@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -82,14 +83,43 @@ class FileReadTool(Tool):
         return ToolResult(ok=True, output={"path": str(path), "content": resolved.read_text(encoding="utf-8")[:20000]})
 
 
+def _parse_kb_filters(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
 class KbSearchTool(Tool):
     name = "kb_search"
-    description = "Search the tenant knowledge base (BM25 by default; honors PROAGENT_KB_RETRIEVAL)."
+    description = (
+        "Search the tenant knowledge base (BM25 by default; honors "
+        "PROAGENT_KB_RETRIEVAL and PROAGENT_KB_RETRIEVAL_MODE)."
+    )
     parameters = {
         "type": "object",
         "properties": {
             "query": {"type": "string"},
             "top_k": {"type": "integer", "default": 5},
+            "mode": {
+                "type": "string",
+                "enum": ["hybrid", "bm25", "vector"],
+                "description": "Optional retrieval mode override: hybrid, bm25, or vector.",
+            },
+            "filters": {
+                "type": "string",
+                "description": (
+                    "Optional JSON object of metadata filters, for example "
+                    '{"source":"manual","tags":["ops"]}.'
+                ),
+            },
         },
         "required": ["query"],
     }
@@ -97,12 +127,31 @@ class KbSearchTool(Tool):
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         query = arguments.get("query", "")
         top_k = int(arguments.get("top_k", 5))
-        hits = await asyncio.to_thread(self._search, ctx.tenant_id, query, top_k)
+        mode = arguments.get("mode")
+        filters = _parse_kb_filters(arguments.get("filters"))
+        hits = await asyncio.to_thread(
+            self._search, ctx.tenant_id, query, top_k, mode, filters
+        )
         return ToolResult(ok=True, output={"query": query, "hits": hits})
 
-    def _search(self, tenant_id: str, query: str, top_k: int) -> Any:
+    def _search(
+        self,
+        tenant_id: str,
+        query: str,
+        top_k: int,
+        mode: Any = None,
+        filters: Any = None,
+    ) -> Any:
         kb = KnowledgeBase()
-        return kb.search(tenant_id, query, top_k=top_k)
+        mode_value = str(mode).strip() if mode else None
+        filter_value = filters if isinstance(filters, dict) else None
+        return kb.search(
+            tenant_id,
+            query,
+            top_k=top_k,
+            mode=mode_value,
+            filters=filter_value,
+        )
 
 
 class MemorySearchTool(Tool):

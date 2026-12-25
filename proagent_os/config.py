@@ -286,6 +286,11 @@ class Settings(BaseSettings):
     # blob: float32 rows in kb_chunk_embeddings, cosine in Python.
     # sqlite_vec: optional vec0 index (the vec extra). BM25 does not read this.
     kb_vector_store: Literal["blob", "sqlite_vec"] = "blob"
+    # FTS5 BM25 + Reciprocal Rank Fusion stack. Default hybrid when this
+    # variable selects the new path. Leave unset to keep PROAGENT_KB_RETRIEVAL
+    # (bm25 by default) so existing installs keep historical ranking.
+    kb_retrieval_mode: Literal["hybrid", "bm25", "vector"] = "hybrid"
+    kb_rrf_k: int = Field(default=60, ge=1, le=1000)
 
     # In-process fixed window per tenant (admin and anonymous are separate buckets).
     # Not shared across processes and not a Redis quota. Restart clears the counters.
@@ -316,6 +321,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "kb_retrieval",
+        "kb_retrieval_mode",
         "kb_embed_backend",
         "kb_vector_store",
         "executor_mode",

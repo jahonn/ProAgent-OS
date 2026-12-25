@@ -167,7 +167,7 @@ def test_migration_0016_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 21
+    assert versions[-1] == 22
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=16")["name"]
         == "0016_tenant_webhooks"
