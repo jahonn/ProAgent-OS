@@ -19,6 +19,8 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Mapping, Optional
 
 from proagent_os.config import get_settings
+from proagent_os.observability.probes import set_draining
+from proagent_os.observability.prometheus import reset_metrics
 from proagent_os.observability.otel import (
     chat_span,
     current_traceparent,
@@ -63,7 +65,9 @@ __all__ = [
     "invoke_agent_span",
     "parse_traceparent",
     "record_chat_usage",
+    "reset_metrics",
     "reset_observability",
+    "set_draining",
     "shutdown_observability",
     "span",
     "trace_http_request",

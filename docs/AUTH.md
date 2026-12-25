@@ -92,6 +92,9 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `PUT /api/v1/cache/policy`, `DELETE /api/v1/cache/entries`, `DELETE /api/v1/cache/entries/{id}` | `cache.write` | 403 |
 | `GET /api/v1/tools/http`, `GET /api/v1/tools/http/{tool_id}` | `http_tools.read` | allowed; HTTP 404 when `PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED=false` |
 | `POST /api/v1/tools/http`, `PATCH` / `DELETE /api/v1/tools/http/{tool_id}`, `POST /api/v1/tools/http/import-openapi` | `http_tools.write` | 403; HTTP 404 when the feature flag is false |
+| `GET /metrics` | none (optional `PROAGENT_PROMETHEUS_METRICS_TOKEN`) | HTTP 404 when `PROAGENT_PROMETHEUS_METRICS_ENABLED=false`; HTTP 401 when a token is set and the bearer is missing or wrong |
+| `GET /healthz`, `GET /readyz` | none (public probes) | HTTP 503 while draining or, for `/readyz`, when SQLite or migrations fail |
+| `POST /api/v1/admin/ops/db/backup`, `POST /api/v1/admin/ops/db/checkpoint`, `GET /api/v1/admin/ops/db/backups` | `ops.write` (admin) | HTTP 404 when `PROAGENT_ADMIN_OPS_ENABLED=false`; tenant keys receive 403 |
 
 Recommendation approve, reject, and execute share `recommendation.decide`. Task-run resume and reject require `task.decide`, which is separate from `task.write` / `task.run`. A `tenant_runner` key can create a task and receives 403 on resume and reject. A `tenant_approver` key can inspect and decide without `admin`. `tenant_operator` still has both, so a default tenant key is unchanged. An admin key on recommendation decide routes and on task resume/reject is still HTTP 400 `Use a tenant API key`. The admin role includes `task.decide` in the matrix; those HITL routes still refuse the admin key. Resume and reject log `task_decide` with tenant id, actor, role, auth method, and resume `approval_scope` (`once`, `run`, or `session`). `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants` also require `task.decide`. Usage for another tenant is still HTTP 403.
 

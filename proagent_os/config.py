@@ -376,6 +376,21 @@ class Settings(BaseSettings):
     # Bounded semantic candidate scan per (tenant, namespace, scope).
     response_cache_semantic_candidates: int = 200
 
+    # Opt-in Prometheus /metrics exposition. Default false: GET /metrics
+    # returns HTTP 404 and the in-process registry stays idle.
+    prometheus_metrics_enabled: bool = False
+    # Optional static bearer token for GET /metrics. Empty leaves the
+    # scrape endpoint open (when metrics are enabled). When set, requests
+    # must send Authorization: Bearer <token>. Compared with
+    # hmac.compare_digest. The value is never logged.
+    prometheus_metrics_token: str = ""
+    # Opt-in SQLite hot backup and WAL checkpoint admin routes. Default
+    # false: /api/v1/admin/ops/* returns HTTP 404.
+    admin_ops_enabled: bool = False
+    # Directory for hot backups. Empty uses <db_dir>/backups. Resolved
+    # paths must stay inside this directory.
+    backup_dir: str = ""
+
     @field_validator(
         "kb_retrieval",
         "kb_retrieval_mode",
@@ -970,6 +985,8 @@ class Settings(BaseSettings):
         "custom_http_tools_enabled",
         "custom_http_tools_allow_private_nets",
         "custom_http_tools_allow_http",
+        "prometheus_metrics_enabled",
+        "admin_ops_enabled",
         mode="before",
     )
     @classmethod
@@ -1017,6 +1034,15 @@ class Settings(BaseSettings):
     @field_validator("a2a_public_url", mode="before")
     @classmethod
     def _strip_a2a_public_url(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return str(value).strip()
+
+    @field_validator("prometheus_metrics_token", "backup_dir", mode="before")
+    @classmethod
+    def _strip_ops_strings(cls, value: object) -> object:
         if value is None:
             return ""
         if isinstance(value, str):

@@ -375,6 +375,16 @@ class ToolRegistry:
         return ToolResult(ok=False, output=observation, error=result.error_message())
 
     async def invoke(self, name: str, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+        result = await self._invoke_impl(name, arguments, ctx)
+        try:
+            from proagent_os.observability.prometheus import record_tool_call
+
+            record_tool_call("ok" if result.ok else "error")
+        except Exception:
+            pass
+        return result
+
+    async def _invoke_impl(self, name: str, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         tool = self.get(name)
         if not tool:
             return ToolResult(ok=False, output=None, error=f"Unknown tool: {name}")

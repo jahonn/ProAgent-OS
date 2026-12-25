@@ -69,6 +69,7 @@ class Permission(str, Enum):
     CACHE_WRITE = "cache.write"
     HTTP_TOOLS_READ = "http_tools.read"
     HTTP_TOOLS_WRITE = "http_tools.write"
+    OPS_WRITE = "ops.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -93,6 +94,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.EVAL_READ,
             Permission.CACHE_READ,
             Permission.HTTP_TOOLS_READ,
+            Permission.OPS_WRITE,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(

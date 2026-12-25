@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -14,6 +14,12 @@ from proagent_os.api import api_router
 from proagent_os.config import get_settings
 from proagent_os.db import get_db
 from proagent_os.observability import shutdown_observability, trace_http_request
+from proagent_os.observability.probes import (
+    liveness_payload,
+    readiness_payload,
+    set_draining,
+)
+from proagent_os.observability.prometheus import metrics_response, record_http_metrics
 from proagent_os.oidc import require_auth_config
 from proagent_os.ratelimit import enforce_rate_limit
 from proagent_os.services import get_services
@@ -24,6 +30,7 @@ templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    set_draining(False)
     get_db()
     get_services()
     settings = get_settings()
@@ -32,6 +39,7 @@ async def lifespan(_app: FastAPI):
 
         start_task_schedule_loop(poll_seconds=settings.scheduler_poll_seconds)
     yield
+    set_draining(True)
     try:
         from proagent_os.proactive.scheduler import stop_task_schedule_loop
 
@@ -121,6 +129,9 @@ def create_app() -> FastAPI:
     # and does not import opentelemetry.
     app.middleware("http")(enforce_rate_limit)
     app.middleware("http")(trace_http_request)
+    # Last added runs first. Metrics wrap tracing and rate limits so 429s
+    # are counted. Disabled, this is a cheap settings check and a no-op.
+    app.middleware("http")(record_http_metrics)
 
     static_dir = WEB_DIR / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +160,20 @@ def create_app() -> FastAPI:
         if cache_status is not None:
             body["prompt_cache"] = cache_status
         return body
+
+    @app.get("/healthz")
+    def healthz() -> JSONResponse:
+        status_code, body = liveness_payload()
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/readyz")
+    def readyz() -> JSONResponse:
+        status_code, body = readiness_payload()
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/metrics")
+    def prometheus_metrics(request: Request) -> Response:
+        return metrics_response(request)
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request) -> HTMLResponse:

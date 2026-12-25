@@ -903,6 +903,12 @@ class Orchestrator:
             cached_input_tokens=cached,
             cache_write_tokens=write,
         )
+        try:
+            from proagent_os.observability.prometheus import record_task_outcome
+
+            record_task_outcome(status)
+        except Exception:
+            pass
 
     def _note_budget_exceeded(
         self,
@@ -2869,6 +2875,12 @@ class Orchestrator:
                 batch_size=1,
             )
             if pre.action == GuardrailAction.DENY:
+                try:
+                    from proagent_os.observability.prometheus import record_tool_call
+
+                    record_tool_call("blocked")
+                except Exception:
+                    pass
                 otel_tool.set_attribute("proagent.guardrail_action", "deny")
                 blocked = blocked_observation(
                     error="blocked_by_guardrail",
@@ -4086,6 +4098,12 @@ class Orchestrator:
                         batch_size=batch_size,
                     )
                     if pre_decision.action == GuardrailAction.DENY:
+                        try:
+                            from proagent_os.observability.prometheus import record_tool_call
+
+                            record_tool_call("blocked")
+                        except Exception:
+                            pass
                         otel_tool.set_attribute("proagent.guardrail_action", "deny")
                         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
                         payload = self._dlp_tool_payload(
@@ -4276,6 +4294,12 @@ class Orchestrator:
                             },
                             task_id=task_id,
                         )
+                    try:
+                        from proagent_os.observability.prometheus import record_tool_call
+
+                        record_tool_call("awaiting_approval")
+                    except Exception:
+                        pass
                     raise RunPaused(
                         reason=reason,
                         pending_action=pending,
