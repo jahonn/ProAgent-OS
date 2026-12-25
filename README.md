@@ -23,7 +23,7 @@ Product name: **ProAgent OS** (`proagent-os`). Original design and code. It is a
 
 > Status: **early open source**, package `0.1.1`. `main` includes the production harness capabilities below. Remaining gaps (SQLite single-writer, OIDC sketch, no payment provider) are listed under [Roadmap](#roadmap). Read [issue #2](https://github.com/jahonn/ProAgent-OS/issues/2) before a multi-node SaaS deploy.
 
-**Scan:** [Who it is for](#who-it-is-for) · [Production capabilities](#production-harness-capabilities) · [Quick start](#quick-start-mock-llm) · [Recipes](#copy-pasteable-production-snippets) · [Positioning](#positioning) · [Architecture](#architecture) · [Retrieval](#retrieval-modes) · [Roadmap](#roadmap)
+**Scan:** [Who it is for](#who-it-is-for) · [Production capabilities](#production-harness-capabilities) · [Quick start](#quick-start-mock-llm) · [Python SDK and CLI](#python-sdk-and-cli) · [Recipes](#copy-pasteable-production-snippets) · [Positioning](#positioning) · [Architecture](#architecture) · [Retrieval](#retrieval-modes) · [Roadmap](#roadmap)
 
 ## Who it is for
 
@@ -95,6 +95,48 @@ curl -s -X POST http://localhost:8080/api/v1/tenants \
 ```
 
 Use the returned `api_key` as `Authorization: Bearer …` for tenant APIs.
+
+## Python SDK and CLI
+
+The package ships a typed client and a `proagent` CLI. Both use the existing `httpx` dependency and send `Authorization: Bearer <api_key>`. Defaults: `PROAGENT_BASE_URL` or `http://127.0.0.1:8000`, `PROAGENT_API_KEY`, timeout `30` seconds.
+
+```python
+from proagent_os import ProAgentClient
+
+with ProAgentClient(api_key="TENANT_KEY") as client:
+    print(client.health())
+    task = client.tasks.create("Summarize conversion risks from the private KB")
+    print(task.get("task_id") or task.get("id"), task.get("status"))
+    for event in client.tasks.stream("Summarize conversion risks from the private KB"):
+        print(event.event, event.data)
+```
+
+```python
+from proagent_os import AsyncProAgentClient
+
+async with AsyncProAgentClient(api_key="TENANT_KEY") as client:
+    suites = await client.evals.list_suites()
+```
+
+```bash
+export PROAGENT_BASE_URL=http://127.0.0.1:8080
+export PROAGENT_API_KEY=TENANT_KEY
+
+proagent health
+proagent tasks run "Summarize conversion" --json
+proagent evals run "$SUITE_ID" --baseline-run-id "$BASELINE_RUN_ID" --fail-on-regression
+```
+
+CI regression gate: create a suite, record a baseline run, then fail the job when the gate misses.
+
+```bash
+# After `proagent evals suites create` and adding cases:
+BASELINE=$(proagent --json evals run "$SUITE_ID" | python -c "import json,sys; print(json.load(sys.stdin)['id'])")
+proagent evals run "$SUITE_ID" --baseline-run-id "$BASELINE" --fail-on-regression
+# exit 0 when regression_gate_passed is true; exit 1 on regression or API error; exit 2 on missing config
+```
+
+`proagent evals compare "$RUN_ID" "$BASELINE_RUN_ID" --fail-on-regression` uses the same exit codes. Full operator notes: [docs/RECIPES.md](docs/RECIPES.md).
 
 ## Copy-pasteable Production Snippets
 

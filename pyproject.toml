@@ -43,6 +43,9 @@ Repository = "https://github.com/jahonn/ProAgent-OS"
 Issues = "https://github.com/jahonn/ProAgent-OS/issues"
 Changelog = "https://github.com/jahonn/ProAgent-OS/blob/main/CHANGELOG.md"
 
+[project.scripts]
+proagent = "proagent_os.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.3.0", "pytest-asyncio>=0.24.0"]
 # Optional sqlite-vec vec0 index. Imported only when
