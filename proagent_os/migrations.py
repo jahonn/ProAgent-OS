@@ -998,6 +998,70 @@ def _migration_0029_eval_suites(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _EVAL_SUITES_SQL)
 
 
+# Per-tenant opt-in exact and semantic response / tool-result cache.
+# ``enabled`` defaults to 0 so existing tenants keep historical harness I/O.
+# Empty ``cacheable_tools_json`` means every read-only, non-HITL tool except
+# the built-in denylist. Stats are per tenant and namespace (``llm`` / ``tool``).
+_RESPONSE_CACHE_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_cache_policies (
+    tenant_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    llm_cache_enabled INTEGER NOT NULL DEFAULT 1,
+    tool_cache_enabled INTEGER NOT NULL DEFAULT 1,
+    semantic_enabled INTEGER NOT NULL DEFAULT 0,
+    similarity_threshold REAL NOT NULL DEFAULT 0.92,
+    default_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
+    max_entries INTEGER NOT NULL DEFAULT 1000,
+    cacheable_tools_json TEXT NOT NULL DEFAULT '[]',
+    excluded_tools_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+
+CREATE TABLE IF NOT EXISTS response_cache_entries (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    exact_key TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    query_text TEXT NOT NULL DEFAULT '',
+    token_weights_json TEXT NOT NULL DEFAULT '{}',
+    payload_json TEXT NOT NULL,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_hit_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (namespace IN ('llm', 'tool'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_response_cache_entries_exact
+    ON response_cache_entries(tenant_id, namespace, exact_key);
+CREATE INDEX IF NOT EXISTS idx_response_cache_entries_scope
+    ON response_cache_entries(tenant_id, namespace, scope_key, expires_at);
+
+CREATE TABLE IF NOT EXISTS response_cache_stats (
+    tenant_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    misses INTEGER NOT NULL DEFAULT 0,
+    semantic_hits INTEGER NOT NULL DEFAULT 0,
+    evictions INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_saved_usd REAL NOT NULL DEFAULT 0.0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, namespace),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    CHECK (namespace IN ('llm', 'tool'))
+);
+"""
+
+
+def _migration_0030_response_cache(conn: sqlite3.Connection) -> None:
+    """Per-tenant exact and semantic LLM / tool-result cache."""
+    _exec_script(conn, _RESPONSE_CACHE_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -1028,6 +1092,7 @@ MIGRATIONS: List[Migration] = [
     Migration(27, "0027_dlp_policies", _migration_0027_dlp_policies),
     Migration(28, "0028_task_feedback", _migration_0028_task_feedback),
     Migration(29, "0029_eval_suites", _migration_0029_eval_suites),
+    Migration(30, "0030_response_cache", _migration_0030_response_cache),
 ]
 
 

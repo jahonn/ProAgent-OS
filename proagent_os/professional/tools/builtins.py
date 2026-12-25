@@ -21,6 +21,7 @@ from proagent_os.professional.tools.base import (
 class HttpFetchTool(Tool):
     name = "http_fetch"
     description = "Fetch a public HTTP(S) URL and return truncated text content."
+    read_only = True
     parameters = {
         "type": "object",
         "properties": {
@@ -52,6 +53,7 @@ class HttpFetchTool(Tool):
 class FileReadTool(Tool):
     name = "file_read"
     description = "Read a local text/markdown file under fixtures/ or data/ (sandboxed)."
+    read_only = True
     parameters = {
         "type": "object",
         "properties": {
@@ -103,6 +105,7 @@ class KbSearchTool(Tool):
         "Search the tenant knowledge base (BM25 by default; honors "
         "PROAGENT_KB_RETRIEVAL and PROAGENT_KB_RETRIEVAL_MODE)."
     )
+    read_only = True
     parameters = {
         "type": "object",
         "properties": {
@@ -160,6 +163,7 @@ class MemorySearchTool(Tool):
         "Search this tenant's long-term memories (and the current session's "
         "memories when a session is bound). Read-only."
     )
+    read_only = True
     parameters = {
         "type": "object",
         "properties": {

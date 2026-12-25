@@ -68,6 +68,9 @@ EVENT_EVAL_CASES_IMPORTED = "eval.cases.imported"
 EVENT_EVAL_RUN_STARTED = "eval.run.started"
 EVENT_EVAL_RUN_COMPLETED = "eval.run.completed"
 EVENT_MCP_SERVER_RPC = "mcp_server.rpc"
+EVENT_CACHE_POLICY_UPDATED = "cache.policy.updated"
+EVENT_CACHE_INVALIDATED = "cache.invalidated"
+EVENT_CACHE_ENTRY_DELETED = "cache.entry.deleted"
 
 # Argument objects must never land in the audit table, even if a caller
 # accidentally includes them. Secret-like keys are handled by redact_secrets.

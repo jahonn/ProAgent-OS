@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from proagent_os.api import (
     a2a,
     agents,
+    cache,
     dashboard,
     dlp,
     evals,
@@ -32,6 +33,7 @@ api_router.include_router(feedback.task_router, prefix="/tasks", tags=["feedback
 api_router.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
 api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])
 api_router.include_router(dlp.router, prefix="/dlp", tags=["dlp"])
+api_router.include_router(cache.router, prefix="/cache", tags=["cache"])
 api_router.include_router(feedback.router, prefix="/feedback", tags=["feedback"])
 api_router.include_router(evals.router, prefix="/evals", tags=["evals"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])

@@ -82,6 +82,22 @@ class DlpPolicyUpdate(BaseModel):
     scopes: Optional[List[str]] = None
 
 
+class CachePolicyUpdate(BaseModel):
+    """PUT body for ``/api/v1/cache/policy``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Optional[bool] = None
+    llm_cache_enabled: Optional[bool] = None
+    tool_cache_enabled: Optional[bool] = None
+    semantic_enabled: Optional[bool] = None
+    similarity_threshold: Optional[float] = None
+    default_ttl_seconds: Optional[int] = None
+    max_entries: Optional[int] = None
+    cacheable_tools: Optional[List[str]] = None
+    excluded_tools: Optional[List[str]] = None
+
+
 class DlpTestRequest(BaseModel):
     """POST body for ``/api/v1/dlp/test``."""
 
@@ -298,6 +314,7 @@ class TaskCreate(BaseModel):
     output_schema: Optional[Dict[str, Any]] = None
     output_schema_name: Optional[str] = None
     background: bool = False
+    bypass_cache: bool = False
 
 
 class KbIngestUrl(BaseModel):

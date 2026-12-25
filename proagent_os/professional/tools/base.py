@@ -125,6 +125,9 @@ class Tool(ABC):
     # invoked once through ToolRegistry. Reject never calls ``run``. The
     # snapshot is not a URL or a shell command.
     requires_human_approval: bool = False
+    # When True, the response cache may store this tool's result if the
+    # tenant policy allows it. Mutating tools leave this false.
+    read_only: bool = False
     # Optional per-tool bound in seconds. None falls back to the registry
     # default (PROAGENT_TOOL_TIMEOUT_S). 0 or <= 0 disables the timeout for
     # this tool unless PROAGENT_TOOL_TIMEOUTS names it. See docs/TOOLS.md.

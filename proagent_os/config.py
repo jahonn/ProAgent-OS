@@ -344,6 +344,17 @@ class Settings(BaseSettings):
     # When false (default), prompt and tool payloads stay off span attributes.
     otel_capture_content: bool = False
 
+    # Opt-in per-tenant exact / semantic LLM and tool-result cache.
+    # Default false: tenants without ``tenant_cache_policies.enabled=1`` keep
+    # historical harness I/O and do zero cache lookups. A tenant may still
+    # opt in through ``PUT /api/v1/cache/policy``. See docs/ARCHITECTURE.md.
+    response_cache_enabled: bool = False
+    # Skip LLM response caching when the request temperature is above this.
+    # Default 0.2 matches the historical ``LLMProvider.chat`` default.
+    response_cache_max_temperature: float = 0.2
+    # Bounded semantic candidate scan per (tenant, namespace, scope).
+    response_cache_semantic_candidates: int = 200
+
     @field_validator(
         "kb_retrieval",
         "kb_retrieval_mode",
@@ -467,6 +478,44 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_webhook_max_concurrency(cls, value: object) -> object:
         return _coerce_positive_int(value, default=4)
+
+    @field_validator("response_cache_enabled", mode="before")
+    @classmethod
+    def _coerce_response_cache_enabled(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return value
+
+    @field_validator("response_cache_max_temperature", mode="before")
+    @classmethod
+    def _coerce_response_cache_max_temperature(cls, value: object) -> object:
+        default = 0.2
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed != parsed or parsed < 0:
+            return default
+        return parsed if parsed <= 2.0 else 2.0
+
+    @field_validator("response_cache_semantic_candidates", mode="before")
+    @classmethod
+    def _coerce_response_cache_semantic_candidates(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=200, minimum=1, maximum=500)
 
     @field_validator("otel_capture_content", mode="before")
     @classmethod

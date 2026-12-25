@@ -84,6 +84,8 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `POST /api/v1/tasks/{id}/feedback`, `DELETE /api/v1/feedback/{id}` | `feedback.write` | 403 |
 | `GET /api/v1/evals/suites`, `GET .../suites/{id}`, `GET .../cases`, `GET .../runs`, `GET /api/v1/evals/runs/{id}`, `GET .../compare/{baseline}` | `eval.read` | allowed |
 | `POST /api/v1/evals/suites`, `DELETE .../suites/{id}`, `POST .../cases`, `DELETE .../cases/{id}`, `POST .../import-from-feedback`, `POST .../runs` | `eval.write` | 403 |
+| `GET /api/v1/cache/policy`, `GET /api/v1/cache/stats`, `GET /api/v1/cache/entries` | `cache.read` | allowed |
+| `PUT /api/v1/cache/policy`, `DELETE /api/v1/cache/entries`, `DELETE /api/v1/cache/entries/{id}` | `cache.write` | 403 |
 
 Recommendation approve, reject, and execute share `recommendation.decide`. Task-run resume and reject require `task.decide`, which is separate from `task.write` / `task.run`. A `tenant_runner` key can create a task and receives 403 on resume and reject. A `tenant_approver` key can inspect and decide without `admin`. `tenant_operator` still has both, so a default tenant key is unchanged. An admin key on recommendation decide routes and on task resume/reject is still HTTP 400 `Use a tenant API key`. The admin role includes `task.decide` in the matrix; those HITL routes still refuse the admin key. Resume and reject log `task_decide` with tenant id, actor, role, auth method, and resume `approval_scope` (`once`, `run`, or `session`). `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants` also require `task.decide`. Usage for another tenant is still HTTP 403.
 

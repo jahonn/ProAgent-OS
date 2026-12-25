@@ -304,7 +304,7 @@ async def run_golden_task(
     for seed in golden.seed_kb:
         svc.kb.ingest_text(tid, "manual", seed["title"], seed["text"])
 
-    result = await svc.orchestrator.run_task(tid, golden.task)
+    result = await svc.orchestrator.run_task(tid, golden.task, bypass_cache=True)
     trace = result.get("trace") or []
     actual = tool_trajectory(trace)
     eval_result = compare_trajectory(

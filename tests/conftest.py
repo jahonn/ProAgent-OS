@@ -24,6 +24,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_LLM_STRICT_TOOLS", "false")
     # Prompt caching stays off so mock CI keeps the historical chat payload.
     monkeypatch.setenv("PROAGENT_PROMPT_CACHE_MODE", "off")
+    # Response / tool-result cache stays off unless a dedicated test opts in.
+    monkeypatch.setenv("PROAGENT_RESPONSE_CACHE_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_RESPONSE_CACHE_MAX_TEMPERATURE", "0.2")
+    monkeypatch.setenv("PROAGENT_RESPONSE_CACHE_SEMANTIC_CANDIDATES", "200")
     monkeypatch.setenv("PROAGENT_PROMPT_CACHE_KEY_PREFIX", "")
     monkeypatch.setenv("PROAGENT_LLM_CACHE_READ_MULTIPLIER", "0.5")
     monkeypatch.setenv("PROAGENT_LLM_CACHE_WRITE_MULTIPLIER", "1.0")
@@ -202,6 +206,12 @@ def _isolate_db(tmp_path, monkeypatch):
         from proagent_os.harness.cancellation import reset_cancellation_registry
 
         reset_cancellation_registry()
+    except Exception:
+        pass
+    try:
+        from proagent_os.harness.cache import invalidate_policy_cache
+
+        invalidate_policy_cache()
     except Exception:
         pass
     reset_token_verifier()
