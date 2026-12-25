@@ -117,7 +117,8 @@ def _limited_response(decision: RateLimitDecision) -> JSONResponse:
 
 async def enforce_rate_limit(request: Request, call_next):
     path = request.url.path
-    if path != "/api/v1" and not path.startswith("/api/v1/"):
+    openai_compat = path == "/v1" or path.startswith("/v1/")
+    if path != "/api/v1" and not path.startswith("/api/v1/") and not openai_compat:
         return await call_next(request)
     settings = get_settings()
     if not settings.rate_limit_enabled:
@@ -138,6 +139,22 @@ async def enforce_rate_limit(request: Request, call_next):
             decision.limit,
             settings.rate_limit_window_seconds,
         )
+        if openai_compat:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": RATE_LIMIT_DETAIL,
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+                headers={
+                    "Retry-After": str(decision.retry_after),
+                    "X-RateLimit-Limit": str(decision.limit),
+                    "X-RateLimit-Remaining": "0",
+                },
+            )
         return _limited_response(decision)
     response = await call_next(request)
     response.headers["X-RateLimit-Limit"] = str(decision.limit)

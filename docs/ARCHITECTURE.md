@@ -79,6 +79,19 @@ expose `proagent://skills` and tenant-isolated
 write `mcp_server.rpc` and, when tracing is on, set
 `proagent.mcp_server.method` / `proagent.mcp_server.tool`.
 
+## OpenAI-compatible gateway (opt-in)
+
+`PROAGENT_OPENAI_COMPAT_ENABLED` defaults to **false**. `GET /v1/models`
+and `POST /v1/chat/completions` return HTTP 404, so existing REST clients
+stay unchanged. When enabled, `proagent_os/api/openai_compat.py` accepts
+OpenAI Chat Completions payloads and runs the same orchestrator path as
+`POST /api/v1/tasks` (quotas, DLP, prompt registry, HITL, usage ledger,
+response cache). `GET /v1/models` requires `task.read` and lists
+`proagent-default` plus loaded agent ids. `POST /v1/chat/completions`
+requires `task.write`. HITL `awaiting_human` returns an assistant message
+with `X-ProAgent-Task-Status: awaiting_approval`. `/v1/*` errors use the
+OpenAI `{"error": ...}` envelope.
+
 ## A2A protocol server (opt-in)
 
 `PROAGENT_A2A_ENABLED` defaults to **false**. Discovery

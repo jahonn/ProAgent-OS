@@ -20,6 +20,8 @@ No client secret belongs in this repository. This sketch does not read one.
 
 A2A JSON-RPC accepts the same `Authorization: Bearer` or `X-API-Key` credentials as `/api/v1`. Discovery cards are public and omit tenant secrets. The admin key cannot create A2A tasks. Named scoped keys must include `task.write` to send or cancel and `task.read` to fetch. A missing permission returns JSON-RPC `-32003`. Cross-tenant task ids return `-32001`.
 
+The OpenAI-compatible gateway (`GET /v1/models`, `POST /v1/chat/completions`) uses the same tenant credentials when `PROAGENT_OPENAI_COMPAT_ENABLED=true`. `GET /v1/models` requires `task.read`. `POST /v1/chat/completions` requires `task.write`. Errors on `/v1/*` use the OpenAI `{"error": ...}` envelope.
+
 A tenant key is `tenant_operator` until an admin sets an override:
 
 ```bash
@@ -76,6 +78,8 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `POST /api/v1/mcp` `tools/call` `proagent_run_task`, `proagent_save_memory` | `task.write` | MCP `isError` / JSON-RPC forbidden |
 | `POST /api/v1/mcp` `tools/call` `proagent_get_task`, `proagent_search_kb`, `proagent_list_skills`, `proagent_recall_memory` | `task.read` | MCP `isError` / JSON-RPC forbidden |
 | `POST /api/v1/mcp` `resources/list`, `resources/read` | `task.read` | unauthorized callers see only permitted resources |
+| `GET /v1/models` | `task.read` | HTTP 404 when `PROAGENT_OPENAI_COMPAT_ENABLED=false` |
+| `POST /v1/chat/completions` | `task.write` | HTTP 404 when `PROAGENT_OPENAI_COMPAT_ENABLED=false` |
 | `GET /api/v1/prompts`, `GET .../versions`, `POST .../resolve` | `prompt.read` | allowed |
 | `POST /api/v1/prompts/{name}/versions`, `POST .../promote`, `POST .../rollback`, `PUT .../canary`, `DELETE /api/v1/prompts/{name}` | `prompt.write` | 403 |
 | `GET /api/v1/dlp/policy`, `POST /api/v1/dlp/test` | `dlp.read` | allowed |

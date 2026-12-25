@@ -958,6 +958,41 @@ proagent evals compare "$RUN_ID" "$BASELINE" --fail-on-regression
 
 `--fail-on-regression` exits `1` when `regression_gate_passed` is false. With no baseline, a run whose pass rate is below the suite threshold also exits `1`. Missing `PROAGENT_API_KEY` exits `2`. API and network errors exit `1`.
 
+## 28. Opt-in OpenAI-compatible gateway
+
+Leave `PROAGENT_OPENAI_COMPAT_ENABLED=false` (default) to keep `GET /v1/models` and `POST /v1/chat/completions` at HTTP 404. When enabled, any OpenAI SDK, Open WebUI, Cursor custom model, or LiteLLM router can set `base_url` to this process and send a tenant key.
+
+```bash
+export PROAGENT_OPENAI_COMPAT_ENABLED=true
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+```bash
+curl -s http://localhost:8080/v1/models \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X POST http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"proagent-default","messages":[{"role":"user","content":"Summarize conversion risks"}]}'
+```
+
+Python `openai` SDK drop-in (`pip install openai` is only needed on the client; the server adds no dependency):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="TENANT_KEY")
+print(client.models.list())
+completion = client.chat.completions.create(
+    model="proagent-default",
+    messages=[{"role": "user", "content": "Summarize conversion risks"}],
+)
+print(completion.choices[0].message.content)
+```
+
+`GET /v1/models` requires `task.read`. `POST /v1/chat/completions` requires `task.write` and runs the existing task pipeline, including HITL, DLP, usage metering, and the response cache. Pass `X-ProAgent-Session-Id`, `session_id`, or `user` to keep a session. `X-ProAgent-Bypass-Cache: true` or `"bypass_cache": true` skips the cache. A HITL pause returns an assistant message with `task_id` and `X-ProAgent-Task-Status: awaiting_approval` instead of HTTP 500. Streaming uses standard `chat.completion.chunk` SSE events and ends with `data: [DONE]`.
+
 
 
 
