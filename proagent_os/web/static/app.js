@@ -261,13 +261,15 @@ async function loadHitlTasks() {
   try {
     const me = await api("/tenants/me");
     const role = me.role || "";
-    hitlCanDecide = role === "tenant_operator";
+    hitlCanDecide = role === "tenant_operator" || role === "tenant_approver";
     if (hitlCanDecide) {
       note.textContent = "This key can Resume or Reject a task in awaiting_human.";
     } else if (role === "tenant_readonly") {
       note.textContent = "This key is tenant_readonly. You can see awaiting_human and receipts. Resume and Reject stay hidden.";
+    } else if (role === "tenant_runner") {
+      note.textContent = "This key is tenant_runner. It can create and run tasks. Resume and Reject stay hidden.";
     } else if (me.is_admin || role === "admin") {
-      note.textContent = "The admin key can read tasks. Resume and Reject need a tenant operator key.";
+      note.textContent = "The admin key can read tasks. Resume and Reject need a tenant operator or approver key.";
     } else {
       note.textContent = "Resume and Reject are hidden for this key.";
     }

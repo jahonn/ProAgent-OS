@@ -107,18 +107,36 @@ class _ClaimVerifier:
 def test_role_permission_matrix():
     assert has_permission("tenant_readonly", Permission.USAGE_READ)
     assert has_permission("tenant_readonly", Permission.RECOMMENDATION_READ)
+    assert has_permission("tenant_readonly", Permission.TASK_READ)
     assert not has_permission("tenant_readonly", Permission.RECOMMENDATION_DECIDE)
+    assert not has_permission("tenant_readonly", Permission.TASK_DECIDE)
+    assert not has_permission("tenant_readonly", Permission.TASK_WRITE)
     assert not has_permission("tenant_readonly", Permission.API_KEY_ROTATE_SELF)
     assert not has_permission("tenant_readonly", Permission.API_KEY_REVOKE_SELF)
     assert not has_permission("tenant_readonly", Permission.TENANT_LIST)
     assert has_permission("tenant_operator", Permission.RECOMMENDATION_DECIDE)
+    assert has_permission("tenant_operator", Permission.TASK_DECIDE)
+    assert has_permission("tenant_operator", Permission.TASK_WRITE)
+    assert has_permission("tenant_operator", Permission.TASK_RUN)
     assert has_permission("tenant_operator", Permission.API_KEY_ROTATE_SELF)
     assert not has_permission("tenant_operator", Permission.TENANT_LIST)
     assert not has_permission("tenant_operator", Permission.API_KEY_ROTATE_ANY)
+    assert has_permission("tenant_runner", Permission.TASK_WRITE)
+    assert has_permission("tenant_runner", Permission.TASK_RUN)
+    assert has_permission("tenant_runner", Permission.TASK_READ)
+    assert not has_permission("tenant_runner", Permission.TASK_DECIDE)
+    assert not has_permission("tenant_runner", Permission.RECOMMENDATION_DECIDE)
+    assert has_permission("tenant_approver", Permission.TASK_DECIDE)
+    assert has_permission("tenant_approver", Permission.TASK_READ)
+    assert not has_permission("tenant_approver", Permission.TASK_WRITE)
+    assert not has_permission("tenant_approver", Permission.TASK_RUN)
+    assert not has_permission("tenant_approver", Permission.RECOMMENDATION_DECIDE)
     assert has_permission("admin", Permission.TENANT_LIST)
     assert has_permission("admin", Permission.TENANT_CREATE)
     assert has_permission("admin", Permission.USAGE_READ)
     assert has_permission("admin", Permission.API_KEY_ROTATE_ANY)
+    assert has_permission("admin", Permission.TASK_READ)
+    assert has_permission("admin", Permission.TASK_DECIDE)
     assert not has_permission("admin", Permission.RECOMMENDATION_DECIDE)
     assert not has_permission("nope", Permission.USAGE_READ)
     assert get_token_verifier() is None
@@ -274,7 +292,10 @@ def test_readonly_cannot_approve_rotate_or_revoke():
 def test_set_tenant_role_rejects_admin_and_unknown_tenant():
     with pytest.raises(ValueError, match="admin"):
         set_tenant_role("ten_missing", "admin")
-    with pytest.raises(ValueError, match="tenant_operator or tenant_readonly"):
+    with pytest.raises(
+        ValueError,
+        match="tenant_operator, tenant_runner, tenant_approver, or tenant_readonly",
+    ):
         set_tenant_role("ten_missing", "superuser")
 
 

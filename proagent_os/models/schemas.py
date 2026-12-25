@@ -40,7 +40,12 @@ class ApiKeyRotateOut(BaseModel):
 
 
 class TenantRoleUpdate(BaseModel):
-    role: Literal["tenant_operator", "tenant_readonly"]
+    role: Literal[
+        "tenant_operator",
+        "tenant_runner",
+        "tenant_approver",
+        "tenant_readonly",
+    ]
 
 
 class ApiKeyRevokeOut(BaseModel):

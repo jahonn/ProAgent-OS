@@ -573,7 +573,7 @@ class TaskHitlService:
             (task_id, tenant_id),
         )
         logger.info(
-            "task_hitl_resume task_id=%s tenant_id=%s actor=%s reopen=%s",
+            "task_hitl_resume task_id=%s tenant_id=%s actor=%s reopen=%s permission=task.decide",
             task_id,
             tenant_id,
             actor or "",
@@ -921,7 +921,7 @@ class TaskHitlService:
             (task_id, tenant_id),
         )
         logger.info(
-            "task_hitl_reject task_id=%s tenant_id=%s actor=%s",
+            "task_hitl_reject task_id=%s tenant_id=%s actor=%s permission=task.decide",
             task_id,
             tenant_id,
             actor or "",

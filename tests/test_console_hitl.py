@@ -35,6 +35,8 @@ def test_console_home_renders_hitl_strings() -> None:
     assert 'value="resume"' in js
     assert 'value="reject"' in js
     assert "tenant_operator" in js
+    assert "tenant_approver" in js
+    assert "task.decide" in html
     assert "hitl_execute_receipts" in js
     assert "receipt.tool_name" in js
     assert "receipt.observation" not in js

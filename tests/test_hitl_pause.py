@@ -295,7 +295,7 @@ def test_api_pause_resume_reject_and_readonly_403():
     set_tenant_role(tid, Role.TENANT_READONLY.value)
     denied_resume = client.post(f"/api/v1/tasks/{task_id}/resume", headers=headers)
     assert denied_resume.status_code == 403
-    assert "recommendation.decide" in denied_resume.json()["detail"]
+    assert "task.decide" in denied_resume.json()["detail"]
     denied_reject = client.post(f"/api/v1/tasks/{task_id}/reject", headers=headers)
     assert denied_reject.status_code == 403
     still = get_db().fetchone("SELECT status FROM tasks WHERE id=?", (task_id,))

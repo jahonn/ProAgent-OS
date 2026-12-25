@@ -1,9 +1,13 @@
 """Roles for the admin key and tenant API keys.
 
-Three roles are enough to show the path. They are not a full policy language.
+These roles are a small matrix, not a full policy language.
 
 * ``admin`` — the bootstrap admin key, or a future IdP token that carries this role.
-* ``tenant_operator`` — a normal tenant API key. This is today's write access.
+* ``tenant_operator`` — a normal tenant API key. This is today's write access,
+  including HITL approve/reject (``task.decide``).
+* ``tenant_runner`` — create and run tasks. Cannot approve or reject a gated pause.
+* ``tenant_approver`` — inspect tasks and decide HITL pauses. Cannot create or run
+  a task, and does not need the admin key.
 * ``tenant_readonly`` — the same tenant, without the mutations this sketch gates.
 
 A tenant key is ``tenant_operator`` unless ``tenant_role_overrides`` says
@@ -29,6 +33,8 @@ logger = logging.getLogger("proagent.rbac")
 class Role(str, Enum):
     ADMIN = "admin"
     TENANT_OPERATOR = "tenant_operator"
+    TENANT_RUNNER = "tenant_runner"
+    TENANT_APPROVER = "tenant_approver"
     TENANT_READONLY = "tenant_readonly"
 
 
@@ -42,10 +48,16 @@ class Permission(str, Enum):
     RECOMMENDATION_READ = "recommendation.read"
     RECOMMENDATION_DECIDE = "recommendation.decide"
     USAGE_READ = "usage.read"
+    TASK_READ = "task.read"
+    TASK_WRITE = "task.write"
+    TASK_RUN = "task.run"
+    TASK_DECIDE = "task.decide"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
-# which is the behavior callers already have.
+# which is the behavior callers already have. Admin does carry ``task.decide``
+# in this matrix; task resume/reject still require a tenant API key (HTTP 400),
+# matching the previous HITL route guard.
 ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
     Role.ADMIN: frozenset(
         {
@@ -54,6 +66,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.API_KEY_ROTATE_ANY,
             Permission.API_KEY_REVOKE_ANY,
             Permission.USAGE_READ,
+            Permission.TASK_READ,
+            Permission.TASK_DECIDE,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(
@@ -63,17 +77,48 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.RECOMMENDATION_READ,
             Permission.RECOMMENDATION_DECIDE,
             Permission.USAGE_READ,
+            Permission.TASK_READ,
+            Permission.TASK_WRITE,
+            Permission.TASK_RUN,
+            Permission.TASK_DECIDE,
+        }
+    ),
+    Role.TENANT_RUNNER: frozenset(
+        {
+            Permission.RECOMMENDATION_READ,
+            Permission.USAGE_READ,
+            Permission.TASK_READ,
+            Permission.TASK_WRITE,
+            Permission.TASK_RUN,
+        }
+    ),
+    Role.TENANT_APPROVER: frozenset(
+        {
+            Permission.RECOMMENDATION_READ,
+            Permission.USAGE_READ,
+            Permission.TASK_READ,
+            Permission.TASK_DECIDE,
         }
     ),
     Role.TENANT_READONLY: frozenset(
         {
             Permission.RECOMMENDATION_READ,
             Permission.USAGE_READ,
+            Permission.TASK_READ,
         }
     ),
 }
 
-_TENANT_KEY_ROLES = frozenset({Role.TENANT_OPERATOR, Role.TENANT_READONLY})
+_TENANT_KEY_ROLES = frozenset(
+    {
+        Role.TENANT_OPERATOR,
+        Role.TENANT_RUNNER,
+        Role.TENANT_APPROVER,
+        Role.TENANT_READONLY,
+    }
+)
+
+TENANT_KEY_ROLE_VALUES = tuple(sorted(role.value for role in _TENANT_KEY_ROLES))
 
 
 def has_permission(role: str | None, permission: Permission) -> bool:
@@ -122,7 +167,9 @@ def set_tenant_role(tenant_id: str, role: str) -> Dict[str, str]:
     try:
         parsed = Role(role)
     except ValueError as exc:
-        raise ValueError("role must be tenant_operator or tenant_readonly") from exc
+        raise ValueError(
+            "role must be tenant_operator, tenant_runner, tenant_approver, or tenant_readonly"
+        ) from exc
     if parsed not in _TENANT_KEY_ROLES:
         raise ValueError("admin is reserved for the admin key and a future IdP claim")
     found = get_db().fetchone("SELECT id FROM tenants WHERE id=?", (tenant_id,))
