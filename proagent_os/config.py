@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     # Resolution: this map > Tool.timeout_s > tool_timeout_s. A winning value
     # <= 0 disables the timeout for that tool. See docs/TOOLS.md.
     tool_timeouts: str = ""
+    # Opt-in per-tool, per-tenant rate limits for ToolRegistry.invoke. Empty
+    # (default) disables operator overrides so mock demos and CI stay
+    # unlimited unless a Tool sets rate_limit. JSON object or
+    # pattern=max_calls/window_s. 0 or "off" disables a tool's built-in
+    # default. Invalid entries are logged and skipped. See docs/TOOLS.md.
+    tool_rate_limits: str = ""
 
     # Opt-in MCP client. Default off: the adapter module is not imported,
     # no subprocess is started, no HTTP session is opened, and mock CI is
@@ -181,7 +187,12 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
-    @field_validator("tool_approval_required", "tool_timeouts", mode="before")
+    @field_validator(
+        "tool_approval_required",
+        "tool_timeouts",
+        "tool_rate_limits",
+        mode="before",
+    )
     @classmethod
     def _strip_tool_approval_required(cls, value: object) -> object:
         if isinstance(value, str):

@@ -200,6 +200,7 @@ docker compose up --build
 | `PROAGENT_TOOL_SCHEMA_STRICT` | `true` | Validate tool args against JSON schema before execute ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_TOOL_TIMEOUT_S` | `30` | Default `ToolRegistry.invoke` bound in seconds. `0` disables. Clamped to `300` ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_TOOL_TIMEOUTS` | empty | Optional per-tool timeout overrides (JSON object or `name=seconds`) |
+| `PROAGENT_TOOL_RATE_LIMITS` | empty | Opt-in per-tool, per-tenant rate limits. JSON object or `pattern=max_calls/window_s`. Empty leaves invoke unlimited ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MCP_ENABLED` | `false` | Opt-in MCP client (stdio and Streamable HTTP). `false` does not import the adapter, start a process, or open an HTTP session ([TOOLS.md](docs/TOOLS.md)) |
 | `PROAGENT_MCP_SERVERS` | empty | JSON array of stdio and/or Streamable HTTP servers. Ignored when MCP is off |
 | `PROAGENT_MCP_CALL_TIMEOUT_S` | `15` | Per MCP JSON-RPC read timeout in seconds |
