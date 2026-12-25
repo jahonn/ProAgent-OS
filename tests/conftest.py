@@ -43,6 +43,8 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_LLM_BASE_URL", "https://api.openai.com/v1")
     # Fallback chain stays off so mock CI keeps the unwrapped primary client.
     monkeypatch.setenv("PROAGENT_LLM_FALLBACKS_JSON", "")
+    # Role routing stays off so mock CI keeps the single default client.
+    monkeypatch.setenv("PROAGENT_LLM_ROLE_MODELS_JSON", "")
     monkeypatch.setenv("PROAGENT_LLM_CB_FAILURE_THRESHOLD", "3")
     monkeypatch.setenv("PROAGENT_LLM_CB_COOLDOWN_S", "30")
     # High ceiling so existing API tests do not trip the stub. Dedicated tests lower it.

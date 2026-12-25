@@ -10,6 +10,7 @@ from proagent_os.harness.hitl import TaskHitlService
 from proagent_os.harness.orchestrator import Orchestrator
 from proagent_os.harness.registry import AgentRegistry
 from proagent_os.llm.factory import get_llm
+from proagent_os.llm.router import get_llm_router
 from proagent_os.professional.kb.store import KnowledgeBase
 from proagent_os.professional.skills.loader import SkillLoader
 from proagent_os.professional.tools.builtins import build_tool_registry
@@ -30,7 +31,16 @@ class AppServices:
         self.tools = build_tool_registry()
         self.skills = SkillLoader(settings.skills_dir_list)
         self.llm = get_llm()
-        self.orchestrator = Orchestrator(self.llm, self.agents, self.tools, self.skills)
+        # None when PROAGENT_LLM_ROLE_MODELS_JSON is empty: orchestrator uses
+        # the single default client with no extra hop.
+        self.llm_router = get_llm_router()
+        self.orchestrator = Orchestrator(
+            self.llm,
+            self.agents,
+            self.tools,
+            self.skills,
+            llm_router=self.llm_router,
+        )
         self.background = BackgroundTaskRunner(self.orchestrator)
         self.kb = KnowledgeBase()
         self.monitors = MonitorService()
@@ -53,6 +63,13 @@ def reset_services() -> AppServices:
             logging.getLogger("proagent.services").exception(
                 "failed to abort background task runner"
             )
+        try:
+            router = getattr(get_services(), "llm_router", None)
+            closer = getattr(router, "close", None)
+            if callable(closer):
+                closer()
+        except Exception:
+            logging.getLogger("proagent.services").exception("failed to close LLM role router")
         try:
             get_services().tools.close()
         except Exception:

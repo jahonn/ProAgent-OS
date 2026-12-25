@@ -33,6 +33,13 @@ async def lifespan(_app: FastAPI):
         except Exception:
             logging.getLogger("proagent").exception("background task runner shutdown failed")
         try:
+            router = getattr(get_services(), "llm_router", None)
+            closer = getattr(router, "close", None)
+            if callable(closer):
+                closer()
+        except Exception:
+            logging.getLogger("proagent").exception("LLM role router close failed")
+        try:
             get_services().tools.close()
         except Exception:
             logging.getLogger("proagent").exception("tool registry close failed")
@@ -82,10 +89,14 @@ def create_app() -> FastAPI:
             "auth_mode": settings.auth_mode,
         }
         from proagent_os.llm.fallback import llm_fallback_status
+        from proagent_os.llm.router import llm_role_routing_status
 
         fallback = llm_fallback_status()
         if fallback is not None:
             body["llm_fallback"] = fallback
+        routing = llm_role_routing_status()
+        if routing is not None:
+            body["llm_role_routing"] = routing
         return body
 
     @app.get("/", response_class=HTMLResponse)

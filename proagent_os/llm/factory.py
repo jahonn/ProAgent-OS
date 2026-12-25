@@ -42,7 +42,9 @@ class ObservedLLMProvider(LLMProvider):
     ) -> LLMResponse:
         settings = get_settings()
         system = (settings.llm_provider or "mock").strip().lower() or "mock"
-        request_model = settings.llm_model or ""
+        request_model = str(getattr(self.inner, "model", "") or "") or (
+            settings.llm_model or ""
+        )
         with span(SPAN_LLM_CHAT, {"llm.provider": type(self.inner).__name__}) as current:
             with chat_span(system=system, model=request_model) as genai:
                 if messages:
@@ -137,3 +139,9 @@ def get_llm() -> LLMProvider:
 
 def reset_llm_cache() -> None:
     get_llm.cache_clear()
+    try:
+        from proagent_os.llm.router import reset_llm_router_cache
+
+        reset_llm_router_cache()
+    except Exception:
+        pass
