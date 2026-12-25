@@ -15,10 +15,21 @@ from proagent_os.llm.base import (
 
 
 class OpenAICompatProvider(LLMProvider):
-    def __init__(self, base_url: str, api_key: str, model: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_s: float = 90.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
+        try:
+            parsed_timeout = float(timeout_s)
+        except (TypeError, ValueError):
+            parsed_timeout = 90.0
+        self.timeout_s = parsed_timeout if parsed_timeout > 0 else 90.0
 
     async def chat(
         self,
@@ -44,7 +55,7 @@ class OpenAICompatProvider(LLMProvider):
             payload["response_format"] = response_format
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=self.timeout_s) as client:
             resp = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()

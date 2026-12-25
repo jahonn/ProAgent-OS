@@ -385,3 +385,41 @@ terminal cancel event. SSE `POST /api/v1/tasks/stream` ends with
 `task.canceled` when a cooperative cancel finishes the run.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 10. LLM provider fallback chain and circuit breaker
+
+Leave `PROAGENT_LLM_FALLBACKS_JSON` empty (the default) to keep the
+primary client unwrapped. To fail over on timeouts, connection errors,
+and HTTP 408 / 429 / 5xx, set an ordered JSON array. Put backup keys
+in the process environment and name them with `api_key_env`. Do not
+commit keys.
+
+```bash
+export PROAGENT_LLM_PROVIDER=openai
+export PROAGENT_LLM_BASE_URL=https://api.openai.com/v1
+export PROAGENT_LLM_API_KEY=sk-...
+export PROAGENT_LLM_MODEL=gpt-4o-mini
+export BACKUP_LLM_API_KEY=sk-...
+export PROAGENT_LLM_FALLBACKS_JSON='[{"name":"backup-openai","provider":"openai_compat","base_url":"https://backup.example/v1","model":"gpt-4o-mini","api_key_env":"BACKUP_LLM_API_KEY","timeout_s":30}]'
+export PROAGENT_LLM_CB_FAILURE_THRESHOLD=3
+export PROAGENT_LLM_CB_COOLDOWN_S=30
+
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+Auth and schema errors (HTTP 400 / 401 / 403 / 404 / 422) and task
+cancellation do not fail over. After three consecutive retryable
+failures a target opens for 30 seconds, then allows one half-open
+probe. If every circuit is open, the router probes the target whose
+cooldown expires first. `GET /health` includes `llm_fallback` with
+target name, model, and breaker state only when the chain is
+configured. Snapshots never include API keys.
+
+A mock fallback is valid for local drills:
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_LLM_FALLBACKS_JSON='[{"name":"local-mock","provider":"mock"}]'
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).

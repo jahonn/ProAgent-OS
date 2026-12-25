@@ -1,4 +1,12 @@
-from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
-from proagent_os.llm.factory import get_llm
+from proagent_os.llm.base import LLMClient, LLMMessage, LLMProvider, LLMResponse, ToolCall
+from proagent_os.llm.factory import build_llm_client, get_llm
 
-__all__ = ["LLMMessage", "LLMProvider", "LLMResponse", "ToolCall", "get_llm"]
+__all__ = [
+    "LLMClient",
+    "LLMMessage",
+    "LLMProvider",
+    "LLMResponse",
+    "ToolCall",
+    "build_llm_client",
+    "get_llm",
+]
