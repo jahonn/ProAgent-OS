@@ -35,6 +35,9 @@ from proagent_os.harness.hitl import (
     parse_gated_tool_call,
     require_hitl_lease,
     run_grant_covers,
+    deserialize_specialist_messages,
+    serialize_specialist_messages,
+    specialist_messages_from_checkpoint,
 )
 from proagent_os.harness.context_compaction import (
     compact_llm_messages,
@@ -151,6 +154,87 @@ def _legacy_tool_calls_from_content(content: Optional[str]) -> Tuple[List[ToolCa
             )
         )
     return calls, answer if isinstance(answer, str) else None
+
+
+def _assistant_tool_call_ids(message: LLMMessage) -> List[str]:
+    ids: List[str] = []
+    for call in message.tool_calls or []:
+        if call.id:
+            ids.append(call.id)
+    return ids
+
+
+def _has_tool_observation(messages: List[LLMMessage], tool_call_id: str) -> bool:
+    if not tool_call_id:
+        return False
+    return any(
+        message.role == "tool" and message.tool_call_id == tool_call_id
+        for message in messages
+    )
+
+
+def _assistant_has_tool_call(messages: List[LLMMessage], tool_call_id: str) -> bool:
+    if not tool_call_id:
+        return False
+    for message in messages:
+        if message.role == "assistant" and tool_call_id in _assistant_tool_call_ids(message):
+            return True
+    return False
+
+
+def last_unpaired_tool_calls(messages: List[LLMMessage]) -> List[ToolCall]:
+    """Return tool calls from the latest assistant turn that still lack observations."""
+    last_index = -1
+    for index, message in enumerate(messages):
+        if message.role == "assistant" and message.tool_calls:
+            last_index = index
+    if last_index < 0:
+        return []
+    observed = {
+        message.tool_call_id
+        for message in messages[last_index + 1 :]
+        if message.role == "tool" and message.tool_call_id
+    }
+    unpaired: List[ToolCall] = []
+    for call in messages[last_index].tool_calls or []:
+        if call.id not in observed:
+            unpaired.append(call)
+    return unpaired
+
+
+def tool_call_pairing_errors(
+    messages: List[LLMMessage],
+    *,
+    allow_trailing_unpaired: bool = False,
+) -> List[str]:
+    """Return pairing problems in an OpenAI-style specialist window."""
+    errors: List[str] = []
+    pending: List[str] = []
+    known: set[str] = set()
+    for index, message in enumerate(messages):
+        if message.role == "assistant" and message.tool_calls:
+            if pending:
+                errors.append(f"unpaired tool_calls before message {index}: {pending}")
+            pending = _assistant_tool_call_ids(message)
+            known.update(pending)
+            continue
+        if message.role == "tool":
+            call_id = message.tool_call_id or ""
+            if not call_id:
+                errors.append(f"tool message {index} is missing tool_call_id")
+            elif call_id not in known:
+                errors.append(f"orphan tool message {index} id={call_id}")
+            elif call_id not in pending:
+                errors.append(f"tool message {index} id={call_id} is not pending")
+            else:
+                pending.remove(call_id)
+            continue
+        if pending:
+            errors.append(f"unpaired tool_calls before {message.role} message {index}: {pending}")
+            pending = []
+    if pending and not allow_trailing_unpaired:
+        errors.append(f"dangling unpaired tool_calls: {pending}")
+    return errors
 
 
 class Orchestrator:
@@ -539,6 +623,11 @@ class Orchestrator:
         if isinstance(gated_arguments, dict):
             # Same snapshot approve will re-check before ToolRegistry.invoke.
             checkpoint["gated_arguments"] = gated_arguments
+        stored_messages = serialize_specialist_messages(
+            getattr(paused, "specialist_messages", None) or []
+        )
+        if stored_messages:
+            checkpoint["specialist_messages"] = stored_messages
         checkpoint = checkpoint_with_approved_tools(checkpoint, approved_tools)
         self.db.update(
             "tasks",
@@ -826,6 +915,7 @@ class Orchestrator:
                 hitl_seed_tool_name=gated.get("seed_tool_name") or "",
                 hitl_seed_tool_call_id=gated.get("seed_tool_call_id") or "",
                 hitl_seed_arguments=gated.get("seed_arguments"),
+                hitl_specialist_messages=specialist_messages_from_checkpoint(checkpoint),
                 approved_tools=approved_tools,
             )
             step_results.append(
@@ -1642,6 +1732,7 @@ class Orchestrator:
         hitl_seed_tool_name: str = "",
         hitl_seed_tool_call_id: str = "",
         hitl_seed_arguments: Optional[Dict[str, Any]] = None,
+        hitl_specialist_messages: Optional[List[Any]] = None,
         approved_tools: Optional[List[str]] = None,
         follow_up_hint: str = "",
     ) -> str:
@@ -1667,45 +1758,100 @@ class Orchestrator:
             user_blob = (
                 f"Prior conversation (compacted):\n{prior_context}\n\n{user_blob}"
             )
-        messages: List[LLMMessage] = [
-            LLMMessage(role="system", content=system),
-            LLMMessage(role="user", content=user_blob),
-        ]
-        if hitl_resume_note:
-            messages.append(LLMMessage(role="user", content=hitl_resume_note))
-        if hitl_approval_observation is not None:
-            # Seed the approved tool observation so the model continues mid-loop
-            # without re-requesting the same approval (OpenAI-style resume).
+        restored = deserialize_specialist_messages(hitl_specialist_messages or [])
+        if restored:
+            messages = list(restored)
             seed_name = hitl_seed_tool_name or "request_run_approval"
             seed_id = hitl_seed_tool_call_id or "hitl_resume_seed"
             if isinstance(hitl_seed_arguments, dict):
                 seed_args = hitl_seed_arguments
             else:
                 seed_args = {"reason": "previously_paused", "action": {}}
-            messages.append(
-                LLMMessage(
-                    role="assistant",
-                    content=None,
-                    tool_calls=[
-                        ToolCall(
-                            id=seed_id,
-                            name=seed_name,
-                            arguments=seed_args,
-                            raw_arguments="",
+            if hitl_approval_observation is not None:
+                # Pair the approved observation with the stored assistant turn.
+                if not _assistant_has_tool_call(messages, seed_id):
+                    messages.append(
+                        LLMMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                ToolCall(
+                                    id=seed_id,
+                                    name=seed_name,
+                                    arguments=seed_args,
+                                    raw_arguments="",
+                                )
+                            ],
                         )
-                    ],
+                    )
+                if not _has_tool_observation(messages, seed_id):
+                    messages.append(
+                        LLMMessage(
+                            role="tool",
+                            content=json.dumps(
+                                hitl_approval_observation, ensure_ascii=False, default=str
+                            ),
+                            tool_call_id=seed_id,
+                            name=seed_name,
+                        )
+                    )
+            remaining = last_unpaired_tool_calls(messages)
+            if remaining:
+                await self._apply_specialist_tool_calls(
+                    remaining,
+                    messages=messages,
+                    agent_id=agent_id,
+                    goal=goal,
+                    ctx=ctx,
+                    trace=trace,
+                    registry=registry,
+                    round_i=0,
+                    step_index=step_index,
+                    approved_tools=approved_tools,
                 )
-            )
-            messages.append(
-                LLMMessage(
-                    role="tool",
-                    content=json.dumps(
-                        hitl_approval_observation, ensure_ascii=False, default=str
-                    ),
-                    tool_call_id=seed_id,
-                    name=seed_name,
+            # Human note comes after tool pairing so the window stays valid.
+            if hitl_resume_note:
+                messages.append(LLMMessage(role="user", content=hitl_resume_note))
+        else:
+            messages = [
+                LLMMessage(role="system", content=system),
+                LLMMessage(role="user", content=user_blob),
+            ]
+            if hitl_resume_note:
+                messages.append(LLMMessage(role="user", content=hitl_resume_note))
+            if hitl_approval_observation is not None:
+                # Seed the approved tool observation so the model continues mid-loop
+                # without re-requesting the same approval (OpenAI-style resume).
+                seed_name = hitl_seed_tool_name or "request_run_approval"
+                seed_id = hitl_seed_tool_call_id or "hitl_resume_seed"
+                if isinstance(hitl_seed_arguments, dict):
+                    seed_args = hitl_seed_arguments
+                else:
+                    seed_args = {"reason": "previously_paused", "action": {}}
+                messages.append(
+                    LLMMessage(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[
+                            ToolCall(
+                                id=seed_id,
+                                name=seed_name,
+                                arguments=seed_args,
+                                raw_arguments="",
+                            )
+                        ],
+                    )
                 )
-            )
+                messages.append(
+                    LLMMessage(
+                        role="tool",
+                        content=json.dumps(
+                            hitl_approval_observation, ensure_ascii=False, default=str
+                        ),
+                        tool_call_id=seed_id,
+                        name=seed_name,
+                    )
+                )
 
         answer = ""
         last_content = ""
@@ -1771,142 +1917,18 @@ class Orchestrator:
                 )
             )
 
-            for tc in tool_calls:
-                allowed = self._tool_allowed_for_agent(agent_id, tc.name)
-                t0 = time.perf_counter()
-                tool_obj = registry.get(tc.name)
-                granted = approved_tools or []
-                bypass_run_grant = (
-                    allowed
-                    and tool_obj is not None
-                    and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
-                    and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
-                    and run_grant_covers(tool_obj.name, granted)
-                )
-                if (
-                    allowed
-                    and tool_obj is not None
-                    and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
-                    and not bypass_run_grant
-                ):
-                    args = tc.arguments if isinstance(tc.arguments, dict) else {}
-                    # Schema-harden before pause so bad args never become pending_action.
-                    schema_check = registry.validate(tc.name, args)
-                    if not schema_check.ok:
-                        ok, output, error = False, schema_check.output, schema_check.error
-                        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                        payload = {"ok": ok, "output": output, "error": error}
-                        messages.append(
-                            LLMMessage(
-                                role="tool",
-                                content=json.dumps(payload, ensure_ascii=False, default=str),
-                                tool_call_id=tc.id,
-                                name=tc.name,
-                            )
-                        )
-                        trace.append(
-                            event(
-                                LoopPhase.TOOL,
-                                agent=agent_id,
-                                round=round_i,
-                                id=tc.id,
-                                name=tc.name,
-                                args_summary=_args_summary(args),
-                                ok=ok,
-                                error=error,
-                                latency_ms=latency_ms,
-                                schema_validation_failed=True,
-                                output_preview=None,
-                            )
-                        )
-                        continue
-                    reason = str(args.get("reason") or f"approval required for tool {tc.name}")
-                    proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
-                    # Preview is computed only at pause. Resume re-invokes the
-                    # original ``arguments`` snapshot and must not rebuild or
-                    # mutate that object for the execute receipt fingerprint.
-                    preview = await build_action_preview(tool_obj, args, ctx)
-                    pending = build_gated_pending_action(
-                        tool_name=tc.name,
-                        tool_call_id=tc.id or "",
-                        arguments=args,
-                        proposed=proposed,
-                        preview=preview,
-                    )
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                    trace.append(
-                        event(
-                            LoopPhase.TOOL,
-                            agent=agent_id,
-                            round=round_i,
-                            id=tc.id,
-                            name=tc.name,
-                            args_summary=_args_summary(args),
-                            ok=True,
-                            error=None,
-                            latency_ms=latency_ms,
-                            hitl_pause=True,
-                            output_preview="paused_for_human",
-                        )
-                    )
-                    raise RunPaused(
-                        reason=reason,
-                        pending_action=pending,
-                        agent_id=agent_id,
-                        tool_name=tc.name,
-                        tool_call_id=tc.id,
-                        step_index=step_index,
-                        step_goal=goal,
-                    )
-                if not allowed:
-                    ok, output, error = False, None, f"tool not allowed: {tc.name}"
-                else:
-                    result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
-                    ok, output, error = result.ok, result.output, result.error
-                latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                schema_failed = (
-                    isinstance(output, dict) and output.get("error") == "schema_validation_failed"
-                )
-
-                payload = {
-                    "ok": ok,
-                    "output": output,
-                    "error": error,
-                }
-                messages.append(
-                    LLMMessage(
-                        role="tool",
-                        content=json.dumps(payload, ensure_ascii=False, default=str),
-                        tool_call_id=tc.id,
-                        name=tc.name,
-                    )
-                )
-                tool_event = event(
-                    LoopPhase.TOOL,
-                    agent=agent_id,
-                    round=round_i,
-                    id=tc.id,
-                    name=tc.name,
-                    args_summary=_args_summary(tc.arguments or {}),
-                    ok=ok,
-                    error=error,
-                    latency_ms=latency_ms,
-                    schema_validation_failed=schema_failed,
-                    tool_rate_limited=(
-                        isinstance(output, dict) and output.get("error") == "tool_rate_limited"
-                    ),
-                    output_preview=_args_summary({"output": output}, limit=400) if ok else None,
-                )
-                if bypass_run_grant:
-                    tool_event["approval_bypassed"] = "run_grant"
-                    record_audit_event(
-                        ctx.tenant_id,
-                        EVENT_TASK_APPROVAL_BYPASSED,
-                        task_id=str(ctx.task_id or ""),
-                        actor="orchestrator",
-                        details={"tool": tc.name, "grant_scope": "run"},
-                    )
-                trace.append(tool_event)
+            await self._apply_specialist_tool_calls(
+                tool_calls,
+                messages=messages,
+                agent_id=agent_id,
+                goal=goal,
+                ctx=ctx,
+                trace=trace,
+                registry=registry,
+                round_i=round_i,
+                step_index=step_index,
+                approved_tools=approved_tools,
+            )
         else:
             # Max rounds exhausted — ask once more without tools for a final answer
             halt = self._note_budget_exceeded(
@@ -1961,6 +1983,163 @@ class Orchestrator:
                 "no textual final answer."
             )
         return answer
+
+    async def _apply_specialist_tool_calls(
+        self,
+        tool_calls: List[ToolCall],
+        *,
+        messages: List[LLMMessage],
+        agent_id: str,
+        goal: str,
+        ctx: ToolContext,
+        trace: List[Dict[str, Any]],
+        registry: ToolRegistry,
+        round_i: int,
+        step_index: int,
+        approved_tools: Optional[List[str]] = None,
+    ) -> None:
+        """Run one assistant turn's tool calls, appending observations.
+
+        A gated call raises :class:`RunPaused` with the current specialist
+        window attached so resume can restore prior observations.
+        """
+        for tc in tool_calls:
+            allowed = self._tool_allowed_for_agent(agent_id, tc.name)
+            t0 = time.perf_counter()
+            tool_obj = registry.get(tc.name)
+            granted = approved_tools or []
+            bypass_run_grant = (
+                allowed
+                and tool_obj is not None
+                and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+                and tool_obj.name != REQUEST_RUN_APPROVAL_TOOL
+                and run_grant_covers(tool_obj.name, granted)
+            )
+            if (
+                allowed
+                and tool_obj is not None
+                and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
+                and not bypass_run_grant
+            ):
+                args = tc.arguments if isinstance(tc.arguments, dict) else {}
+                # Schema-harden before pause so bad args never become pending_action.
+                schema_check = registry.validate(tc.name, args)
+                if not schema_check.ok:
+                    ok, output, error = False, schema_check.output, schema_check.error
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    payload = {"ok": ok, "output": output, "error": error}
+                    messages.append(
+                        LLMMessage(
+                            role="tool",
+                            content=json.dumps(payload, ensure_ascii=False, default=str),
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                    )
+                    trace.append(
+                        event(
+                            LoopPhase.TOOL,
+                            agent=agent_id,
+                            round=round_i,
+                            id=tc.id,
+                            name=tc.name,
+                            args_summary=_args_summary(args),
+                            ok=ok,
+                            error=error,
+                            latency_ms=latency_ms,
+                            schema_validation_failed=True,
+                            output_preview=None,
+                        )
+                    )
+                    continue
+                reason = str(args.get("reason") or f"approval required for tool {tc.name}")
+                proposed = args.get("action") if isinstance(args.get("action"), dict) else {}
+                # Preview is computed only at pause. Resume re-invokes the
+                # original ``arguments`` snapshot and must not rebuild or
+                # mutate that object for the execute receipt fingerprint.
+                preview = await build_action_preview(tool_obj, args, ctx)
+                pending = build_gated_pending_action(
+                    tool_name=tc.name,
+                    tool_call_id=tc.id or "",
+                    arguments=args,
+                    proposed=proposed,
+                    preview=preview,
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                trace.append(
+                    event(
+                        LoopPhase.TOOL,
+                        agent=agent_id,
+                        round=round_i,
+                        id=tc.id,
+                        name=tc.name,
+                        args_summary=_args_summary(args),
+                        ok=True,
+                        error=None,
+                        latency_ms=latency_ms,
+                        hitl_pause=True,
+                        output_preview="paused_for_human",
+                    )
+                )
+                raise RunPaused(
+                    reason=reason,
+                    pending_action=pending,
+                    agent_id=agent_id,
+                    tool_name=tc.name,
+                    tool_call_id=tc.id,
+                    step_index=step_index,
+                    step_goal=goal,
+                    specialist_messages=messages,
+                )
+            if not allowed:
+                ok, output, error = False, None, f"tool not allowed: {tc.name}"
+            else:
+                result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
+                ok, output, error = result.ok, result.output, result.error
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            schema_failed = (
+                isinstance(output, dict) and output.get("error") == "schema_validation_failed"
+            )
+
+            payload = {
+                "ok": ok,
+                "output": output,
+                "error": error,
+            }
+            messages.append(
+                LLMMessage(
+                    role="tool",
+                    content=json.dumps(payload, ensure_ascii=False, default=str),
+                    tool_call_id=tc.id,
+                    name=tc.name,
+                )
+            )
+            tool_event = event(
+                LoopPhase.TOOL,
+                agent=agent_id,
+                round=round_i,
+                id=tc.id,
+                name=tc.name,
+                args_summary=_args_summary(tc.arguments or {}),
+                ok=ok,
+                error=error,
+                latency_ms=latency_ms,
+                schema_validation_failed=schema_failed,
+                tool_rate_limited=(
+                    isinstance(output, dict) and output.get("error") == "tool_rate_limited"
+                ),
+                output_preview=_args_summary({"output": output}, limit=400) if ok else None,
+            )
+            if bypass_run_grant:
+                tool_event["approval_bypassed"] = "run_grant"
+                record_audit_event(
+                    ctx.tenant_id,
+                    EVENT_TASK_APPROVAL_BYPASSED,
+                    task_id=str(ctx.task_id or ""),
+                    actor="orchestrator",
+                    details={"tool": tc.name, "grant_scope": "run"},
+                )
+            trace.append(tool_event)
 
     def _compact_specialist_messages(
         self,
