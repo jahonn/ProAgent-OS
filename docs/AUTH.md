@@ -18,6 +18,8 @@ No client secret belongs in this repository. This sketch does not read one.
 
 `GET /api/v1/tenants/me` includes `role`. `GET /api/v1/tenants` (admin) includes `role` and still omits the secret. `GET /health` includes `auth_mode`.
 
+A2A JSON-RPC accepts the same `Authorization: Bearer` or `X-API-Key` credentials as `/api/v1`. Discovery cards are public and omit tenant secrets. The admin key cannot create A2A tasks. Named scoped keys must include `task.write` to send or cancel and `task.read` to fetch. A missing permission returns JSON-RPC `-32003`. Cross-tenant task ids return `-32001`.
+
 A tenant key is `tenant_operator` until an admin sets an override:
 
 ```bash
@@ -67,6 +69,9 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `POST /api/v1/monitors`, `POST .../run`, `POST .../enable` | `monitor.write` (scoped keys) | 403 for a scoped key without that scope |
 | `POST /api/v1/metrics/outcomes` | `task.write` (scoped keys) | 403 for a scoped key without that scope |
 | `POST /api/v1/skills/{id}/invoke` | `task.run` (scoped keys) | 403 for a scoped key without that scope |
+| `POST /api/v1/a2a` `message/send`, `tasks/send`, `message/stream`, `tasks/sendSubscribe`, `tasks/cancel` | `task.write` | JSON-RPC `-32003` |
+| `POST /api/v1/a2a` `tasks/get` | `task.read` | JSON-RPC `-32003` |
+| `GET /.well-known/agent.json`, `GET /.well-known/agent-card.json` | none (public card) | HTTP 404 when `PROAGENT_A2A_ENABLED=false` |
 | `GET /api/v1/prompts`, `GET .../versions`, `POST .../resolve` | `prompt.read` | allowed |
 | `POST /api/v1/prompts/{name}/versions`, `POST .../promote`, `POST .../rollback`, `PUT .../canary`, `DELETE /api/v1/prompts/{name}` | `prompt.write` | 403 |
 | `GET /api/v1/dlp/policy`, `POST /api/v1/dlp/test` | `dlp.read` | allowed |

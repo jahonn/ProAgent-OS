@@ -129,6 +129,9 @@ def _isolate_db(tmp_path, monkeypatch):
     # Recurring task-schedule poller stays off so pytest does not fire due rows.
     monkeypatch.setenv("PROAGENT_SCHEDULER_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SCHEDULER_POLL_SECONDS", "15")
+    # A2A protocol server stays off so existing REST tests keep 404 on discovery.
+    monkeypatch.setenv("PROAGENT_A2A_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_A2A_PUBLIC_URL", "")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")

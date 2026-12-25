@@ -793,5 +793,27 @@ curl -s "http://localhost:8080/api/v1/feedback/export?format=dpo" \
 
 `eval_jsonl` rows include `task_id`, `goal`/`input`, `actual_output`, `expected_output`, scores, and the prompt-version snapshot. `openai_sft` uses `expected_output` when present, otherwise the task result. `dpo` keeps only rows that have both a golden answer and an actual output. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
+## 23. Opt-in A2A protocol server
+
+Leave `PROAGENT_A2A_ENABLED=false` (default) to keep discovery and `/api/v1/a2a` at HTTP 404. When enabled, any A2A client can fetch the public Agent Card and send JSON-RPC with a tenant key.
+
+```bash
+export PROAGENT_A2A_ENABLED=true
+# optional: export PROAGENT_A2A_PUBLIC_URL=https://agents.example.com
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+```bash
+curl -s http://localhost:8080/.well-known/agent.json
+
+curl -s -X POST http://localhost:8080/api/v1/a2a \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m1","parts":[{"kind":"text","text":"Summarize conversion risks"}]}}}'
+```
+
+`message/send` blocks until the task completes, pauses for HITL (`status.state` `input-required`), or fails. Set `"configuration":{"blocking":false}` to return immediately and poll with `tasks/get`. `message/stream` returns `text/event-stream` JSON-RPC events. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
+
+
 
 
