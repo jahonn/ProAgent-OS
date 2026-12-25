@@ -38,7 +38,10 @@ from proagent_os.harness.hitl import (
 from proagent_os.harness.context_compaction import (
     compact_llm_messages,
     log_compaction_stats,
-    policy_from_settings,
+)
+from proagent_os.harness.context_policy import (
+    policy_from_resolved_config,
+    resolve_context_compaction_config,
 )
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
@@ -1524,7 +1527,11 @@ class Orchestrator:
         answer = ""
         for round_i in range(self.max_tool_rounds):
             wire = self._compact_specialist_messages(
-                messages, trace, agent_id=agent_id, round_i=round_i
+                messages,
+                trace,
+                agent_id=agent_id,
+                round_i=round_i,
+                tenant_id=ctx.tenant_id,
             )
             resp = await self.llm.chat(wire, tools=schemas or None, tool_choice="auto" if schemas else None)
             tool_calls = list(resp.tool_calls or [])
@@ -1704,6 +1711,7 @@ class Orchestrator:
                 trace,
                 agent_id=agent_id,
                 round_i=self.max_tool_rounds,
+                tenant_id=ctx.tenant_id,
             )
             resp = await self.llm.chat(
                 wire,
@@ -1741,14 +1749,17 @@ class Orchestrator:
         *,
         agent_id: str,
         round_i: int,
+        tenant_id: str = "",
     ) -> List[LLMMessage]:
         """Return the LLM window for this specialist turn.
 
         The in-memory ``messages`` list stays complete so later rounds can
         append tool results. Compaction is a pure view: default
-        ``PROAGENT_CONTEXT_COMPACT_MAX_CHARS=0`` is a no-op.
+        ``PROAGENT_CONTEXT_COMPACT_MAX_CHARS=0`` is a no-op unless this
+        tenant stored an enabling override.
         """
-        policy = policy_from_settings(get_settings())
+        config = resolve_context_compaction_config(tenant_id)
+        policy = policy_from_resolved_config(config)
         if not policy.enabled:
             return messages
         compacted, stats = compact_llm_messages(messages, policy)
@@ -1766,6 +1777,11 @@ class Orchestrator:
                     chars_before=stats.chars_before,
                     chars_after=stats.chars_after,
                     chars_saved=stats.chars_saved,
+                    tokens_before=stats.tokens_before,
+                    tokens_after=stats.tokens_after,
+                    tokens_saved=stats.tokens_saved,
+                    tokenizer_backend=stats.tokenizer_backend,
+                    max_tokens=policy.max_tokens,
                 )
             )
         return compacted

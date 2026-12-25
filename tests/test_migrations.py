@@ -48,6 +48,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (9, "0009_tenant_approval_policies", "applied"),
         (10, "0010_hitl_run_leases", "applied"),
         (11, "0011_task_audit_log", "applied"),
+        (12, "0012_tenant_context_policies", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -71,6 +72,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "task_audit_events",
         "idx_task_audit_events_tenant_created",
         "idx_task_audit_events_task_created",
+        "tenant_context_policies",
     ):
         assert required in names
     assert "kb_vec_index" not in names
@@ -93,6 +95,17 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         "auth_method",
         "details_json",
         "created_at",
+    }
+    context_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(tenant_context_policies)")}
+    assert context_cols == {
+        "tenant_id",
+        "enabled",
+        "max_tokens",
+        "keep_recent_groups",
+        "observation_max_chars",
+        "tokenizer",
+        "updated_at",
+        "updated_by",
     }
 
     db.insert(
@@ -169,6 +182,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (9, "0009_tenant_approval_policies", "applied"),
         (10, "0010_hitl_run_leases", "applied"),
         (11, "0011_task_audit_log", "applied"),
+        (12, "0012_tenant_context_policies", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -181,6 +195,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
     assert "tenant_role_overrides" in _names(db)
     assert "hitl_run_leases" in _names(db)
     assert "task_audit_events" in _names(db)
+    assert "tenant_context_policies" in _names(db)
     lease_cols = {row["name"] for row in db.fetchall("PRAGMA table_info(hitl_run_leases)")}
     assert lease_cols == {"task_id", "owner_id", "fence_token", "acquired_at", "expires_at"}
     assert "sqlite_vec" not in sys.modules
@@ -238,6 +253,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (9, "applied"),
         (10, "applied"),
         (11, "applied"),
+        (12, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -248,7 +264,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -354,11 +370,13 @@ def test_version_2_database_applies_later_migrations():
         (9, "0009_tenant_approval_policies", "applied"),
         (10, "0010_hitl_run_leases", "applied"),
         (11, "0011_task_audit_log", "applied"),
+        (12, "0012_tenant_context_policies", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
     assert "hitl_run_leases" in _names(db)
     assert "task_audit_events" in _names(db)
+    assert "tenant_context_policies" in _names(db)
     assert "idx_usage_events_tenant_kind" in _names(db)
     assert "tenant_role_overrides" in _names(db)
     assert "idx_tasks_tenant_status" in _names(db)
@@ -381,4 +399,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0009_tenant_approval_policies" in out
     assert "0010_hitl_run_leases" in out
     assert "0011_task_audit_log" in out
+    assert "0012_tenant_context_policies" in out
     assert str(get_db().path) in out

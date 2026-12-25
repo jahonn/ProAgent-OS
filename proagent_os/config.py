@@ -39,10 +39,15 @@ class Settings(BaseSettings):
     # so mock demos and CI keep the full in-memory tool history. A positive
     # character budget prunes old bulky tool results and, if still over budget,
     # folds older atomic tool-call groups. See docs/ARCHITECTURE.md.
+    context_compact_enabled: bool = False
     context_compact_max_chars: int = 0
+    context_compact_max_tokens: int = 0
     context_compact_keep_recent_groups: int = 4
     context_compact_max_tool_result_chars: int = 2000
     context_compact_preview_chars: int = 240
+    # auto: try optional tiktoken, else the character heuristic.
+    # heuristic: character count only. tiktoken: same as auto (falls back).
+    context_compact_tokenizer: Literal["auto", "heuristic", "tiktoken"] = "auto"
     # Validate tool arguments against each tool's JSON schema before run
     # (OpenAI FunctionTool / Anthropic tool_use style). On failure the tool
     # does not execute; the specialist sees a structured observation.
@@ -197,6 +202,7 @@ class Settings(BaseSettings):
         "auth_mode",
         "compaction_summarizer",
         "eval_judge",
+        "context_compact_tokenizer",
         mode="before",
     )
     @classmethod
@@ -224,10 +230,52 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
+    @field_validator("context_compact_enabled", mode="before")
+    @classmethod
+    def _coerce_context_compact_enabled(cls, value: object) -> object:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off"}:
+                return False
+        return False
+
     @field_validator("context_compact_max_chars", mode="before")
     @classmethod
     def _coerce_context_compact_max_chars(cls, value: object) -> object:
         # Invalid / negative / empty → disabled (0). Keep startup alive.
+        if value is None or value == "":
+            return 0
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 0
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return 0
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
+
+    @field_validator("context_compact_max_tokens", mode="before")
+    @classmethod
+    def _coerce_context_compact_max_tokens(cls, value: object) -> object:
+        # Invalid / negative / empty → unused (0). Keep startup alive.
         if value is None or value == "":
             return 0
         if isinstance(value, bool):

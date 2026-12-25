@@ -304,12 +304,18 @@ def test_settings_default_disabled_and_invalid_values_clamp(monkeypatch):
     from proagent_os.config import get_settings
 
     monkeypatch.delenv("PROAGENT_CONTEXT_COMPACT_MAX_CHARS", raising=False)
+    monkeypatch.delenv("PROAGENT_CONTEXT_COMPACT_ENABLED", raising=False)
+    monkeypatch.delenv("PROAGENT_CONTEXT_COMPACT_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("PROAGENT_CONTEXT_COMPACT_TOKENIZER", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
+    assert settings.context_compact_enabled is False
     assert settings.context_compact_max_chars == 0
+    assert settings.context_compact_max_tokens == 0
     assert settings.context_compact_keep_recent_groups == 4
     assert settings.context_compact_max_tool_result_chars == 2000
     assert settings.context_compact_preview_chars == 240
+    assert settings.context_compact_tokenizer == "auto"
 
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_MAX_CHARS", "-12")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_KEEP_RECENT_GROUPS", "0")
