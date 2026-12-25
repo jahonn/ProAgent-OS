@@ -70,10 +70,13 @@ def _isolate_db(tmp_path, monkeypatch):
     # Default extractive: compaction tests stay offline unless a case opts into llm.
     monkeypatch.setenv("PROAGENT_COMPACTION_SUMMARIZER", "extractive")
     # Specialist-loop context compaction stays off unless a case opts in.
+    monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_MAX_CHARS", "0")
+    monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_MAX_TOKENS", "0")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_KEEP_RECENT_GROUPS", "4")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_MAX_TOOL_RESULT_CHARS", "2000")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_PREVIEW_CHARS", "240")
+    monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_TOKENIZER", "auto")
     # Outer replan stub: default off so existing tests keep zero extra plan calls.
     monkeypatch.setenv("PROAGENT_REPLAN_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_REPLAN_MAX", "1")

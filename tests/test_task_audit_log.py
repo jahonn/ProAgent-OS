@@ -192,7 +192,7 @@ def test_migration_creates_audit_table_and_is_idempotent():
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 11
+    assert versions[-1] == 12
     with db.connect() as conn:
         again = apply_migrations(conn)
     assert again == []
@@ -201,6 +201,12 @@ def test_migration_creates_audit_table_and_is_idempotent():
             "SELECT name FROM schema_migrations WHERE version=11"
         )["name"]
         == "0011_task_audit_log"
+    )
+    assert (
+        get_db().fetchone(
+            "SELECT name FROM schema_migrations WHERE version=12"
+        )["name"]
+        == "0012_tenant_context_policies"
     )
 
 

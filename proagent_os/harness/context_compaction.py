@@ -13,8 +13,13 @@ every immediately following matching ``role == "tool"`` response, so
 OpenAI-compatible APIs never see an unpaired ``tool_call_id``.
 
 ``compact_messages`` is pure and deterministic: it copies inputs and does not
-mutate the caller's dicts. ``max_context_chars <= 0`` disables the pass
-(the process default), so mock demos and CI stay unchanged.
+mutate the caller's dicts. ``max_context_chars <= 0`` and ``max_tokens <= 0``
+disable the pass (the process default), so mock demos and CI stay unchanged.
+
+Token counting is optional. ``estimate_tokens`` / ``estimate_messages_tokens``
+use a fast character heuristic unless ``tiktoken`` is installed and the
+requested tokenizer is ``auto`` or ``tiktoken``. A missing or failing
+``tiktoken`` import falls back to the heuristic without raising.
 
 See docs/ARCHITECTURE.md.
 """
@@ -35,6 +40,12 @@ COMPACTED_STEPS_ROLE = "user"
 _DEFAULT_KEEP_RECENT_GROUPS = 4
 _DEFAULT_MAX_TOOL_RESULT_CHARS = 2000
 _DEFAULT_PREVIEW_CHARS = 240
+_TOKENIZERS = frozenset({"auto", "heuristic", "tiktoken"})
+_TIKTOKEN_FALLBACK_ENCODING = "cl100k_base"
+
+_tiktoken_module: Any = None
+_tiktoken_load_attempted = False
+_encoding_cache: Dict[str, Any] = {}
 _MIN_SUMMARY_CHARS = 64
 
 
@@ -42,16 +53,23 @@ _MIN_SUMMARY_CHARS = 64
 class ContextCompactionPolicy:
     """Thresholds for tool-loop observation pruning and middle-group folding.
 
-    ``max_context_chars <= 0`` disables compaction entirely.
+    Compaction is off unless ``max_tokens > 0`` or ``max_context_chars > 0``.
+    A positive ``max_tokens`` budget is counted with ``tokenizer``. The
+    historical character budget still applies when ``max_tokens`` is 0.
     """
 
     max_context_chars: int = 0
     keep_recent_groups: int = _DEFAULT_KEEP_RECENT_GROUPS
     max_tool_result_chars: int = _DEFAULT_MAX_TOOL_RESULT_CHARS
     preview_chars: int = _DEFAULT_PREVIEW_CHARS
+    max_tokens: int = 0
+    tokenizer: str = "auto"
+    model: Optional[str] = None
+    enabled_override: Optional[bool] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "max_context_chars", _clamp_max_context_chars(self.max_context_chars))
+        object.__setattr__(self, "max_tokens", _clamp_max_tokens(self.max_tokens))
         object.__setattr__(
             self,
             "keep_recent_groups",
@@ -71,10 +89,22 @@ class ContextCompactionPolicy:
             "preview_chars",
             _clamp_positive_int(self.preview_chars, default=_DEFAULT_PREVIEW_CHARS, minimum=1),
         )
+        object.__setattr__(self, "tokenizer", normalize_tokenizer(self.tokenizer))
+        if self.model is not None:
+            object.__setattr__(self, "model", str(self.model) or None)
+
+    @property
+    def uses_token_budget(self) -> bool:
+        return self.max_tokens > 0
 
     @property
     def enabled(self) -> bool:
-        return self.max_context_chars > 0
+        if self.enabled_override is False:
+            return False
+        has_budget = self.max_tokens > 0 or self.max_context_chars > 0
+        if self.enabled_override is True:
+            return has_budget
+        return has_budget
 
 
 @dataclass(frozen=True)
@@ -87,12 +117,26 @@ class CompactionStats:
     chars_before: int
     chars_after: int
     chars_saved: int
+    tokens_before: int = 0
+    tokens_after: int = 0
+    tokens_saved: int = 0
+    tokenizer_backend: str = "heuristic"
 
 
 def policy_from_settings(settings: Any) -> ContextCompactionPolicy:
     """Build a policy from a Settings-like object."""
+    max_chars = getattr(settings, "context_compact_max_chars", 0)
+    max_tokens = getattr(settings, "context_compact_max_tokens", 0)
+    enabled_flag = getattr(settings, "context_compact_enabled", False)
+    # Historical behavior: a positive MAX_CHARS budget enables the pass even
+    # when the newer ENABLED flag is unset / false.
+    enabled_override: Optional[bool]
+    if enabled_flag or _clamp_max_context_chars(max_chars) > 0 or _clamp_max_tokens(max_tokens) > 0:
+        enabled_override = True
+    else:
+        enabled_override = False
     return ContextCompactionPolicy(
-        max_context_chars=getattr(settings, "context_compact_max_chars", 0),
+        max_context_chars=max_chars,
         keep_recent_groups=getattr(
             settings, "context_compact_keep_recent_groups", _DEFAULT_KEEP_RECENT_GROUPS
         ),
@@ -100,6 +144,10 @@ def policy_from_settings(settings: Any) -> ContextCompactionPolicy:
             settings, "context_compact_max_tool_result_chars", _DEFAULT_MAX_TOOL_RESULT_CHARS
         ),
         preview_chars=getattr(settings, "context_compact_preview_chars", _DEFAULT_PREVIEW_CHARS),
+        max_tokens=max_tokens,
+        tokenizer=getattr(settings, "context_compact_tokenizer", "auto"),
+        model=getattr(settings, "llm_model", None),
+        enabled_override=enabled_override,
     )
 
 
@@ -113,6 +161,9 @@ def compact_messages(
     """
     copied = [_copy_message(m) for m in messages]
     chars_before = total_chars(copied)
+    tokens_before, backend = estimate_messages_tokens(
+        copied, tokenizer=policy.tokenizer, model=policy.model
+    )
     if not policy.enabled:
         return copied, _stats(
             compacted=False,
@@ -120,13 +171,16 @@ def compact_messages(
             groups=0,
             before=chars_before,
             after=chars_before,
+            tokens_before=tokens_before,
+            tokens_after=tokens_before,
+            tokenizer_backend=backend,
         )
 
     groups = group_atomic_messages(copied)
     prefix_end, suffix_start = _pinned_bounds(groups, policy.keep_recent_groups)
 
     pruned = 0
-    over_budget = chars_before > policy.max_context_chars
+    over_budget = _over_budget(copied, policy, chars=chars_before, tokens=tokens_before)
     oversized_old = _has_oversized_old_tool_result(
         groups, prefix_end, suffix_start, policy.max_tool_result_chars
     )
@@ -135,15 +189,22 @@ def compact_messages(
 
     folded = 0
     after_tier1 = _flatten(groups)
-    if total_chars(after_tier1) > policy.max_context_chars:
+    after_tier1_chars = total_chars(after_tier1)
+    after_tier1_tokens, backend = estimate_messages_tokens(
+        after_tier1, tokenizer=policy.tokenizer, model=policy.model
+    )
+    if _over_budget(after_tier1, policy, chars=after_tier1_chars, tokens=after_tier1_tokens):
         folded = _fold_middle_groups(groups, prefix_end, suffix_start, policy)
         # Bounds shift after a fold: prefix stays, one summary group is inserted,
         # suffix is unchanged. Recompute so a later shrink still sees the tail.
         prefix_end, suffix_start = _pinned_bounds(groups, policy.keep_recent_groups)
 
     out = _flatten(groups)
-    out = _cap_summary_to_budget(out, policy.max_context_chars)
+    out = _cap_summary_to_budget(out, policy)
     chars_after = total_chars(out)
+    tokens_after, backend = estimate_messages_tokens(
+        out, tokenizer=policy.tokenizer, model=policy.model
+    )
     compacted = pruned > 0 or folded > 0 or chars_after < chars_before
     return out, _stats(
         compacted=compacted,
@@ -151,6 +212,9 @@ def compact_messages(
         groups=folded,
         before=chars_before,
         after=chars_after,
+        tokens_before=tokens_before,
+        tokens_after=tokens_after,
+        tokenizer_backend=backend,
     )
 
 
@@ -201,6 +265,69 @@ def total_chars(messages: Sequence[Mapping[str, Any]]) -> int:
     for msg in messages:
         total += _message_chars(msg)
     return total
+
+
+def normalize_tokenizer(value: Any) -> str:
+    """Return ``auto``, ``heuristic``, or ``tiktoken``. Unknown values become ``auto``."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TOKENIZERS:
+            return text
+    return "auto"
+
+
+def reset_token_estimator_cache() -> None:
+    """Drop cached tiktoken encodings. Tests use this after monkeypatching."""
+    global _tiktoken_module, _tiktoken_load_attempted
+    _tiktoken_module = None
+    _tiktoken_load_attempted = False
+    _encoding_cache.clear()
+
+
+def estimate_tokens(
+    text: Any,
+    *,
+    tokenizer: str = "auto",
+    model: Optional[str] = None,
+) -> Tuple[int, str]:
+    """Return ``(token_count, backend_used)`` for one string.
+
+    ``heuristic`` counts characters (the historical fast estimator).
+    ``auto`` and ``tiktoken`` try a lazy ``tiktoken`` import and fall back
+    to the heuristic when the package is missing or encoding fails.
+    """
+    payload = "" if text is None else str(text)
+    requested = normalize_tokenizer(tokenizer)
+    if requested != "heuristic":
+        counted = _tiktoken_count(payload, model=model)
+        if counted is not None:
+            return counted, "tiktoken"
+    return len(payload), "heuristic"
+
+
+def estimate_messages_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tokenizer: str = "auto",
+    model: Optional[str] = None,
+) -> Tuple[int, str]:
+    """Return ``(token_count, backend_used)`` for a specialist message window."""
+    requested = normalize_tokenizer(tokenizer)
+    if requested == "heuristic":
+        return total_chars(messages), "heuristic"
+
+    encoding = _tiktoken_encoding(model)
+    if encoding is None:
+        return total_chars(messages), "heuristic"
+
+    total = 0
+    try:
+        for msg in messages:
+            total += _tiktoken_message_tokens(msg, encoding)
+        return total, "tiktoken"
+    except Exception:
+        logger.debug("tiktoken message count failed; falling back to heuristic")
+        return total_chars(messages), "heuristic"
 
 
 def llm_messages_to_dicts(messages: Sequence[Any]) -> List[Dict[str, Any]]:
@@ -297,8 +424,12 @@ def _stats(
     groups: int,
     before: int,
     after: int,
+    tokens_before: int = 0,
+    tokens_after: int = 0,
+    tokenizer_backend: str = "heuristic",
 ) -> CompactionStats:
     saved = max(0, before - after)
+    token_saved = max(0, tokens_before - tokens_after)
     return CompactionStats(
         compacted=compacted,
         pruned_tool_results=pruned,
@@ -306,6 +437,10 @@ def _stats(
         chars_before=before,
         chars_after=after,
         chars_saved=saved,
+        tokens_before=tokens_before,
+        tokens_after=tokens_after,
+        tokens_saved=token_saved,
+        tokenizer_backend=tokenizer_backend or "heuristic",
     )
 
 
@@ -314,6 +449,102 @@ def _clamp_max_context_chars(value: Any) -> int:
     if parsed is None or parsed <= 0:
         return 0
     return parsed
+
+
+def _clamp_max_tokens(value: Any) -> int:
+    parsed = _parse_int(value, default=0)
+    if parsed is None or parsed <= 0:
+        return 0
+    return parsed
+
+
+def _over_budget(
+    messages: Sequence[Mapping[str, Any]],
+    policy: ContextCompactionPolicy,
+    *,
+    chars: Optional[int] = None,
+    tokens: Optional[int] = None,
+) -> bool:
+    if policy.uses_token_budget:
+        count = tokens
+        if count is None:
+            count, _backend = estimate_messages_tokens(
+                messages, tokenizer=policy.tokenizer, model=policy.model
+            )
+        return count > policy.max_tokens
+    used = chars if chars is not None else total_chars(messages)
+    return used > policy.max_context_chars
+
+
+def _load_tiktoken() -> Any:
+    """Lazy-import tiktoken. Missing or broken installs return ``None``."""
+    global _tiktoken_module, _tiktoken_load_attempted
+    if _tiktoken_load_attempted:
+        return _tiktoken_module
+    _tiktoken_load_attempted = True
+    try:
+        import tiktoken  # type: ignore[import-not-found]
+    except Exception:
+        _tiktoken_module = None
+        return None
+    _tiktoken_module = tiktoken
+    return tiktoken
+
+
+def _tiktoken_encoding(model: Optional[str]) -> Any:
+    module = _load_tiktoken()
+    if module is None:
+        return None
+    cache_key = str(model or "") + "|" + _TIKTOKEN_FALLBACK_ENCODING
+    cached = _encoding_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    encoding = None
+    if model:
+        try:
+            encoding = module.encoding_for_model(str(model))
+        except Exception:
+            encoding = None
+    if encoding is None:
+        try:
+            encoding = module.get_encoding(_TIKTOKEN_FALLBACK_ENCODING)
+        except Exception:
+            return None
+    _encoding_cache[cache_key] = encoding
+    return encoding
+
+
+def _tiktoken_count(text: str, *, model: Optional[str]) -> Optional[int]:
+    encoding = _tiktoken_encoding(model)
+    if encoding is None:
+        return None
+    try:
+        encoded = encoding.encode(text)
+        return len(encoded)
+    except Exception:
+        logger.debug("tiktoken encode failed; falling back to heuristic")
+        return None
+
+
+def _tiktoken_message_tokens(msg: Mapping[str, Any], encoding: Any) -> int:
+    parts: List[str] = [str(msg.get("role") or "")]
+    content = msg.get("content")
+    if content is not None:
+        parts.append(str(content))
+    tool_calls = msg.get("tool_calls")
+    if tool_calls:
+        try:
+            parts.append(json.dumps(tool_calls, ensure_ascii=False, default=str))
+        except TypeError:
+            parts.append(str(tool_calls))
+    if msg.get("tool_call_id"):
+        parts.append(str(msg.get("tool_call_id")))
+    if msg.get("name"):
+        parts.append(str(msg.get("name")))
+    total = 0
+    for part in parts:
+        total += len(encoding.encode(part))
+    return total
 
 
 def _clamp_positive_int(value: Any, *, default: int, minimum: int) -> int:
@@ -594,7 +825,10 @@ def _build_summary_message(
     if tool_count:
         lines.append(f"- folded_tool_results={tool_count}")
     body = "\n".join(lines)
-    cap = max(_MIN_SUMMARY_CHARS, policy.max_context_chars)
+    if policy.uses_token_budget:
+        cap = max(_MIN_SUMMARY_CHARS, policy.max_tokens)
+    else:
+        cap = max(_MIN_SUMMARY_CHARS, policy.max_context_chars)
     if len(body) > cap:
         body = body[: cap - 1] + "…"
     return {"role": COMPACTED_STEPS_ROLE, "content": body}
@@ -667,18 +901,43 @@ def _tool_outcome_line(msg: Mapping[str, Any], preview_chars: int) -> str:
     return " ".join(str(b) for b in bits if b != "")
 
 
-def _cap_summary_to_budget(messages: List[Dict[str, Any]], max_chars: int) -> List[Dict[str, Any]]:
-    if max_chars <= 0 or total_chars(messages) <= max_chars:
-        return messages
+def _cap_summary_to_budget(
+    messages: List[Dict[str, Any]], policy: ContextCompactionPolicy
+) -> List[Dict[str, Any]]:
+    if policy.uses_token_budget:
+        tokens, _backend = estimate_messages_tokens(
+            messages, tokenizer=policy.tokenizer, model=policy.model
+        )
+        if tokens <= policy.max_tokens:
+            return messages
+        limit = policy.max_tokens
+        measure = lambda rows: estimate_messages_tokens(  # noqa: E731
+            rows, tokenizer=policy.tokenizer, model=policy.model
+        )[0]
+    else:
+        if policy.max_context_chars <= 0 or total_chars(messages) <= policy.max_context_chars:
+            return messages
+        limit = policy.max_context_chars
+        measure = total_chars
     for i, msg in enumerate(messages):
         if not _is_compacted_summary(msg):
             continue
-        overflow = total_chars(messages) - max_chars
+        overflow = measure(messages) - limit
         content = str(msg.get("content") or "")
         keep = max(_MIN_SUMMARY_CHARS, len(content) - overflow)
         if keep < len(content):
             trimmed = content[: max(_MIN_SUMMARY_CHARS, keep - 1)] + "…"
             messages[i] = {**msg, "content": trimmed}
+        # Token counts are not 1:1 with characters; shrink until the window fits
+        # or the summary hits the minimum length.
+        guard = 0
+        while measure(messages) > limit and guard < 32:
+            content = str(messages[i].get("content") or "")
+            if len(content) <= _MIN_SUMMARY_CHARS:
+                break
+            cut = max(_MIN_SUMMARY_CHARS, len(content) - max(1, measure(messages) - limit) - 1)
+            messages[i] = {**messages[i], "content": content[:cut] + "…"}
+            guard += 1
         break
     return messages
 
@@ -735,11 +994,13 @@ def log_compaction_stats(stats: CompactionStats, *, agent: str = "", round_i: Op
         extra += f" round={round_i}"
     logger.info(
         "context_compacted pruned_tool_results=%s compacted_groups=%s chars_saved=%s "
-        "chars_before=%s chars_after=%s%s",
+        "chars_before=%s chars_after=%s tokens_saved=%s tokenizer_backend=%s%s",
         stats.pruned_tool_results,
         stats.compacted_groups,
         stats.chars_saved,
         stats.chars_before,
         stats.chars_after,
+        stats.tokens_saved,
+        stats.tokenizer_backend,
         extra,
     )

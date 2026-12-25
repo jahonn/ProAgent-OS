@@ -9,15 +9,24 @@ from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.audit import (
     EVENT_TENANT_APPROVAL_POLICY_DELETED,
     EVENT_TENANT_APPROVAL_POLICY_UPDATED,
+    EVENT_TENANT_CONTEXT_POLICY_DELETED,
+    EVENT_TENANT_CONTEXT_POLICY_UPDATED,
     clamp_audit_limit,
     list_tenant_audit_events,
     record_principal_audit_event,
+)
+from proagent_os.harness.context_policy import (
+    delete_tenant_context_policy,
+    get_tenant_context_policy,
+    resolve_context_compaction_config,
+    set_tenant_context_policy,
 )
 from proagent_os.keys import audit_issued, log_key_action, mint_api_key, revoke_tenant_key, rotate_tenant_key
 from proagent_os.models.schemas import (
     ApiKeyRevokeOut,
     ApiKeyRotateOut,
     TenantApprovalPolicyUpdate,
+    TenantContextPolicyUpdate,
     TenantCreate,
     TenantOut,
     TenantRoleUpdate,
@@ -82,6 +91,26 @@ def _approval_policy_payload(tenant_id: str) -> dict:
         "global_patterns": patterns_from_policy(global_policy),
         "updated_at": None if override is None else override["updated_at"],
         "updated_by": None if override is None else override["updated_by"],
+    }
+
+
+def _context_policy_payload(tenant_id: str) -> dict:
+    override = get_tenant_context_policy(tenant_id)
+    effective = resolve_context_compaction_config(tenant_id)
+    public_effective = {
+        "enabled": effective["enabled"],
+        "max_tokens": effective["max_tokens"],
+        "max_context_chars": effective["max_context_chars"],
+        "keep_recent_groups": effective["keep_recent_groups"],
+        "observation_max_chars": effective["observation_max_chars"],
+        "preview_chars": effective["preview_chars"],
+        "tokenizer": effective["tokenizer"],
+        "tokenizer_backend": effective["tokenizer_backend"],
+    }
+    return {
+        "tenant_id": tenant_id,
+        "override": override,
+        "effective": public_effective,
     }
 
 
@@ -248,6 +277,98 @@ def delete_tenant_approval_policy_route(tenant_id: str, tenant: TenantDep) -> di
         },
     )
     return _approval_policy_payload(tenant_id)
+
+
+@router.get("/{tenant_id}/context-policy")
+def get_tenant_context_policy_route(tenant_id: str, tenant: TenantDep) -> dict:
+    """Return the tenant override and the effective compaction config."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_READ)
+    return _context_policy_payload(tenant_id)
+
+
+@router.put("/{tenant_id}/context-policy")
+def put_tenant_context_policy_route(
+    tenant_id: str, body: TenantContextPolicyUpdate, tenant: TenantDep
+) -> dict:
+    """Save a tenant context-compaction override.
+
+    ``null`` on a nullable field inherits the process-wide default.
+    ``enabled=false`` disables compaction for this tenant even when the
+    global budget is on.
+    """
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    actor = _audit_actor(tenant)
+    try:
+        stored = set_tenant_context_policy(
+            tenant_id,
+            enabled=body.enabled,
+            max_tokens=body.max_tokens,
+            keep_recent_groups=body.keep_recent_groups,
+            observation_max_chars=body.observation_max_chars,
+            tokenizer=body.tokenizer,
+            updated_by=actor,
+        )
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    logger.info(
+        "tenant_context_policy_updated tenant_id=%s actor=%s enabled=%s max_tokens=%s tokenizer=%s",
+        tenant_id,
+        actor,
+        stored.get("enabled"),
+        stored.get("max_tokens"),
+        stored.get("tokenizer"),
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_CONTEXT_POLICY_UPDATED,
+        tenant_id=tenant_id,
+        details={
+            "enabled": stored.get("enabled"),
+            "max_tokens": stored.get("max_tokens"),
+            "keep_recent_groups": stored.get("keep_recent_groups"),
+            "observation_max_chars": stored.get("observation_max_chars"),
+            "tokenizer": stored.get("tokenizer"),
+        },
+    )
+    return _context_policy_payload(tenant_id)
+
+
+@router.delete("/{tenant_id}/context-policy")
+def delete_tenant_context_policy_route(tenant_id: str, tenant: TenantDep) -> dict:
+    """Drop the override so this tenant uses the global defaults again."""
+    _require_tenant_scope(tenant_id, tenant)
+    enforce(tenant, Permission.TENANT_POLICY_WRITE)
+    actor = _audit_actor(tenant)
+    previous = get_tenant_context_policy(tenant_id)
+    try:
+        deleted = delete_tenant_context_policy(tenant_id)
+    except KeyError as exc:
+        raise _missing_tenant(exc) from None
+    logger.info(
+        "tenant_context_policy_deleted tenant_id=%s actor=%s deleted=%s",
+        tenant_id,
+        actor,
+        deleted,
+    )
+    record_principal_audit_event(
+        tenant,
+        EVENT_TENANT_CONTEXT_POLICY_DELETED,
+        tenant_id=tenant_id,
+        details={
+            "enabled": None if previous is None else previous.get("enabled"),
+            "max_tokens": None if previous is None else previous.get("max_tokens"),
+            "keep_recent_groups": None if previous is None else previous.get("keep_recent_groups"),
+            "observation_max_chars": None
+            if previous is None
+            else previous.get("observation_max_chars"),
+            "tokenizer": None if previous is None else previous.get("tokenizer"),
+        },
+    )
+    return _context_policy_payload(tenant_id)
 
 
 @router.get("/{tenant_id}/audit")

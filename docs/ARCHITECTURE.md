@@ -57,7 +57,9 @@ in `Orchestrator._run_specialist`; the phase constants make it inspectable.
 Before each specialist model call, optional boundary-aware context compaction
 can prune old bulky tool observations and fold older atomic tool-call groups
 so the window stays bounded. Default `PROAGENT_CONTEXT_COMPACT_MAX_CHARS=0`
-leaves the in-memory loop unchanged. See the section below.
+and `PROAGENT_CONTEXT_COMPACT_ENABLED=false` leave the in-memory loop
+unchanged. A tenant may override the budget through
+`tenant_context_policies`. See the section below.
 
 Each `ToolRegistry.invoke` is bounded by a per-tool timeout (default 30s,
 `PROAGENT_TOOL_TIMEOUT_S`). A stall returns a structured `tool_timeout`
@@ -332,11 +334,19 @@ management: drop bulky old observations first, then fold older middle steps
 if the character budget is still exceeded.
 
 The pass is **opt-in**. `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` defaults to `0`
-(disabled), so mock demos and CI keep the full specialist history.
+and `PROAGENT_CONTEXT_COMPACT_ENABLED` defaults to `false`, so mock demos
+and CI keep the full specialist history. A positive
+`PROAGENT_CONTEXT_COMPACT_MAX_CHARS` still enables the historical character
+budget even when `ENABLED` is unset. A tenant row in
+`tenant_context_policies` (migration `0012`) can override `enabled`,
+`max_tokens`, `keep_recent_groups`, `observation_max_chars`, and
+`tokenizer`. `NULL` inherits the process-wide value. `enabled=0` turns
+compaction off for that tenant.
 
 ```mermaid
 flowchart LR
-  hist[Specialist messages] --> off{max chars > 0?}
+  hist[Specialist messages] --> resolve[Resolve tenant policy]
+  resolve --> off{enabled and budget > 0?}
   off -->|no| raw[Send full window]
   off -->|yes| t1[Tier 1: prune old bulky tool results]
   t1 --> budget{Still over budget?}
@@ -347,22 +357,29 @@ flowchart LR
 
 | Piece | Behavior |
 | --- | --- |
-| Trigger | `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` (`0` = off). Tier 1 also runs when an old tool result exceeds `PROAGENT_CONTEXT_COMPACT_MAX_TOOL_RESULT_CHARS` |
+| Trigger | Process-wide `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` / `MAX_TOKENS` / `ENABLED`, plus optional `tenant_context_policies`. Tier 1 also runs when an old tool result exceeds `observation_max_chars` (`PROAGENT_CONTEXT_COMPACT_MAX_TOOL_RESULT_CHARS`) |
+| Token budget | When `max_tokens > 0`, the window is measured with `estimate_messages_tokens`. `tokenizer=heuristic` uses the character estimator. `auto` / `tiktoken` lazy-import optional `tiktoken` (`encoding_for_model`, else `cl100k_base`) and fall back to the heuristic if the package is missing or encoding fails |
 | Atomic groups | An `assistant` message with `tool_calls` stays with every immediately following matching `role=tool` row. Compaction never splits that pair |
-| Pinned | Leading `system` prompt(s), the first `user` task/goal, and the last `PROAGENT_CONTEXT_COMPACT_KEEP_RECENT_GROUPS` groups (default 4) |
+| Pinned | Leading `system` prompt(s), the first `user` task/goal, and the last `keep_recent_groups` groups (default 4) |
 | Tier 1 stub | JSON with `pruned: true`, `tool_call_id`, `name`, `original_chars`, `ok` / `error` when detectable, and a short head/tail `preview` |
 | Tier 2 summary | One `role=user` message starting with `[Compacted earlier steps]` plus a bullet digest of tools and outcomes. `user` is accepted by the OpenAI-compatible client without a mid-thread `system` insert |
 | Safety | Pure / deterministic; does not mutate the loop's stored messages. A second pass does not re-wrap stubs or summaries. Remaining `tool_call_id`s stay paired |
-| Audit | Structured log `context_compacted pruned_tool_results=... compacted_groups=... chars_saved=...` and trace phase `compaction` with `kind=context` |
+| Tenant API | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/context-policy` return `{tenant_id, override, effective}`. Read requires `tenant.policy.read`; write requires `tenant.policy.write`. Cross-tenant access is 404. PUT/DELETE write `tenant.context_policy.updated` / `tenant.context_policy.deleted` to `task_audit_events` |
+| Audit | Structured log `context_compacted pruned_tool_results=... compacted_groups=... chars_saved=... tokenizer_backend=...` and trace phase `compaction` with `kind=context` plus `tokenizer_backend` |
 
-Code: `proagent_os/harness/context_compaction.py`, wired in `Orchestrator._run_specialist`.
+Code: `proagent_os/harness/context_compaction.py`, tenant store in
+`proagent_os/harness/context_policy.py`, wired in `Orchestrator._run_specialist`.
+`tiktoken` is optional and is not a package dependency.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` | `0` | Character budget for the specialist window. `0` disables |
+| `PROAGENT_CONTEXT_COMPACT_ENABLED` | `false` | Explicit enable flag. A positive `MAX_CHARS` or `MAX_TOKENS` still enables the pass |
+| `PROAGENT_CONTEXT_COMPACT_MAX_CHARS` | `0` | Character budget for the specialist window. `0` disables unless a token budget or tenant override is set |
+| `PROAGENT_CONTEXT_COMPACT_MAX_TOKENS` | `0` | Token budget. `0` leaves the historical character budget in charge |
 | `PROAGENT_CONTEXT_COMPACT_KEEP_RECENT_GROUPS` | `4` | Recent atomic groups kept verbatim (min 1) |
 | `PROAGENT_CONTEXT_COMPACT_MAX_TOOL_RESULT_CHARS` | `2000` | Old tool results longer than this are pruned |
 | `PROAGENT_CONTEXT_COMPACT_PREVIEW_CHARS` | `240` | Head/tail preview length on pruned stubs |
+| `PROAGENT_CONTEXT_COMPACT_TOKENIZER` | `auto` | `auto`, `heuristic`, or `tiktoken`. Missing `tiktoken` falls back to `heuristic` |
 
 ## Plan-and-replan outer loop (stub)
 
@@ -489,7 +506,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, and a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Session-wide grants that outlive one task |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
-| Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing | Per-tenant token budgets; optional tiktoken |
+| Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
 | Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant processes |
 | Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
@@ -509,6 +526,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
-- `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding
+- `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding; optional tiktoken estimator
+- `proagent_os/harness/context_policy.py` — per-tenant context compaction policy store and runtime resolution
 - `proagent_os/proactive/` — monitors, recommendations, executors
 - `docs/AUTH.md`, `docs/DATABASE.md`, `docs/DEMO.md`, `docs/EVAL.md`, `docs/MEMORY.md`, `docs/TOOLS.md`, `docs/VERTICAL_SKILL.md`

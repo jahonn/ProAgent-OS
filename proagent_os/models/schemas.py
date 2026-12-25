@@ -53,6 +53,20 @@ class TenantApprovalPolicyUpdate(BaseModel):
     patterns: List[str] = Field(default_factory=list, max_length=100)
 
 
+class TenantContextPolicyUpdate(BaseModel):
+    """PUT body for ``/api/v1/tenants/{tenant_id}/context-policy``.
+
+    ``None`` on a nullable field stores SQL NULL, which inherits the
+    process-wide ``PROAGENT_CONTEXT_COMPACT_*`` default.
+    """
+
+    enabled: Optional[bool] = None
+    max_tokens: Optional[int] = Field(default=None, ge=256, le=2_000_000)
+    keep_recent_groups: Optional[int] = Field(default=None, ge=1, le=50)
+    observation_max_chars: Optional[int] = Field(default=None, ge=64, le=200_000)
+    tokenizer: Literal["auto", "heuristic", "tiktoken"] = "auto"
+
+
 class ApiKeyRevokeOut(BaseModel):
     tenant_id: str
     revoked: bool = True

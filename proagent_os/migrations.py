@@ -330,6 +330,39 @@ def _migration_0011_task_audit_log(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _TASK_AUDIT_EVENTS_SQL)
 
 
+# Per-tenant specialist-loop context compaction overrides. Empty table means
+# every tenant uses the process-wide PROAGENT_CONTEXT_COMPACT_* defaults.
+# NULL on a column means inherit that global value. ``enabled`` 0 disables
+# compaction for the tenant even when the process-wide budget is on.
+_TENANT_CONTEXT_POLICIES_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_context_policies (
+    tenant_id TEXT PRIMARY KEY,
+    enabled INTEGER CHECK (enabled IS NULL OR enabled IN (0, 1)),
+    max_tokens INTEGER CHECK (
+        max_tokens IS NULL OR (max_tokens >= 256 AND max_tokens <= 2000000)
+    ),
+    keep_recent_groups INTEGER CHECK (
+        keep_recent_groups IS NULL
+        OR (keep_recent_groups >= 1 AND keep_recent_groups <= 50)
+    ),
+    observation_max_chars INTEGER CHECK (
+        observation_max_chars IS NULL
+        OR (observation_max_chars >= 64 AND observation_max_chars <= 200000)
+    ),
+    tokenizer TEXT NOT NULL DEFAULT 'auto' CHECK (
+        tokenizer IN ('auto', 'heuristic', 'tiktoken')
+    ),
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+);
+"""
+
+
+def _migration_0012_tenant_context_policies(conn: sqlite3.Connection) -> None:
+    _exec_script(conn, _TENANT_CONTEXT_POLICIES_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -342,6 +375,7 @@ MIGRATIONS: List[Migration] = [
     Migration(9, "0009_tenant_approval_policies", _migration_0009_tenant_approval_policies),
     Migration(10, "0010_hitl_run_leases", _migration_0010_hitl_run_leases),
     Migration(11, "0011_task_audit_log", _migration_0011_task_audit_log),
+    Migration(12, "0012_tenant_context_policies", _migration_0012_tenant_context_policies),
 ]
 
 
