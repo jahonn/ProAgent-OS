@@ -68,6 +68,7 @@ def test_fresh_database_applies_baseline_and_additive_indexes():
         (29, "0029_eval_suites", "applied"),
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
+        (32, "0032_event_triggers", "applied"),
     ]
     names = _names(db)
     for required in (
@@ -323,6 +324,7 @@ def test_already_initialized_database_is_stamped_then_additive(monkeypatch):
         (29, "0029_eval_suites", "applied"),
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
+        (32, "0032_event_triggers", "applied"),
     ]
     row = db.fetchone("SELECT api_key, note, key_status FROM tenants WHERE id=?", ("ten_keep",))
     assert row["api_key"] == "pk_keep_secret_value"
@@ -418,6 +420,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
         (29, "applied"),
         (30, "applied"),
         (31, "applied"),
+        (32, "applied"),
     ]
     row = db.fetchone("SELECT key_status, api_key FROM tenants WHERE id=?", ("ten_legacy",))
     assert row["key_status"] == "active"
@@ -428,7 +431,7 @@ def test_partial_legacy_database_runs_baseline_instead_of_stamp(monkeypatch):
 
 def test_repeat_startup_applies_nothing():
     before = _migration_rows(get_db())
-    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+    assert [row["version"] for row in before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
     db = reset_db(get_db().path)
     assert db.migration_changes == []
     assert _migration_rows(db) == before
@@ -554,6 +557,7 @@ def test_version_2_database_applies_later_migrations():
         (29, "0029_eval_suites", "applied"),
         (30, "0030_response_cache", "applied"),
         (31, "0031_custom_http_tools", "applied"),
+        (32, "0032_event_triggers", "applied"),
     ]
     assert "usage_events" in _names(db)
     assert "tenant_approval_policies" in _names(db)
@@ -619,4 +623,5 @@ def test_migrate_cli_prints_recorded_versions(capsys: pytest.CaptureFixture[str]
     assert "0029_eval_suites" in out
     assert "0030_response_cache" in out
     assert "0031_custom_http_tools" in out
+    assert "0032_event_triggers" in out
     assert str(get_db().path) in out

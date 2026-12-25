@@ -645,6 +645,38 @@ Private and metadata addresses stay blocked unless
 followed. Mutating methods default to HITL approval. GET tools may use the
 response cache when it is enabled. Details: [TOOLS.md](TOOLS.md).
 
+## Per-tenant inbound webhook event triggers (opt-in)
+
+`PROAGENT_EVENT_TRIGGERS_ENABLED` defaults to **false**. Management routes
+under `/api/v1/triggers` and the public ingest route
+`POST /api/v1/hooks/{trigger_id}` return HTTP 404 until an operator opts in.
+When enabled, a tenant stores rows in `tenant_event_triggers` (migration
+`0032_event_triggers`). Names match `^[a-zA-Z0-9._-]{1,80}$` and are unique
+per tenant. The signing secret is minted when omitted, returned once on
+create or rotate, and never listed.
+
+Ingest streams the body and returns HTTP 413 when it exceeds
+`PROAGENT_EVENT_TRIGGERS_MAX_BODY_BYTES` (default 262144). HMAC-SHA256 is
+verified over the raw bytes with `hmac.compare_digest`. The configured
+`signature_header` accepts `sha256=<hex>` or raw hex. When
+`X-ProAgent-Timestamp` is present, the request must fall inside
+`PROAGENT_EVENT_TRIGGERS_TIMESTAMP_TOLERANCE_SECONDS` (default 300).
+Optional `event_filters` match dot-paths against the parsed JSON.
+`delivery_id_header` (default `X-Delivery-Id`) deduplicates
+`(trigger_id, delivery_key)` and concurrent duplicates return HTTP 200
+`deduplicated`. Per-trigger `cooldown_seconds` returns HTTP 429
+`rate_limited`. Tenant spend quotas still apply.
+
+`prompt_template` uses `{{dot.path}}` substitution over dicts and lists
+only. Missing keys render as `[missing]`. The rendered prompt is DLP-scrubbed
+when the tenant policy is enabled, and the payload is wrapped as untrusted
+data before the existing orchestrator path (HITL, guardrails, quotas, audit
+log). `execution_mode=background` (default) returns HTTP 202;
+`sync` returns HTTP 200 with `task_id`, `task_status`, and `answer`.
+Deliveries land in `event_trigger_deliveries`. Reads require `triggers.read`;
+writes require `triggers.write`. Named scoped keys must carry the matching
+permission.
+
 ## Per-tenant lifecycle webhooks (opt-in)
 
 Tenants may register signed outbound webhooks in `tenant_webhooks`
@@ -1177,6 +1209,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Opt-in MCP Streamable HTTP server (`PROAGENT_MCP_SERVER_ENABLED` default off): JSON-RPC tools and resources on `POST /api/v1/mcp` for Cursor / Claude Desktop / custom clients | MCP prompts, sampling, `tools/listChanged`, SSE GET stream |
 | Opt-in A2A protocol server (`PROAGENT_A2A_ENABLED` default off): public Agent Card, JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` / `message/stream`, HITL `input-required` mapping | Push notifications, gRPC, authenticated extended card |
 | Opt-in per-tenant signed outbound lifecycle webhooks (`tenant_webhooks`, HMAC-SHA256, SSRF checks, bounded retries, durable `webhook_deliveries`) | Hosted webhook dashboards / long-term delivery replay |
+| Opt-in per-tenant inbound webhook event triggers (`PROAGENT_EVENT_TRIGGERS_ENABLED` default off): HMAC-SHA256 ingest on `POST /api/v1/hooks/{id}`, filters, delivery dedupe, cooldown, DLP-scrubbed prompt dispatch | Hosted inbound webhook dashboards / provider-specific app installs |
 | Named scoped tenant API keys (`tenant_api_keys`, SHA-256 at rest, `apikey.manage`, grace-period rotation) | Per-key IP allowlists / hosted key dashboards |
 | Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
 | W3C TraceContext plus OpenTelemetry GenAI semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=memory|jsonl|otlp_http`, default `none`), plus usage metering including golden `eval_run` (quantity = cases evaluated). Zero new dependency; optional SDK extra remains available | Hosted LangSmith/ADK eval runs and dashboards |
@@ -1282,4 +1315,6 @@ When tenant DLP is enabled, cache rows persist redacted `query_text` and `payloa
 - `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding; optional tiktoken estimator
 - `proagent_os/harness/context_policy.py` — per-tenant context compaction policy store and runtime resolution
 - `proagent_os/proactive/` — monitors, recommendations, executors
+- `proagent_os/proactive/event_triggers.py` — inbound webhook HMAC verification, filters, dedupe, and task dispatch
+- `proagent_os/api/event_triggers.py` — `/api/v1/triggers` management and public `/api/v1/hooks/{trigger_id}` ingest
 - `docs/AUTH.md`, `docs/DATABASE.md`, `docs/DEMO.md`, `docs/EVAL.md`, `docs/MEMORY.md`, `docs/TOOLS.md`, `docs/VERTICAL_SKILL.md`

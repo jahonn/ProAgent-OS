@@ -83,7 +83,7 @@ def test_migration_0020_schema() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 31
+    assert versions[-1] == 32
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=20")["name"]
         == "0020_agent_memories"

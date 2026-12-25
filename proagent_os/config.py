@@ -228,6 +228,13 @@ class Settings(BaseSettings):
     custom_http_tools_default_timeout_seconds: float = 15.0
     custom_http_tools_max_response_bytes: int = 65536
     custom_http_tools_max_per_tenant: int = 50
+    # Opt-in per-tenant inbound webhook event triggers. Default false so
+    # ``/api/v1/triggers`` and ``/api/v1/hooks/{id}`` return HTTP 404 and
+    # existing REST, auth, RBAC, and harness behavior stay unchanged.
+    event_triggers_enabled: bool = False
+    event_triggers_max_per_tenant: int = 50
+    event_triggers_max_body_bytes: int = 262144
+    event_triggers_timestamp_tolerance_seconds: int = 300
     # Opt-in context-isolated sub-agent delegation (``delegate_subagent``).
     # Default false so existing runs and tests never register the tool.
     # See docs/ARCHITECTURE.md.
@@ -970,6 +977,7 @@ class Settings(BaseSettings):
         "custom_http_tools_enabled",
         "custom_http_tools_allow_private_nets",
         "custom_http_tools_allow_http",
+        "event_triggers_enabled",
         mode="before",
     )
     @classmethod
@@ -1013,6 +1021,21 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_custom_http_tools_max_per_tenant(cls, value: object) -> object:
         return _coerce_clamped_int(value, default=50, minimum=1, maximum=200)
+
+    @field_validator("event_triggers_max_per_tenant", mode="before")
+    @classmethod
+    def _coerce_event_triggers_max_per_tenant(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=50, minimum=1, maximum=200)
+
+    @field_validator("event_triggers_max_body_bytes", mode="before")
+    @classmethod
+    def _coerce_event_triggers_max_body_bytes(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=262144, minimum=256, maximum=1_048_576)
+
+    @field_validator("event_triggers_timestamp_tolerance_seconds", mode="before")
+    @classmethod
+    def _coerce_event_triggers_timestamp_tolerance_seconds(cls, value: object) -> object:
+        return _coerce_clamped_int(value, default=300, minimum=1, maximum=86400)
 
     @field_validator("a2a_public_url", mode="before")
     @classmethod

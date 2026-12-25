@@ -1,1 +1,1 @@
-"""Proactive layer: monitors, recommendations, scheduler."""
+"""Proactive layer: monitors, recommendations, scheduler, inbound event triggers."""

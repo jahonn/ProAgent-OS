@@ -69,6 +69,8 @@ class Permission(str, Enum):
     CACHE_WRITE = "cache.write"
     HTTP_TOOLS_READ = "http_tools.read"
     HTTP_TOOLS_WRITE = "http_tools.write"
+    TRIGGERS_READ = "triggers.read"
+    TRIGGERS_WRITE = "triggers.write"
 
 
 # Admin does not decide recommendations. Those routes stay on a tenant key,
@@ -93,6 +95,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.EVAL_READ,
             Permission.CACHE_READ,
             Permission.HTTP_TOOLS_READ,
+            Permission.TRIGGERS_READ,
         }
     ),
     Role.TENANT_OPERATOR: frozenset(
@@ -123,6 +126,8 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.CACHE_WRITE,
             Permission.HTTP_TOOLS_READ,
             Permission.HTTP_TOOLS_WRITE,
+            Permission.TRIGGERS_READ,
+            Permission.TRIGGERS_WRITE,
         }
     ),
     Role.TENANT_RUNNER: frozenset(
@@ -139,6 +144,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.EVAL_READ,
             Permission.CACHE_READ,
             Permission.HTTP_TOOLS_READ,
+            Permission.TRIGGERS_READ,
         }
     ),
     Role.TENANT_APPROVER: frozenset(
@@ -154,6 +160,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.EVAL_READ,
             Permission.CACHE_READ,
             Permission.HTTP_TOOLS_READ,
+            Permission.TRIGGERS_READ,
         }
     ),
     Role.TENANT_READONLY: frozenset(
@@ -168,6 +175,7 @@ ROLE_PERMISSIONS: Mapping[Role, frozenset[Permission]] = {
             Permission.EVAL_READ,
             Permission.CACHE_READ,
             Permission.HTTP_TOOLS_READ,
+            Permission.TRIGGERS_READ,
         }
     ),
 }

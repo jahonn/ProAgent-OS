@@ -149,6 +149,11 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_DEFAULT_TIMEOUT_SECONDS", "15")
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_RESPONSE_BYTES", "65536")
     monkeypatch.setenv("PROAGENT_CUSTOM_HTTP_TOOLS_MAX_PER_TENANT", "50")
+    # Inbound webhook event triggers stay off so management and ingest routes remain 404.
+    monkeypatch.setenv("PROAGENT_EVENT_TRIGGERS_ENABLED", "false")
+    monkeypatch.setenv("PROAGENT_EVENT_TRIGGERS_MAX_PER_TENANT", "50")
+    monkeypatch.setenv("PROAGENT_EVENT_TRIGGERS_MAX_BODY_BYTES", "262144")
+    monkeypatch.setenv("PROAGENT_EVENT_TRIGGERS_TIMESTAMP_TOLERANCE_SECONDS", "300")
     # Sub-agent delegation stays off so existing specialist tool lists stay unchanged.
     monkeypatch.setenv("PROAGENT_SUBAGENT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_SUBAGENT_MAX_DEPTH", "2")
