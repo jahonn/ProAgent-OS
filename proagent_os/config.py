@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     mcp_enabled: bool = False
     mcp_servers: str = ""
     mcp_call_timeout_s: float = Field(default=15.0, gt=0, le=120)
+    # Operator gate for tenant-configured Streamable HTTP MCP URLs and for
+    # connect/request-time SSRF checks. Default false: loopback, private,
+    # link-local, and metadata addresses are rejected. Tenants cannot set
+    # this themselves. See docs/TOOLS.md.
+    mcp_http_allow_private_hosts: bool = False
 
     # Outer plan-and-replan loop (stub). Default off = zero behavior change vs
     # prior releases. When enabled, after specialist steps, heuristic triggers

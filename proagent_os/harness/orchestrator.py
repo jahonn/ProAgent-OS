@@ -54,6 +54,11 @@ from proagent_os.professional.brand.store import BrandStore
 from proagent_os.professional.skills.loader import SkillLoader
 from proagent_os.professional.tools.approval import tool_requires_approval_for_tenant
 from proagent_os.professional.tools.base import ToolContext, ToolRegistry
+from proagent_os.professional.tools.tenant_mcp import (
+    bind_tenant_mcp_tools,
+    current_run_registry,
+    tenant_mcp_tool_names,
+)
 
 logger = logging.getLogger("proagent.orchestrator")
 
@@ -182,11 +187,12 @@ class Orchestrator:
         """Run a task and attribute LLM usage rows to ``tenant_id``."""
         token = bind_tenant(tenant_id)
         try:
-            return await self._run_task(
-                tenant_id,
-                input_text,
-                conversation_id=conversation_id,
-            )
+            with bind_tenant_mcp_tools(tenant_id, self.tools):
+                return await self._run_task(
+                    tenant_id,
+                    input_text,
+                    conversation_id=conversation_id,
+                )
         finally:
             unbind_tenant(token)
 
@@ -495,15 +501,16 @@ class Orchestrator:
             if not row:
                 raise KeyError("task not found")
             async with hold_hitl_lease_async(task_id) as lease:
-                return await self._resume_after_hitl(
-                    tenant_id,
-                    task_id,
-                    actor=actor,
-                    note=note,
-                    reexecute=reexecute,
-                    scope=scope,
-                    lease=lease,
-                )
+                with bind_tenant_mcp_tools(tenant_id, self.tools):
+                    return await self._resume_after_hitl(
+                        tenant_id,
+                        task_id,
+                        actor=actor,
+                        note=note,
+                        reexecute=reexecute,
+                        scope=scope,
+                        lease=lease,
+                    )
         finally:
             unbind_tenant(token)
 
@@ -959,10 +966,16 @@ class Orchestrator:
             "seed_arguments": arguments,
         }
 
+    def _run_tools(self) -> ToolRegistry:
+        """Shared registry, or this tenant's overlay when MCP servers are bound."""
+        return current_run_registry(self.tools)
+
     def _tool_allowed_for_agent(self, agent_id: str, tool_name: str) -> bool:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
-        return tool_name in tools_allowed or tool_name in _ALWAYS_ALLOWED_TOOLS
+        if tool_name in tools_allowed or tool_name in _ALWAYS_ALLOWED_TOOLS:
+            return True
+        return tool_name in tenant_mcp_tool_names(self._run_tools())
 
     async def _execute_approved_gated_tool(
         self,
@@ -1140,7 +1153,7 @@ class Orchestrator:
                 error="gated arguments do not match checkpoint",
             )
 
-        tool_obj = self.tools.get(tool_name)
+        tool_obj = self._run_tools().get(tool_name)
         if tool_obj is None:
             return _skip(
                 "unknown_tool",
@@ -1162,7 +1175,7 @@ class Orchestrator:
             )
 
         # Schema before the claim so a bad snapshot does not take the exactly-once slot.
-        schema_check = self.tools.validate(tool_name, arguments)
+        schema_check = self._run_tools().validate(tool_name, arguments)
         if not schema_check.ok:
             logger.info(
                 "hitl_execute_skip task_id=%s tool=%s reason=schema_validation_failed",
@@ -1309,7 +1322,7 @@ class Orchestrator:
             )
 
         t0 = time.perf_counter()
-        result = await self.tools.invoke(tool_name, arguments, ctx)
+        result = await self._run_tools().invoke(tool_name, arguments, ctx)
         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         schema_failed = (
             isinstance(result.output, dict) and result.output.get("error") == "schema_validation_failed"
@@ -1483,7 +1496,11 @@ class Orchestrator:
     ) -> str:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
-        schemas = self.tools.openai_tools(tools_allowed)
+        registry = self._run_tools()
+        for name in sorted(tenant_mcp_tool_names(registry)):
+            if name not in tools_allowed:
+                tools_allowed.append(name)
+        schemas = registry.openai_tools(tools_allowed)
         skill_bits = "\n\n".join(s.prompt_snippet() for s in self.skills.list()[:5])
         system = (spec.system_prompt if spec else "") or f"You are the {agent_id} specialist."
         system += (
@@ -1586,7 +1603,7 @@ class Orchestrator:
             for tc in tool_calls:
                 allowed = self._tool_allowed_for_agent(agent_id, tc.name)
                 t0 = time.perf_counter()
-                tool_obj = self.tools.get(tc.name)
+                tool_obj = registry.get(tc.name)
                 granted = approved_tools or []
                 bypass_run_grant = (
                     allowed
@@ -1603,7 +1620,7 @@ class Orchestrator:
                 ):
                     args = tc.arguments if isinstance(tc.arguments, dict) else {}
                     # Schema-harden before pause so bad args never become pending_action.
-                    schema_check = self.tools.validate(tc.name, args)
+                    schema_check = registry.validate(tc.name, args)
                     if not schema_check.ok:
                         ok, output, error = False, schema_check.output, schema_check.error
                         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -1673,7 +1690,7 @@ class Orchestrator:
                 if not allowed:
                     ok, output, error = False, None, f"tool not allowed: {tc.name}"
                 else:
-                    result = await self.tools.invoke(tc.name, tc.arguments or {}, ctx)
+                    result = await registry.invoke(tc.name, tc.arguments or {}, ctx)
                     ok, output, error = result.ok, result.output, result.error
                 latency_ms = round((time.perf_counter() - t0) * 1000, 2)
                 schema_failed = (

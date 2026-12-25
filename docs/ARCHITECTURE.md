@@ -134,7 +134,7 @@ flowchart LR
 | Audit log | `task_audit_events` (migration `0011`): durable HITL and tenant-policy events. `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Dashboards over the audit table |
 | Run lease | `hitl_run_leases` (migration `0010`): `task_id`, `owner_id`, monotonic `fence_token`, `acquired_at`, `expires_at`. `POST .../resume` and `POST .../reject` acquire the lease before mutating. A live lease returns HTTP 409. TTL is `PROAGENT_HITL_LEASE_TTL_S` (default 60s). The continue path renews while alive. After expiry another worker takes over with `fence_token + 1`. Renew, release, and final task writes match `(owner_id, fence_token)` | Per-call argument previews on the grant |
 | Decide API | `POST .../resume`, `POST .../reject` require `task.decide`. `task.write` / `task.run` can create a run and cannot approve it. In-flight receipt while `awaiting_human` → HTTP 409 unless `{"reexecute": true}`. Same routes recover or fail-closed a stuck `running` task (below). Resume body `scope` is `"once"` (default) or `"run"`. Invalid values return HTTP 422. `task_decide` audit logs `approval_scope` and prefers OIDC `sub` over `tenant_id` | Session-wide grants that outlive one task |
-| Tenant policy | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. `merge` unions tenant patterns with the global list. `replace` (admin only) uses the tenant list, including `[]`. No override keeps the process-wide policy | Per-tenant MCP sessions |
+| Tenant policy | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. `merge` unions tenant patterns with the global list. `replace` (admin only) uses the tenant list, including `[]`. No override keeps the process-wide policy. `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/mcp-servers` store Streamable HTTP MCP servers per tenant | Session-wide grants that outlive one task |
 | Orchestrator | On approve with checkpoint + `PROAGENT_HITL_RESUME_CONTINUE=true` (default): if `PROAGENT_HITL_EXECUTE_ON_APPROVE` is true (default) and the snapshot matches the checkpoint, claim a receipt, `ToolRegistry.invoke` once (schema checked again; tool must still be gated for that tenant), store the observation on the receipt, inject it, finish remaining plan steps, aggregate. A later resume with a `succeeded` or `failed` receipt reuses that observation and does not invoke. A `started` receipt while `awaiting_human` fails closed (409) until explicit `reexecute`. If the process dies after status is already `running` and the receipt is finished, `POST .../resume` re-injects that observation and finishes the checkpoint; it does not invoke, and `reexecute` does not change that. A `running` task with a `started` receipt is 409 even with `reexecute`. Execute flag false: continue with an ack and do not run the tool. Continue flag false or no checkpoint: legacy mark-completed stub, tool not run. Reject never executes. `scope="once"` (default) still pauses the next call to the same gated tool. `scope="run"` stores that exact tool name on this task's checkpoint so a later call in the same run invokes without a second pause (trace `approval_bypassed=run_grant`). A different gated tool still pauses and keeps the existing grants. Grants survive crash recovery because they live on `hitl_checkpoint_json`. | Session-wide grants that outlive one task |
 
 Toggles: `PROAGENT_HITL_RESUME_CONTINUE` (default `true`) and
@@ -447,7 +447,7 @@ Streamable HTTP endpoints are initialized at registry build; their tools are
 registered on the same `ToolRegistry` as `mcp_{server}_{tool}`. The specialist
 loop calls them through `ToolRegistry.invoke` (schema check, then `tools/call`).
 A specialist sees a remote tool only if its YAML `tools:` list names it.
-Sessions are process-wide, not per tenant. Streamable HTTP uses one MCP
+Global sessions are process-wide. Streamable HTTP uses one MCP
 endpoint, JSON or request-scoped SSE responses, and SSRF checks that block
 private URLs unless `allow_private_url` is set. HTTP `tools/call` uses
 `httpx.AsyncClient` so a registry timeout cancels the in-flight POST.
@@ -455,6 +455,31 @@ Remote tools stay ungated unless the server entry sets `require_approval` or
 `approval_tools`, or `PROAGENT_TOOL_APPROVAL_REQUIRED` matches the registry
 name. A gated MCP tool pauses on the same HITL path as `request_run_approval`.
 Invalid approval fields skip that server. Details: [TOOLS.md](TOOLS.md).
+
+## Per-tenant MCP sessions
+
+Tenants may store their own Streamable HTTP MCP servers in
+`tenant_mcp_servers` (migration `0013`). `stdio` is rejected: a tenant cannot
+spawn a host subprocess. URLs are checked with the same SSRF / private-IP /
+DNS-rebinding rules as the global client, both on save and at connect /
+request time. Private and metadata addresses are refused unless the operator
+sets `PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS=true`. Bearer tokens are not
+stored: `auth_env_var` names an environment variable whose value is sent as
+`Authorization: Bearer <val>` at runtime. Extra header values that look like
+secrets are redacted on read and in `task_audit_events`.
+
+A run builds a lightweight tool view for that `tenant_id` and overlays the
+tenant's enabled MCP tools on the shared `ToolRegistry` without mutating it.
+Tenant A's tools are not listed or invocable for Tenant B. Specialists may
+call those discovered names even when the agent YAML omits them. HITL
+`require_approval` / `approval_tools`, tenant approval-policy overrides,
+`Tool.preview()`, timeouts, rate limits, and `resume_after_hitl` all use
+that overlay. No configured servers means zero network calls. An unreachable
+server is logged and skipped; the rest of the run continues.
+`GET`/`PUT`/`DELETE /api/v1/tenants/{id}/mcp-servers` reuse
+`tenant.policy.read` / `tenant.policy.write` and the approval-policy
+cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
+`tenant.mcp_server.deleted`. Details: [TOOLS.md](TOOLS.md).
 
 ## Structured run replay and offline tool-stub eval
 
@@ -520,7 +545,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
-| Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged`, per-tenant processes |
+| Opt-in MCP client (`PROAGENT_MCP_ENABLED` default off) registers remote tools on `ToolRegistry` over stdio or Streamable HTTP; optional per-server `require_approval` / `approval_tools`; HTTP SSRF defaults block private URLs. Per-tenant Streamable HTTP MCP servers (`tenant_mcp_servers`) overlay isolated sessions on a run without mutating the global registry | Legacy HTTP+SSE, resources/prompts/sampling, OAuth, `tools/listChanged` |
 | Plan-and-replan outer loop stub (`PROAGENT_REPLAN_*`, default off) | LLM sufficiency judge, DAG replan, cost budgets |
 | OTel stub plus usage metering, including golden `eval_run` (quantity = cases evaluated) | Hosted LangSmith/ADK eval runs and dashboards |
 
@@ -533,7 +558,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/eval/` — golden-task loader, ordered-subset compare, optional LLM judge
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
-- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
+- `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/audit.py` — durable HITL and tenant-policy audit log (`task_audit_events`)
 - `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens

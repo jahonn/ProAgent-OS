@@ -49,6 +49,7 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_MCP_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_MCP_SERVERS", "")
     monkeypatch.setenv("PROAGENT_MCP_CALL_TIMEOUT_S", "15")
+    monkeypatch.setenv("PROAGENT_MCP_HTTP_ALLOW_PRIVATE_HOSTS", "false")
     # Extra HITL gates stay off so mock demos and existing tool calls are unchanged.
     monkeypatch.setenv("PROAGENT_TOOL_APPROVAL_REQUIRED", "")
     # Default 30s bound. Fast mock tools finish well under this. Dedicated
@@ -120,6 +121,12 @@ def _isolate_db(tmp_path, monkeypatch):
     if get_services.cache_info().currsize:
         try:
             get_services().tools.close()
+        except Exception:
+            pass
+        try:
+            from proagent_os.professional.tools.tenant_mcp import close_tenant_mcp_manager
+
+            close_tenant_mcp_manager()
         except Exception:
             pass
     reset_token_verifier()

@@ -52,6 +52,8 @@ A default tenant key stays `tenant_operator`, so the README curl commands, the m
 | `GET /api/v1/usage` | `usage.read` | allowed for that tenant only |
 | `GET /api/v1/tenants/{id}/approval-policy` | `tenant.policy.read` | allowed for that tenant |
 | `PUT` / `DELETE /api/v1/tenants/{id}/approval-policy` | `tenant.policy.write` | 403. `PUT` with `mode=replace` also requires admin |
+| `GET /api/v1/tenants/{id}/mcp-servers` | `tenant.policy.read` | allowed for that tenant |
+| `PUT` / `DELETE /api/v1/tenants/{id}/mcp-servers/{name}` | `tenant.policy.write` | 403 |
 
 Recommendation approve, reject, and execute share `recommendation.decide`. Task-run resume and reject require `task.decide`, which is separate from `task.write` / `task.run`. A `tenant_runner` key can create a task and receives 403 on resume and reject. A `tenant_approver` key can inspect and decide without `admin`. `tenant_operator` still has both, so a default tenant key is unchanged. An admin key on recommendation decide routes and on task resume/reject is still HTTP 400 `Use a tenant API key`. The admin role includes `task.decide` in the matrix; those HITL routes still refuse the admin key. Resume and reject log `task_decide` with tenant id, actor, role, auth method, and resume `approval_scope` (`once` or `run`). Usage for another tenant is still HTTP 403.
 

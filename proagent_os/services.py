@@ -49,5 +49,11 @@ def reset_services() -> AppServices:
             get_services().tools.close()
         except Exception:
             logging.getLogger("proagent.services").exception("failed to close tool registry")
+        try:
+            from proagent_os.professional.tools.tenant_mcp import close_tenant_mcp_manager
+
+            close_tenant_mcp_manager()
+        except Exception:
+            logging.getLogger("proagent.services").exception("failed to close tenant MCP sessions")
     get_services.cache_clear()
     return get_services()
