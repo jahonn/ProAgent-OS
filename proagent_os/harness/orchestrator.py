@@ -33,6 +33,7 @@ from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
 from proagent_os.metering import bind_tenant, unbind_tenant
 from proagent_os.professional.brand.store import BrandStore
 from proagent_os.professional.skills.loader import SkillLoader
+from proagent_os.professional.tools.approval import tool_requires_approval_for_tenant
 from proagent_os.professional.tools.base import ToolContext, ToolRegistry
 
 logger = logging.getLogger("proagent.orchestrator")
@@ -1045,7 +1046,7 @@ class Orchestrator:
                 "The gated tool is not registered. It was not executed.",
                 error=f"Unknown tool: {tool_name}",
             )
-        if not getattr(tool_obj, "requires_human_approval", False):
+        if not tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id):
             return _skip(
                 "not_approval_gated",
                 "The pending tool is not marked requires_human_approval. "
@@ -1483,7 +1484,7 @@ class Orchestrator:
                 if (
                     allowed
                     and tool_obj is not None
-                    and getattr(tool_obj, "requires_human_approval", False)
+                    and tool_requires_approval_for_tenant(tool_obj, ctx.tenant_id)
                 ):
                     args = tc.arguments if isinstance(tc.arguments, dict) else {}
                     # Schema-harden before pause so bad args never become pending_action.

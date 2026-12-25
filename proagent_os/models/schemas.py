@@ -48,6 +48,11 @@ class TenantRoleUpdate(BaseModel):
     ]
 
 
+class TenantApprovalPolicyUpdate(BaseModel):
+    mode: Literal["merge", "replace"] = "merge"
+    patterns: List[str] = Field(default_factory=list, max_length=100)
+
+
 class ApiKeyRevokeOut(BaseModel):
     tenant_id: str
     revoked: bool = True

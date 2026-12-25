@@ -208,7 +208,16 @@ them. Operators can mark extra tools so they reuse the same HITL path
 pause at `awaiting_human` without `run`, approve, execute once with a receipt,
 or reject with no invoke.
 
-The policy is process-wide. It is not a per-tenant store.
+The env knob is the process-wide baseline. A tenant may store an override
+(`GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`, table
+`tenant_approval_policies`). No override uses the global list unchanged.
+`merge` (default) unions tenant patterns with the global list and cannot
+drop that baseline. `replace` uses the tenant list only, including `[]` to
+disable global gating for that tenant, and requires the admin key because
+it can weaken the baseline. Builtin `request_run_approval` and MCP
+`require_approval` / `approval_tools` flags still pause after a replace.
+`tenant_operator` may write `merge` and delete the override. `tenant_runner`,
+`tenant_approver`, and `tenant_readonly` can read and receive 403 on write.
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
@@ -220,10 +229,11 @@ A specialist still sees an MCP tool only when its YAML `tools:` list names the
 registry name. Gating does not add the tool to the always-allowed set.
 
 On resume, the orchestrator still refuses a snapshot whose tool is missing,
-not allowed for that specialist, or not marked `requires_human_approval`.
-That check uses the flag after policy is applied, so a gated `http_fetch` or
-`mcp_fake_ping` can run once after approve, and an ungated `http_fetch` still
-cannot be selected by rewriting `pending_action`.
+not allowed for that specialist, or not gated for that tenant. A tool is
+gated when it carries a builtin / MCP `requires_human_approval` flag or when
+the tenant's effective policy matches the name. A tenant-only gate on
+`clock` can run once after approve; an ungated `http_fetch` still cannot be
+selected by rewriting `pending_action`.
 
 ## Settings
 
@@ -243,7 +253,7 @@ cannot be selected by rewriting `pending_action`.
 | Stub now | Planned |
 | --- | --- |
 | Practical JSON Schema subset (stdlib) | Optional full Draft engine / generated **Pydantic** models per tool |
-| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`) | Per-tenant approval store |
+| Global strict flag; opt-in process-wide approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED`) with per-tenant `merge` / `replace` overrides; per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S` / `PROAGENT_TOOL_TIMEOUTS`); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`) | Per-tenant MCP sessions |
 | Opt-in OpenAI **strict** structured-outputs mode (`PROAGENT_LLM_STRICT_TOOLS`) with schema normalize, incompatible-tool fallback, optional-null strip, and `PROAGENT_TOOL_VALIDATE_ARGS` | Generated Pydantic models per tool |
 | Observation on failure | Richer repair prompts / automatic re-ask with schema hints |
 | One gated `invoke` per fingerprint, with a durable execute receipt | Approval that covers later calls in the same run; multi-process fencing beyond the SQLite unique fingerprint |
@@ -312,7 +322,7 @@ Streamable HTTP follows MCP `2025-11-25` (and `2026-07-28` request headers). Eac
 
 | Shipped | Not in this cut |
 | --- | --- |
-| Stdio and Streamable HTTP clients, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config or `PROAGENT_TOOL_APPROVAL_REQUIRED`, HTTP SSRF defaults | Legacy HTTP+SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes, per-tenant approval store |
+| Stdio and Streamable HTTP clients, `tools/list`, `tools/call`, registry prefix, schema check before the call, opt-in approval via server config, `PROAGENT_TOOL_APPROVAL_REQUIRED`, or a tenant approval-policy override, HTTP SSRF defaults | Legacy HTTP+SSE, resources, prompts, sampling, roots, OAuth, live tool-list refresh, per-tenant processes |
 
 `tests/fixtures/mcp_fake_server.py` is a local stdio stub for pytest. Streamable HTTP tests use `httpx.MockTransport`. Neither is a product server.
 

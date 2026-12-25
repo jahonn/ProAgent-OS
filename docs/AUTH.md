@@ -50,8 +50,12 @@ A default tenant key stays `tenant_operator`, so the README curl commands, the m
 | `POST /api/v1/tasks/{id}/pause` | `recommendation.decide` | 403; task status unchanged |
 | `POST /api/v1/tasks/{id}/resume` / `reject` | `task.decide` (including recover of a stuck `running` task, `reexecute`, and reject of `running` when an open checkpoint is stored) | 403; task status unchanged, no receipt claimed |
 | `GET /api/v1/usage` | `usage.read` | allowed for that tenant only |
+| `GET /api/v1/tenants/{id}/approval-policy` | `tenant.policy.read` | allowed for that tenant |
+| `PUT` / `DELETE /api/v1/tenants/{id}/approval-policy` | `tenant.policy.write` | 403. `PUT` with `mode=replace` also requires admin |
 
 Recommendation approve, reject, and execute share `recommendation.decide`. Task-run resume and reject require `task.decide`, which is separate from `task.write` / `task.run`. A `tenant_runner` key can create a task and receives 403 on resume and reject. A `tenant_approver` key can inspect and decide without `admin`. `tenant_operator` still has both, so a default tenant key is unchanged. An admin key on recommendation decide routes and on task resume/reject is still HTTP 400 `Use a tenant API key`. The admin role includes `task.decide` in the matrix; those HITL routes still refuse the admin key. Resume and reject log `task_decide` with tenant id, actor, role, and auth method. Usage for another tenant is still HTTP 403.
+
+Tenant approval-policy reads require `tenant.policy.read`. Writes require `tenant.policy.write` (`tenant_operator` or admin). `tenant_runner`, `tenant_approver`, and `tenant_readonly` receive 403 on `PUT` and `DELETE`. A non-admin key that names another tenant receives 404. `mode=replace` can drop the global `PROAGENT_TOOL_APPROVAL_REQUIRED` baseline, so only admin may set it. Policy writes log `tenant_approval_policy_updated` with tenant id, actor, mode, and pattern count. OIDC decisions record `sub` as the actor; API-key writes fall back to the tenant id.
 
 **Not gated yet.** Knowledge-base writes, monitors, skill invoke, brand update, and the rest of the tenant API still accept any usable tenant key, including `tenant_readonly`. Treating readonly as a global read-only policy is planned. It is not what this sketch does.
 

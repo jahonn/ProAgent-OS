@@ -168,6 +168,12 @@ class ToolRegistry:
         )
 
     def register(self, tool: Tool) -> None:
+        # Snapshot the tool's own flag before the process-wide approval policy
+        # may set requires_human_approval. Tenant replace-mode can drop the
+        # global list; builtin and MCP flags recorded here still pause.
+        tool.requires_human_approval_base = bool(  # type: ignore[attr-defined]
+            getattr(tool, "requires_human_approval", False)
+        )
         self._tools[tool.name] = tool
 
     def add_closer(self, fn: Callable[[], None]) -> None:
