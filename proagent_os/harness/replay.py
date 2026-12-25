@@ -25,7 +25,11 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence
 
 from proagent_os.db import get_db, loads, new_id, utcnow
-from proagent_os.harness.hitl import TaskHitlService, public_execute_receipts
+from proagent_os.harness.hitl import (
+    TaskHitlService,
+    public_approved_tools,
+    public_execute_receipts,
+)
 from proagent_os.harness.loop import LoopPhase, tool_trajectory
 from proagent_os.professional.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 
@@ -279,6 +283,8 @@ def _normalize_timeline_event(index: int, row: Mapping[str, Any]) -> Dict[str, A
         "hitl_executed",
         "hitl_receipt",
         "hitl_receipt_id",
+        "approval_bypassed",
+        "approval_scope",
         "args_summary",
         "output_preview",
         "kind",
@@ -459,6 +465,7 @@ def build_replay_bundle(
             "plan": plan,
             "hitl_decision": task.get("hitl_decision") or "",
             "pause_reason": task.get("pause_reason") or "",
+            "hitl_approved_tools": public_approved_tools(checkpoint),
         },
         "timeline": timeline,
         "tool_stubs": tool_stubs,
@@ -469,6 +476,7 @@ def build_replay_bundle(
             "pending_action": pending,
             "checkpoint": checkpoint,
             "execute_receipts": public_receipts,
+            "approved_tools": public_approved_tools(checkpoint),
         },
         "summary": {
             "event_count": len(timeline),
@@ -476,6 +484,7 @@ def build_replay_bundle(
             "tool_names": tool_names,
             "hitl_paused": hitl_paused,
             "had_compaction": had_compaction,
+            "hitl_approved_tools": public_approved_tools(checkpoint),
         },
     }
     if redact:

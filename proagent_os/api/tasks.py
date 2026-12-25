@@ -12,6 +12,7 @@ from proagent_os.harness.hitl import (
     HitlLeaseLost,
     TaskHitlService,
     hitl_lease_is_active,
+    public_approved_tools,
     public_execute_receipts,
 )
 from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
@@ -62,20 +63,33 @@ def _with_execute_receipts(rows: list[dict]) -> list[dict]:
             grouped.get(item["id"], [])
         )
         item["hitl_lease_active"] = hitl_lease_is_active(str(item["id"]))
+        checkpoint = item.get("hitl_checkpoint")
+        if not isinstance(checkpoint, dict):
+            checkpoint = loads(item.get("hitl_checkpoint_json") or "{}", {})
+        item["hitl_approved_tools"] = public_approved_tools(checkpoint)
+        item.pop("hitl_checkpoint_json", None)
         enriched.append(item)
     return enriched
 
 
-def _audit_task_decide(action: str, tenant: dict, task_id: str) -> None:
+def _audit_task_decide(
+    action: str,
+    tenant: dict,
+    task_id: str,
+    *,
+    approval_scope: str | None = None,
+) -> None:
     """Record who decided a HITL pause. Does not log the API key secret."""
     logger.info(
-        "task_decide action=%s task_id=%s tenant_id=%s actor=%s role=%s auth_method=%s",
+        "task_decide action=%s task_id=%s tenant_id=%s actor=%s role=%s "
+        "auth_method=%s approval_scope=%s",
         action,
         task_id,
         tenant.get("id") or "",
         tenant.get("sub") or tenant.get("id") or "",
         tenant.get("role") or "",
         tenant.get("auth_method") or "",
+        approval_scope or "",
     )
 
 
@@ -100,21 +114,24 @@ def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
     Each item includes ``hitl_execute_receipts``: tool name, fingerprint
     prefix, args hash, status, timestamps, and a capped observation and
     error. Raw arguments are omitted. ``hitl_lease_active`` is true while a
-    worker holds an unexpired HITL run lease. Same read access as this list.
-    Requires ``task.read``.
+    worker holds an unexpired HITL run lease. ``hitl_approved_tools`` is the
+    sorted list of tool names granted for this run (empty by default). Same
+    read access as this list. Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
     tid = tenant["id"]
     if tenant.get("is_admin"):
         rows = get_db().fetchall(
             "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at FROM tasks ORDER BY created_at DESC LIMIT ?",
+            "created_at, updated_at, hitl_checkpoint_json FROM tasks "
+            "ORDER BY created_at DESC LIMIT ?",
             (limit,),
         )
     else:
         rows = get_db().fetchall(
             "SELECT id, tenant_id, status, input, pause_reason, hitl_decision, "
-            "created_at, updated_at FROM tasks WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
+            "created_at, updated_at, hitl_checkpoint_json FROM tasks "
+            "WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?",
             (tid, limit),
         )
     return _with_execute_receipts(rows)
@@ -129,7 +146,8 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     summary (fingerprint prefix, tool name, status, timestamps, capped
     observation and error). It does not include raw arguments or secrets.
     ``hitl_lease_active`` is true while a worker holds an unexpired HITL run
-    lease. Requires ``task.read``.
+    lease. ``hitl_approved_tools`` lists tool names granted for this run.
+    Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
     row = _get_owned_task(task_id, tenant)
@@ -196,6 +214,9 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     ``reexecute`` is true. Without a checkpoint, or when the continue flag
     is false, marks ``completed`` (legacy stub) and does not run the tool.
     A live cross-process HITL lease on this task returns 409 until it expires.
+    ``scope`` defaults to ``once`` (this invocation only). ``scope="run"``
+    grants the paused gated tool for later calls in this same task, except
+    builtin ``request_run_approval``, which always pauses again.
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
@@ -205,7 +226,8 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
         raise HTTPException(404, "task not found")
     note = (body.note if body else "") or ""
     reexecute = bool(body.reexecute) if body else False
-    _audit_task_decide("resume", tenant, task_id)
+    scope = body.scope if body else "once"
+    _audit_task_decide("resume", tenant, task_id, approval_scope=scope)
     try:
         return await get_services().orchestrator.resume_after_hitl(
             tenant["id"],
@@ -213,6 +235,7 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
             actor=tenant["id"],
             note=note,
             reexecute=reexecute,
+            scope=scope,
         )
     except HitlLeaseConflict as exc:
         raise HTTPException(409, str(exc)) from None
