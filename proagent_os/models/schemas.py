@@ -60,6 +60,53 @@ class TenantScopedKeyRotate(BaseModel):
     scopes: Optional[List[str]] = None
 
 
+class PromptVersionCreate(BaseModel):
+    """POST body for ``/api/v1/prompts/{name}/versions``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    template: str
+    variables: Optional[List[str]] = None
+    metadata: Optional[Dict[str, Any]] = None
+    created_by: Optional[str] = None
+    activate: bool = False
+
+
+class PromptPromote(BaseModel):
+    """POST body for ``/api/v1/prompts/{name}/promote``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int
+
+
+class PromptRollback(BaseModel):
+    """POST body for ``/api/v1/prompts/{name}/rollback``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Optional[int] = None
+
+
+class PromptCanaryUpdate(BaseModel):
+    """PUT body for ``/api/v1/prompts/{name}/canary``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Optional[int] = None
+    percent: int = 0
+
+
+class PromptResolveRequest(BaseModel):
+    """POST body for ``/api/v1/prompts/{name}/resolve``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: str = ""
+    variables: Optional[Dict[str, Any]] = None
+    fallback: str = ""
+
+
 class TenantRoleUpdate(BaseModel):
     role: Literal[
         "tenant_operator",

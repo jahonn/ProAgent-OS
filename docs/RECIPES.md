@@ -705,4 +705,43 @@ curl -s "http://localhost:8080/api/v1/tasks?top_level_only=true" \
 
 Reads require `task.read`. Cross-tenant parent ids return 404. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
 
+## 20. Per-tenant versioned prompt registry
+
+Create an immutable version, promote it, preview canary routing, then delete the override to restore the built-in prompt. Names match `[a-zA-Z0-9._-]{1,64}`. Reads require `prompt.read`; writes require `prompt.write`.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/prompts/planner/versions \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"template":"You are the Planner agent. Prefer short plans.","activate":true}'
+
+curl -s http://localhost:8080/api/v1/prompts \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+
+curl -s -X POST http://localhost:8080/api/v1/prompts/planner/versions \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"template":"You are the Planner agent. Canary plan. Keep steps short."}'
+
+curl -s -X PUT http://localhost:8080/api/v1/prompts/planner/canary \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"version":2,"percent":10}'
+
+curl -s -X POST http://localhost:8080/api/v1/prompts/planner/resolve \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"seed":"tsk_preview"}'
+
+curl -s -X POST http://localhost:8080/api/v1/prompts/planner/rollback \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+curl -s -X DELETE http://localhost:8080/api/v1/prompts/planner \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Harness roles that resolve overrides: `planner`, `specialist`, `replan_judge`, `synthesizer`. A task run uses `task_id` as the canary seed. `{{var}}` placeholders are substituted; JSON `{...}` in the template is left unchanged. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [DATABASE.md](DATABASE.md).
+
 

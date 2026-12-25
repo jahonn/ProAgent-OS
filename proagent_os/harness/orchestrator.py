@@ -131,9 +131,10 @@ from proagent_os.harness.structured_output import (
     structured_instruction,
 )
 from proagent_os.harness.registry import AgentRegistry
+from proagent_os.harness.prompts import apply_harness_prompt
 from proagent_os.harness.replan import decide_replan, observations_summary
 from proagent_os.llm.base import LLMMessage, LLMProvider, LLMResponse, ToolCall
-from proagent_os.metering import bind_tenant, unbind_tenant
+from proagent_os.metering import bind_tenant, current_tenant_id, unbind_tenant
 from proagent_os.professional.brand.store import BrandStore
 from proagent_os.professional.skills.loader import SkillLoader
 from proagent_os.professional.tools.approval import tool_requires_approval_for_tenant
@@ -1285,6 +1286,8 @@ class Orchestrator:
                 judge=settings.replan_judge,
                 llm=self,
                 task=input_text,
+                tenant_id=tenant_id,
+                task_id=task_id,
             )
             if not decision.do_replan:
                 break
@@ -3299,6 +3302,12 @@ class Orchestrator:
             "You are the Planner agent. Create a short plan as JSON with keys "
             "`steps` (list of {agent, goal, tools}) and `summary`."
         )
+        system = apply_harness_prompt(
+            "planner",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
+        )
         system += (
             " Steps may include optional `id` (string) and `depends_on` "
             "(list of earlier step ids) so independent work can be ordered as a DAG."
@@ -3391,6 +3400,12 @@ class Orchestrator:
             skill_source = sorted(skill_source, key=lambda skill: str(getattr(skill, "id", "") or ""))
         skill_bits = "\n\n".join(s.prompt_snippet() for s in skill_source[:5])
         system = (spec.system_prompt if spec else "") or f"You are the {agent_id} specialist."
+        system = apply_harness_prompt(
+            "specialist",
+            system,
+            tenant_id=str(ctx.tenant_id or ""),
+            task_id=str(ctx.task_id or ""),
+        )
         system += (
             "\nUse the provided tools via native function calling when helpful. "
             "After tools return, continue until you can give a final textual answer "
@@ -4325,6 +4340,12 @@ class Orchestrator:
         system = (agg.system_prompt if agg else "") or (
             "You are the Aggregator. Synthesize specialist results into a clear final answer."
         )
+        system = apply_harness_prompt(
+            "synthesizer",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
+        )
         messages = [
             LLMMessage(role="system", content=f"{system}\n\n{brand_block}"),
             LLMMessage(
@@ -4362,6 +4383,12 @@ class Orchestrator:
         agg = self.agents.get("aggregator")
         system = (agg.system_prompt if agg else "") or (
             "You are the Aggregator. Synthesize specialist results into a clear final answer."
+        )
+        system = apply_harness_prompt(
+            "synthesizer",
+            system,
+            tenant_id=current_tenant_id() or "",
+            task_id=_webhook_task_id.get() or "",
         )
         user = (
             f"Task: {task}\n\nSpecialist results:\n"

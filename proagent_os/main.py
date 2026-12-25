@@ -80,6 +80,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # /api/v1 includes tenant prompt registry routes from proagent_os.api.prompts.
     app.include_router(api_router)
     # Last added middleware runs first. Tracing wraps the rate limit so a 429
     # is still a span when OpenTelemetry is enabled. Disabled, this is a no-op

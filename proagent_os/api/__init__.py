@@ -7,6 +7,7 @@ from proagent_os.api import (
     memories,
     metrics,
     monitors,
+    prompts,
     recommendations,
     schedules,
     sessions,
@@ -23,6 +24,7 @@ api_router.include_router(webhooks.router, prefix="/tenants", tags=["webhooks"])
 api_router.include_router(agents.router, prefix="/agents", tags=["agents"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(schedules.router, prefix="/schedules", tags=["schedules"])
+api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
 api_router.include_router(kb.router, prefix="/kb", tags=["kb"])
 api_router.include_router(memories.router, prefix="/memories", tags=["memories"])
