@@ -547,3 +547,39 @@ export PROAGENT_MEMORY_INJECT_MAX_CHARS=1500
 `tenant_readonly` can list and search. Create and delete require `task.write`. Session-scoped rows (`"scope":"session"`) need a `session_id` and are visible only to runs that share that session. Builtin tools `memory_save` and `memory_search` use the current tenant and session from the run context.
 
 Details: [MEMORY.md](MEMORY.md).
+
+## 15. Prompt caching and cached-token cost
+
+Caching stays off unless you opt in. Leave `PROAGENT_PROMPT_CACHE_MODE=off`
+for strict OpenAI-compatible endpoints that reject unknown fields.
+
+OpenAI automatic prefix caching:
+
+```bash
+export PROAGENT_LLM_PROVIDER=openai
+export PROAGENT_PROMPT_CACHE_MODE=openai_key
+export PROAGENT_PROMPT_CACHE_KEY_PREFIX=prod-
+export PROAGENT_LLM_CACHE_READ_MULTIPLIER=0.5
+export PROAGENT_LLM_CACHE_WRITE_MULTIPLIER=1.0
+```
+
+Anthropic-compatible / LiteLLM / OpenRouter proxies:
+
+```bash
+export PROAGENT_LLM_PROVIDER=openai
+export PROAGENT_PROMPT_CACHE_MODE=anthropic_ephemeral
+export PROAGENT_LLM_CACHE_READ_MULTIPLIER=0.1
+export PROAGENT_LLM_CACHE_WRITE_MULTIPLIER=1.25
+```
+
+`GET /health` includes non-sensitive `prompt_cache` only when the mode is
+not `off`. `GET /api/v1/tenants/me/usage` reports `cached_input_tokens`,
+`cache_write_tokens`, and `cache_hit_rate` for the UTC day and month.
+
+```bash
+curl -s http://localhost:8080/health
+curl -s http://localhost:8080/api/v1/tenants/me/usage \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).

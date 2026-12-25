@@ -149,6 +149,70 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _replay_usage_summary(
+    tenant_id: str,
+    task_id: str,
+    budget_summary: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Cache-aware usage totals for a replay bundle.
+
+    Prefers a budget snapshot when the run recorded one, otherwise sums the
+    tenant usage ledger for this task. Missing values stay 0 / 0.0.
+    """
+    from proagent_os.metering import cache_hit_rate
+
+    prompt = completion = total = cached = write = 0
+    cost = 0.0
+    if isinstance(budget_summary, dict):
+        prompt = int(budget_summary.get("prompt_tokens") or 0)
+        completion = int(budget_summary.get("completion_tokens") or 0)
+        total = int(budget_summary.get("used_tokens") or budget_summary.get("total_tokens") or 0)
+        cached = int(budget_summary.get("cached_input_tokens") or 0)
+        write = int(budget_summary.get("cache_write_tokens") or 0)
+        try:
+            cost = float(budget_summary.get("used_cost_usd") or budget_summary.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            cost = 0.0
+    if prompt == 0 and cached == 0 and write == 0:
+        try:
+            row = get_db().fetchone(
+                """
+                SELECT COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM tenant_usage_ledger
+                WHERE tenant_id=? AND task_id=?
+                """,
+                (tenant_id, task_id),
+            )
+        except Exception:
+            row = None
+        if row is not None:
+            prompt = int(row.get("prompt_tokens") or 0)
+            completion = int(row.get("completion_tokens") or 0)
+            total = int(row.get("total_tokens") or 0)
+            cached = int(row.get("cached_input_tokens") or 0)
+            write = int(row.get("cache_write_tokens") or 0)
+            try:
+                cost = float(row.get("cost_usd") or 0.0)
+            except (TypeError, ValueError):
+                cost = 0.0
+    if total == 0:
+        total = prompt + completion
+    return {
+        "prompt_tokens": max(0, prompt),
+        "completion_tokens": max(0, completion),
+        "total_tokens": max(0, total),
+        "cached_input_tokens": max(0, cached),
+        "cache_write_tokens": max(0, write),
+        "cache_hit_rate": cache_hit_rate(cached, prompt),
+        "cost_usd": max(0.0, cost),
+    }
+
+
 def _checkpoint_specialist_messages(checkpoint: Dict[str, Any]) -> Optional[List[Any]]:
     """Return stored specialist window, or ``None`` when the checkpoint has none."""
     raw = checkpoint.get("specialist_messages")
@@ -500,6 +564,7 @@ def build_replay_bundle(
         if row.get("phase") == LoopPhase.BUDGET.value and isinstance(row.get("budget"), dict):
             budget_summary = row.get("budget")
             break
+    usage_summary = _replay_usage_summary(owner, task_id, budget_summary)
     result_text = task.get("result") or ""
     plan = task.get("plan")
     bundle: Dict[str, Any] = {
@@ -551,6 +616,10 @@ def build_replay_bundle(
             "had_compaction": had_compaction,
             "hitl_approved_tools": public_approved_tools(checkpoint),
             "budget": budget_summary,
+            "usage": usage_summary,
+            "cached_input_tokens": usage_summary.get("cached_input_tokens", 0),
+            "cache_write_tokens": usage_summary.get("cache_write_tokens", 0),
+            "cache_hit_rate": usage_summary.get("cache_hit_rate", 0.0),
         },
     }
     if redact:

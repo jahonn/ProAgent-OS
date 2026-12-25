@@ -22,6 +22,11 @@ def _isolate_db(tmp_path, monkeypatch):
     # Strict OpenAI tool schemas and the extra arg check stay off so mock CI
     # and existing tool-export assertions keep the historical wire format.
     monkeypatch.setenv("PROAGENT_LLM_STRICT_TOOLS", "false")
+    # Prompt caching stays off so mock CI keeps the historical chat payload.
+    monkeypatch.setenv("PROAGENT_PROMPT_CACHE_MODE", "off")
+    monkeypatch.setenv("PROAGENT_PROMPT_CACHE_KEY_PREFIX", "")
+    monkeypatch.setenv("PROAGENT_LLM_CACHE_READ_MULTIPLIER", "0.5")
+    monkeypatch.setenv("PROAGENT_LLM_CACHE_WRITE_MULTIPLIER", "1.0")
     monkeypatch.setenv("PROAGENT_TOOL_VALIDATE_ARGS", "false")
     # Default trajectory matcher: judge tests opt into llm explicitly.
     monkeypatch.setenv("PROAGENT_EVAL_JUDGE", "ordered_subset")

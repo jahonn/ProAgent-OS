@@ -40,6 +40,8 @@ class RunBudget:
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.total_tokens = 0
+        self.cached_input_tokens = 0
+        self.cache_write_tokens = 0
         self.cost_usd = 0.0
 
     def record(
@@ -47,9 +49,14 @@ class RunBudget:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         cost_usd: float = 0.0,
+        *,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
     ) -> None:
         prompt = max(0, int(prompt_tokens or 0))
         completion = max(0, int(completion_tokens or 0))
+        cached = max(0, int(cached_input_tokens or 0))
+        write = max(0, int(cache_write_tokens or 0))
         try:
             cost = max(0.0, float(cost_usd or 0.0))
         except (TypeError, ValueError):
@@ -57,6 +64,8 @@ class RunBudget:
         self.prompt_tokens += prompt
         self.completion_tokens += completion
         self.total_tokens += prompt + completion
+        self.cached_input_tokens += cached
+        self.cache_write_tokens += write
         self.cost_usd += cost
 
     def record_response(self, response: Any, messages: Any = None) -> None:
@@ -69,6 +78,8 @@ class RunBudget:
             breakdown["prompt_tokens"],
             breakdown["completion_tokens"],
             usage=usage,
+            cached_input_tokens=int(breakdown.get("cached_input_tokens") or 0),
+            cache_write_tokens=int(breakdown.get("cache_write_tokens") or 0),
         )
         # Prefer the metered total when the provider sent total_tokens that
         # does not equal prompt+completion (some gateways round).
@@ -80,7 +91,13 @@ class RunBudget:
                 completion = metered
             elif metered > prompt + completion:
                 completion += metered - (prompt + completion)
-        self.record(prompt, completion, cost)
+        self.record(
+            prompt,
+            completion,
+            cost,
+            cached_input_tokens=int(breakdown.get("cached_input_tokens") or 0),
+            cache_write_tokens=int(breakdown.get("cache_write_tokens") or 0),
+        )
 
     def exceeded(self) -> Optional[str]:
         """``token_budget_exceeded``, ``cost_budget_exceeded``, or ``None``."""
@@ -92,6 +109,8 @@ class RunBudget:
 
     def snapshot(self) -> Dict[str, Any]:
         reason = self.exceeded()
+        from proagent_os.metering import cache_hit_rate
+
         return {
             "max_tokens": self.max_tokens,
             "max_cost_usd": self.max_cost_usd,
@@ -99,6 +118,11 @@ class RunBudget:
             "used_cost_usd": round(self.cost_usd, 8),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cache_hit_rate": cache_hit_rate(
+                self.cached_input_tokens, self.prompt_tokens
+            ),
             "exceeded": reason is not None,
             "reason": reason,
         }
