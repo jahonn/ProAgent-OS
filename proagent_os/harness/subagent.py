@@ -398,6 +398,13 @@ async def run_delegate_subagent(arguments: Dict[str, Any], ctx: ToolContext) -> 
     child_task_id = ""
     status = "failed"
     try:
+        inherited_bypass = False
+        try:
+            from proagent_os.harness.cache import bypass_response_cache
+
+            inherited_bypass = bool(bypass_response_cache())
+        except Exception:
+            inherited_bypass = False
         child_result = await orchestrator.run_task(
             tenant_id,
             child_input,
@@ -408,6 +415,7 @@ async def run_delegate_subagent(arguments: Dict[str, Any], ctx: ToolContext) -> 
             root_task_id=root_task_id,
             delegation_depth=child_depth,
             run_budget=child_budget,
+            bypass_cache=inherited_bypass,
         )
         child_task_id = str(
             (child_result or {}).get("task_id")

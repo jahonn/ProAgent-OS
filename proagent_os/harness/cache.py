@@ -746,12 +746,26 @@ def llm_query_text(messages: Sequence[Any]) -> str:
     return text
 
 
-def llm_scope_key(*, model: str, role: str, tools: Any) -> str:
+def llm_scope_key(
+    *,
+    model: str,
+    role: str,
+    tools: Any,
+    provider: str = "",
+    temperature: float = 0.2,
+    response_format: Any = None,
+    prompt_versions: Any = None,
+) -> str:
+    """Semantic candidate scope. Non-text request invariants stay exact."""
     material = canonical_json(
         {
             "model": str(model or ""),
+            "provider": str(provider or ""),
             "role": str(role or ""),
             "tools": _canonical(tools or []),
+            "temperature": float(temperature),
+            "response_format": _canonical(response_format) if response_format is not None else None,
+            "prompt_versions": _canonical(prompt_versions or {}),
         }
     )
     return sha256_hex(material)[:32]
@@ -788,13 +802,27 @@ def llm_exact_key(
     return sha256_hex(material)
 
 
-def tool_exact_key(*, tenant_id: str, tool_name: str, arguments: Any) -> str:
+def tool_scope_key(tool_name: str, *, session_id: str = "") -> str:
+    name = str(tool_name or "")
+    if name == "memory_search":
+        return f"{name}:{str(session_id or '')}"
+    return name
+
+
+def tool_exact_key(
+    *,
+    tenant_id: str,
+    tool_name: str,
+    arguments: Any,
+    session_id: str = "",
+) -> str:
     material = canonical_json(
         {
             "tenant_id": tenant_id,
             "namespace": NAMESPACE_TOOL,
-            "scope_key": str(tool_name or ""),
+            "scope_key": tool_scope_key(tool_name, session_id=session_id),
             "tool": str(tool_name or ""),
+            "session_id": str(session_id or "") if str(tool_name or "") == "memory_search" else "",
             "arguments": _canonical(arguments or {}),
         }
     )
@@ -1020,7 +1048,10 @@ async def lookup_entry(
             namespace=namespace,
             scope_key=scope_key,
         )
-    if policy.semantic_enabled and query_text:
+    # Tool results identify resources (paths, URLs, filters, session memories).
+    # Semantic matching stays LLM-only so near-duplicate arguments cannot
+    # return a different file, URL, or session's private memories.
+    if policy.semantic_enabled and query_text and namespace == NAMESPACE_LLM:
         settings = get_settings()
         limit = int(settings.response_cache_semantic_candidates or 200)
         rows = await asyncio.to_thread(
@@ -1190,7 +1221,16 @@ async def lookup_llm_response(
         _note_status(CACHE_BYPASS)
         return None
     model, provider = _llm_model_and_provider(client)
-    scope = llm_scope_key(model=model, role=role, tools=tools)
+    prompt_versions = current_prompt_versions()
+    scope = llm_scope_key(
+        model=model,
+        role=role,
+        tools=tools,
+        provider=provider,
+        temperature=temperature,
+        response_format=response_format,
+        prompt_versions=prompt_versions,
+    )
     exact = llm_exact_key(
         tenant_id=tenant_id,
         scope_key=scope,
@@ -1201,7 +1241,7 @@ async def lookup_llm_response(
         tools=tools,
         temperature=temperature,
         response_format=response_format,
-        prompt_versions=current_prompt_versions(),
+        prompt_versions=prompt_versions,
     )
     lookup = await lookup_entry(
         tenant_id=tenant_id,
@@ -1231,7 +1271,16 @@ async def store_llm_response(
     if not llm_temperature_allows_cache(temperature):
         return None
     model, provider = _llm_model_and_provider(client)
-    scope = llm_scope_key(model=model, role=role, tools=tools)
+    prompt_versions = current_prompt_versions()
+    scope = llm_scope_key(
+        model=model,
+        role=role,
+        tools=tools,
+        provider=provider,
+        temperature=temperature,
+        response_format=response_format,
+        prompt_versions=prompt_versions,
+    )
     exact = llm_exact_key(
         tenant_id=tenant_id,
         scope_key=scope,
@@ -1242,7 +1291,7 @@ async def store_llm_response(
         tools=tools,
         temperature=temperature,
         response_format=response_format,
-        prompt_versions=current_prompt_versions(),
+        prompt_versions=prompt_versions,
     )
     return await store_entry(
         tenant_id=tenant_id,
@@ -1302,17 +1351,23 @@ async def lookup_tool_result(
     tool_name: str,
     arguments: Any,
     tool: Any = None,
+    session_id: str = "",
 ) -> Optional[CacheLookup]:
     if not tool_is_cacheable(tenant_id=tenant_id, tool_name=tool_name, tool=tool):
         if bypass_response_cache() and load_policy(tenant_id).enabled:
             _note_status(CACHE_BYPASS)
         return None
-    exact = tool_exact_key(tenant_id=tenant_id, tool_name=tool_name, arguments=arguments)
+    exact = tool_exact_key(
+        tenant_id=tenant_id,
+        tool_name=tool_name,
+        arguments=arguments,
+        session_id=session_id,
+    )
     return await lookup_entry(
         tenant_id=tenant_id,
         namespace=NAMESPACE_TOOL,
         exact_key=exact,
-        scope_key=str(tool_name or ""),
+        scope_key=tool_scope_key(tool_name, session_id=session_id),
         query_text=tool_query_text(tool_name, arguments),
     )
 
@@ -1324,12 +1379,18 @@ async def store_tool_result(
     arguments: Any,
     result: Any,
     tool: Any = None,
+    session_id: str = "",
 ) -> Optional[str]:
     if not tool_is_cacheable(tenant_id=tenant_id, tool_name=tool_name, tool=tool):
         return None
     if result is None or not bool(getattr(result, "ok", False)):
         return None
-    exact = tool_exact_key(tenant_id=tenant_id, tool_name=tool_name, arguments=arguments)
+    exact = tool_exact_key(
+        tenant_id=tenant_id,
+        tool_name=tool_name,
+        arguments=arguments,
+        session_id=session_id,
+    )
     payload = {
         "ok": bool(getattr(result, "ok", False)),
         "output": getattr(result, "output", None),
@@ -1339,7 +1400,7 @@ async def store_tool_result(
         tenant_id=tenant_id,
         namespace=NAMESPACE_TOOL,
         exact_key=exact,
-        scope_key=str(tool_name or ""),
+        scope_key=tool_scope_key(tool_name, session_id=session_id),
         query_text=tool_query_text(tool_name, arguments),
         payload=payload,
         estimated_cost_usd=0.0,

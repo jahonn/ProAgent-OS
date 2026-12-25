@@ -15,6 +15,7 @@ from proagent_os.harness.cache import (
     NAMESPACE_LLM,
     NAMESPACE_TOOL,
     CacheError,
+    bind_bypass_response_cache,
     cosine_similarity,
     invalidate_policy_cache,
     llm_exact_key,
@@ -22,9 +23,13 @@ from proagent_os.harness.cache import (
     llm_scope_key,
     load_policy,
     lookup_entry,
+    lookup_tool_result,
     store_entry,
+    store_tool_result,
     tokenize_features,
+    tool_exact_key,
     tool_is_cacheable,
+    unbind_bypass_response_cache,
     upsert_policy,
 )
 from proagent_os.harness.dlp import upsert_policy as upsert_dlp_policy
@@ -653,3 +658,132 @@ def test_upsert_policy_rejects_bad_threshold() -> None:
         upsert_policy(tenant_id, similarity_threshold=1.5)
     with pytest.raises(CacheError):
         upsert_policy(tenant_id, max_entries=0)
+
+
+def test_llm_semantic_scope_includes_request_invariants() -> None:
+    base = llm_scope_key(model="mock", role="planner", tools=None, provider="MockLLMProvider")
+    other_format = llm_scope_key(
+        model="mock",
+        role="planner",
+        tools=None,
+        provider="MockLLMProvider",
+        response_format={"type": "json_object"},
+    )
+    other_temp = llm_scope_key(
+        model="mock",
+        role="planner",
+        tools=None,
+        provider="MockLLMProvider",
+        temperature=0.0,
+    )
+    other_prompt = llm_scope_key(
+        model="mock",
+        role="planner",
+        tools=None,
+        provider="MockLLMProvider",
+        prompt_versions={"planner": {"version": 2}},
+    )
+    assert base != other_format
+    assert base != other_temp
+    assert base != other_prompt
+
+
+@pytest.mark.asyncio
+async def test_tool_cache_is_exact_and_session_scoped() -> None:
+    tenant_id = _insert_tenant("Tool Isolation Co")
+    _enable(tenant_id, semantic_enabled=True, similarity_threshold=0.92)
+    path_a = "data/customer_invoice_10001.txt"
+    path_b = "data/customer_invoice_10002.txt"
+    close = cosine_similarity(
+        tokenize_features(f'file_read {{"path":"{path_a}"}}'),
+        tokenize_features(f'file_read {{"path":"{path_b}"}}'),
+    )
+    assert close >= 0.92
+    await store_tool_result(
+        tenant_id=tenant_id,
+        tool_name="file_read",
+        arguments={"path": path_a},
+        result=ToolResult(ok=True, output={"text": "invoice-a"}),
+        tool=type("T", (), {"read_only": True, "name": "file_read"})(),
+    )
+    miss = await lookup_tool_result(
+        tenant_id=tenant_id,
+        tool_name="file_read",
+        arguments={"path": path_b},
+        tool=type("T", (), {"read_only": True, "name": "file_read"})(),
+    )
+    assert miss is not None
+    assert miss.status == "MISS"
+
+    await store_tool_result(
+        tenant_id=tenant_id,
+        tool_name="memory_search",
+        arguments={"query": "renewal"},
+        result=ToolResult(ok=True, output={"hits": [{"content": "session-a-secret"}]}),
+        tool=type("T", (), {"read_only": True, "name": "memory_search"})(),
+        session_id="sess_a",
+    )
+    other_session = await lookup_tool_result(
+        tenant_id=tenant_id,
+        tool_name="memory_search",
+        arguments={"query": "renewal"},
+        tool=type("T", (), {"read_only": True, "name": "memory_search"})(),
+        session_id="sess_b",
+    )
+    assert other_session is not None
+    assert other_session.status == "MISS"
+    same_session = await lookup_tool_result(
+        tenant_id=tenant_id,
+        tool_name="memory_search",
+        arguments={"query": "renewal"},
+        tool=type("T", (), {"read_only": True, "name": "memory_search"})(),
+        session_id="sess_a",
+    )
+    assert same_session is not None
+    assert same_session.status == CACHE_HIT
+    assert tool_exact_key(
+        tenant_id=tenant_id,
+        tool_name="memory_search",
+        arguments={"query": "renewal"},
+        session_id="sess_a",
+    ) != tool_exact_key(
+        tenant_id=tenant_id,
+        tool_name="memory_search",
+        arguments={"query": "renewal"},
+        session_id="sess_b",
+    )
+
+
+@pytest.mark.asyncio
+async def test_inherited_bypass_and_background_bypass() -> None:
+    with _client() as client:
+        tenant = _create(client, "Bypass Inherit Co")
+        headers = _headers(tenant["api_key"])
+        client.put("/api/v1/cache/policy", headers=headers, json={"enabled": True})
+        token = bind_bypass_response_cache(True)
+        try:
+            result = await get_services().orchestrator.run_task(
+                tenant["id"],
+                "Summarize conversion",
+            )
+        finally:
+            unbind_bypass_response_cache(token)
+        assert (result.get("cache") or {}).get("bypass", 0) >= 1
+        rows = get_db().fetchall(
+            "SELECT id FROM response_cache_entries WHERE tenant_id=?",
+            (tenant["id"],),
+        )
+        assert rows == []
+
+        accepted = client.post(
+            "/api/v1/tasks",
+            headers={**headers, "X-Bypass-Cache": "true"},
+            json={"input": "Summarize conversion", "background": True},
+        )
+        assert accepted.status_code == 202, accepted.text
+        await get_services().background.wait_idle(timeout_s=8.0)
+        rows = get_db().fetchall(
+            "SELECT id FROM response_cache_entries WHERE tenant_id=?",
+            (tenant["id"],),
+        )
+        assert rows == []

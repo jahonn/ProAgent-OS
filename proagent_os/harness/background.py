@@ -68,6 +68,7 @@ class _BackgroundJob:
     session_id: Optional[str]
     output_schema: Optional[Dict[str, Any]]
     output_schema_name: Optional[str]
+    bypass_cache: bool = False
     state: str = "queued"
     asyncio_task: Optional[asyncio.Task[Any]] = field(default=None, repr=False)
 
@@ -129,6 +130,7 @@ class BackgroundTaskRunner:
         session_id: Optional[str] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         output_schema_name: Optional[str] = None,
+        bypass_cache: bool = False,
     ) -> Dict[str, Any]:
         """Pre-create a queued task and schedule the orchestrator.
 
@@ -179,6 +181,7 @@ class BackgroundTaskRunner:
                 session_id=session_id,
                 output_schema=stored_schema,
                 output_schema_name=output_schema_name if stored_schema else None,
+                bypass_cache=bool(bypass_cache),
             )
             self._jobs[task_id] = job
             self._idle.clear()
@@ -303,6 +306,7 @@ class BackgroundTaskRunner:
                 output_schema=job.output_schema,
                 output_schema_name=job.output_schema_name,
                 precreated_task_id=job.task_id,
+                bypass_cache=bool(job.bypass_cache),
             )
         except TaskCanceledError as exc:
             await self._finalize_canceled(job, exc)

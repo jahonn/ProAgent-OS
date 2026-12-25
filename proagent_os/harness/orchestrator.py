@@ -772,6 +772,8 @@ class Orchestrator:
     ) -> Any:
         """Invoke a tool, serving a cached read-only result when policy allows."""
         tenant_id = str(getattr(ctx, "tenant_id", "") or current_tenant_id() or "")
+        extras = ctx.extras if isinstance(getattr(ctx, "extras", None), dict) else {}
+        session_id = str(extras.get("session_id") or "")
         tool = None
         getter = getattr(registry, "get", None)
         if callable(getter):
@@ -789,6 +791,7 @@ class Orchestrator:
                     tool_name=name,
                     arguments=arguments,
                     tool=tool,
+                    session_id=session_id,
                 )
                 if (
                     cached is not None
@@ -811,6 +814,7 @@ class Orchestrator:
                     arguments=arguments,
                     result=result,
                     tool=tool,
+                    session_id=session_id,
                 )
             except Exception:
                 logger.exception(
@@ -989,7 +993,16 @@ class Orchestrator:
                 load_policy as load_cache_policy,
             )
 
-            cache_bypass_token = bind_bypass_response_cache(bool(bypass_cache))
+            inherited_bypass = False
+            try:
+                from proagent_os.harness.cache import bypass_response_cache
+
+                inherited_bypass = bool(bypass_response_cache())
+            except Exception:
+                inherited_bypass = False
+            cache_bypass_token = bind_bypass_response_cache(
+                bool(bypass_cache) or inherited_bypass
+            )
             policy = load_cache_policy(tenant_id)
             if policy.enabled:
                 cache_stats_token = bind_run_cache_stats()

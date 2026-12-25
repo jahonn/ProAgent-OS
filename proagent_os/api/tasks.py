@@ -265,6 +265,7 @@ async def _submit_background_task(
     session_id: Optional[str],
     output_schema: Optional[dict],
     output_schema_name: Optional[str],
+    bypass_cache: bool = False,
 ) -> dict:
     try:
         return await svc.background.submit(
@@ -274,6 +275,7 @@ async def _submit_background_task(
             session_id=session_id,
             output_schema=output_schema,
             output_schema_name=output_schema_name,
+            bypass_cache=bypass_cache,
         )
     except BackgroundQueueFull as exc:
         raise HTTPException(429, exc.detail) from None
@@ -326,6 +328,7 @@ async def create_task(
                 session_id=stored_session_id,
                 output_schema=output_schema,
                 output_schema_name=output_schema_name,
+                bypass_cache=bypass_cache,
             )
             return JSONResponse(content=accepted, status_code=202)
         result = await svc.orchestrator.run_task(
@@ -380,6 +383,7 @@ async def create_task(
                 session_id=stored_session_id,
                 output_schema=output_schema,
                 output_schema_name=output_schema_name,
+                bypass_cache=bypass_cache,
             )
         except Exception:
             release_idempotency_key(tenant_id, key)
