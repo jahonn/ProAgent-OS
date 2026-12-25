@@ -100,6 +100,7 @@ def _isolate_db(tmp_path, monkeypatch):
     # SSE keepalives stay at the production default unless a test lowers them.
     monkeypatch.setenv("PROAGENT_SSE_HEARTBEAT_S", "15")
     monkeypatch.setenv("PROAGENT_SSE_QUEUE_MAXSIZE", "256")
+    monkeypatch.setenv("PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES", "2")
     # HITL mid-loop continue after approve (default on). Dedicated tests may flip it.
     monkeypatch.setenv("PROAGENT_HITL_RESUME_CONTINUE", "true")
     # Approve runs the paused gated tool once (default on). Dedicated tests may flip it.

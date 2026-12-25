@@ -28,6 +28,7 @@ class OpenAICompatProvider(LLMProvider):
         max_tokens: int = 2048,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: ToolChoice = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
         payload: Dict[str, Any] = {
             "model": self.model,
@@ -38,6 +39,9 @@ class OpenAICompatProvider(LLMProvider):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+        elif isinstance(response_format, dict) and response_format:
+            # json_schema / json_object only when the call is not a tool round.
+            payload["response_format"] = response_format
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=90.0) as client:

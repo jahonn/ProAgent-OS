@@ -70,6 +70,7 @@ class LLMProvider(ABC):
         max_tokens: int = 2048,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: ToolChoice = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
         raise NotImplementedError
 

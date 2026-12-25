@@ -31,6 +31,7 @@ class ObservedLLMProvider(LLMProvider):
         max_tokens: int = 2048,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: ToolChoice = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
         settings = get_settings()
         system = (settings.llm_provider or "mock").strip().lower() or "mock"
@@ -52,6 +53,7 @@ class ObservedLLMProvider(LLMProvider):
                     max_tokens=max_tokens,
                     tools=tools,
                     tool_choice=tool_choice,
+                    response_format=response_format,
                 )
                 quantity = llm_token_quantity(response)
                 if current is not None:

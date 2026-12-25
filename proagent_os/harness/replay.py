@@ -231,6 +231,15 @@ def _decode_task_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     decoded["trace"] = loads(decoded.pop("trace_json", "[]"), [])
     decoded["pending_action"] = loads(decoded.pop("pending_action_json", "{}"), {})
     decoded["hitl_checkpoint"] = loads(decoded.pop("hitl_checkpoint_json", "{}"), {})
+    schema_raw = decoded.pop("output_schema_json", "") or ""
+    decoded["output_schema"] = loads(schema_raw, None) if schema_raw else None
+    structured_raw = decoded.pop("structured_output_json", "") or ""
+    decoded["structured_output"] = loads(structured_raw, None) if structured_raw else None
+    valid_raw = decoded.get("structured_output_valid")
+    if valid_raw is None or valid_raw == "":
+        decoded["structured_output_valid"] = None
+    else:
+        decoded["structured_output_valid"] = bool(int(valid_raw))
     return decoded
 
 
@@ -513,6 +522,10 @@ def build_replay_bundle(
             "hitl_action_preview": public_hitl_action_preview(
                 pending, status=str(task.get("status") or "")
             ),
+            "output_schema_present": bool(task.get("output_schema")),
+            "structured_output_valid": task.get("structured_output_valid"),
+            "structured_output": task.get("structured_output"),
+            "structured_output_error": task.get("structured_output_error") or None,
         },
         "timeline": timeline,
         "audit_events": audit_events,

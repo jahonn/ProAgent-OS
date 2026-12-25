@@ -268,3 +268,41 @@ observation. Default matching requires the replay tool sequence to match
 the bundle.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md), [EVAL.md](EVAL.md).
+
+## 6. Structured JSON Schema task output
+
+Ask the aggregator for a JSON value that matches a schema. Omit
+`output_schema` to keep the historical free-text answer. Invalid schemas
+return HTTP 422. Repair attempts are bounded by
+`PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` (default 2).
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+export PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES=2
+
+curl -s -X POST http://localhost:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Summarize conversion risks from the private KB",
+    "output_schema_name": "risk_summary",
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "summary": {"type": "string"},
+        "risk": {"type": "string", "enum": ["low", "medium", "high"]}
+      },
+      "required": ["summary", "risk"],
+      "additionalProperties": false
+    }
+  }'
+```
+
+The create response and `GET /api/v1/tasks/{id}` include
+`structured_output`, `structured_output_valid`, and
+`structured_output_error`. The same body works on
+`POST /api/v1/tasks/stream`; `task.completed` carries the redacted
+structured fields. A HITL pause keeps the schema on the checkpoint so
+resume still validates the final answer.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).

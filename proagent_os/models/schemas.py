@@ -100,6 +100,8 @@ class TaskCreate(BaseModel):
     input: str
     conversation_id: Optional[str] = None
     session_id: Optional[str] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    output_schema_name: Optional[str] = None
 
 
 class KbIngestUrl(BaseModel):
@@ -264,4 +266,9 @@ class TaskRead(BaseModel):
     hitl_lease_active: bool = False
     hitl_approved_tools: List[str] = Field(default_factory=list)
     hitl_action_preview: Optional[HitlActionPreview] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    output_schema_name: Optional[str] = None
+    structured_output: Optional[Any] = None
+    structured_output_valid: Optional[bool] = None
+    structured_output_error: Optional[str] = None
 
