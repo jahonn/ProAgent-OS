@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from proagent_os.auth import AdminDep, TenantDep, enforce
+from proagent_os.auth import AdminDep, TenantDep, enforce, enforce_if_scoped
 from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.audit import (
     EVENT_API_KEY_CREATED,
@@ -184,6 +184,7 @@ def get_me(tenant: TenantDep) -> dict:
 def update_me(body: TenantUpdate, tenant: TenantDep) -> dict:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Admin has no brand profile; use a tenant key")
+    enforce_if_scoped(tenant, Permission.TENANT_BRAND_WRITE)
     store = BrandStore()
     updated = store.update(tenant["id"], goals=body.goals, constraints=body.constraints, tone=body.tone)
     return updated.__dict__ if updated else {}

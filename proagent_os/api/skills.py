@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from proagent_os.auth import TenantDep
+from proagent_os.auth import TenantDep, enforce_if_scoped
 from proagent_os.models.schemas import SkillInvoke
+from proagent_os.rbac import Permission
 from proagent_os.services import get_services
 
 router = APIRouter()
@@ -41,6 +42,7 @@ def get_skill(skill_id: str, _tenant: TenantDep) -> dict:
 
 @router.post("/{skill_id}/invoke")
 async def invoke_skill(skill_id: str, body: SkillInvoke, tenant: TenantDep) -> dict:
+    enforce_if_scoped(tenant, Permission.TASK_RUN)
     try:
         result = await get_services().skills.invoke(skill_id, tenant_id=tenant["id"], **body.arguments)
     except KeyError:
