@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 from proagent_os.auth import TenantDep, enforce
+from proagent_os.config import get_settings
 from proagent_os.db import get_db, loads
+from proagent_os.harness.events import (
+    EVENT_TASK_FAILED,
+    EventEmitter,
+    iter_sse_frames,
+    sanitize_error_message,
+)
 from proagent_os.harness.audit import (
     EVENT_TASK_PAUSED,
     EVENT_TASK_REJECTED,
@@ -116,15 +125,24 @@ def _audit_task_decide(
     )
 
 
-@router.post("")
-async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
+def _require_task_writer(tenant: dict) -> None:
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key to run tasks")
     enforce(tenant, Permission.TASK_WRITE)
-    svc = get_services()
+
+
+def _normalized_create_session_id(body: TaskCreate) -> str:
     session_id = normalize_session_id(body.session_id) if body.session_id else ""
     if body.session_id and not session_id:
         raise HTTPException(422, "session_id is invalid")
+    return session_id
+
+
+@router.post("")
+async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
+    _require_task_writer(tenant)
+    svc = get_services()
+    session_id = _normalized_create_session_id(body)
     result = await svc.orchestrator.run_task(
         tenant["id"],
         body.input,
@@ -132,6 +150,97 @@ async def create_task(body: TaskCreate, tenant: TenantDep) -> dict:
         session_id=session_id or None,
     )
     return result
+
+
+@router.post("/stream")
+async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> StreamingResponse:
+    """Run a task and stream typed lifecycle events as ``text/event-stream``.
+
+    Auth, RBAC, rate limiting, request schema, and ``session_id`` match
+    ``POST /api/v1/tasks``. The stream always ends with ``task.completed``,
+    ``hitl.paused``, or ``task.failed``. Payloads are secret-redacted.
+    """
+    _require_task_writer(tenant)
+    session_id = _normalized_create_session_id(body)
+    settings = get_settings()
+    emitter = EventEmitter(maxsize=settings.sse_queue_maxsize)
+    heartbeat_s = float(settings.sse_heartbeat_s)
+    tenant_id = str(tenant["id"])
+    conversation_id = body.conversation_id
+    input_text = body.input
+    stored_session_id = session_id or None
+
+    async def _run() -> None:
+        try:
+            await get_services().orchestrator.run_task(
+                tenant_id,
+                input_text,
+                conversation_id=conversation_id,
+                session_id=stored_session_id,
+                event_sink=emitter,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "task_stream_failed tenant_id=%s error=%s",
+                tenant_id,
+                sanitize_error_message(exc),
+            )
+            if not emitter.terminal:
+                await emitter.emit(
+                    EVENT_TASK_FAILED,
+                    {
+                        "task_id": emitter.task_id,
+                        "error": sanitize_error_message(exc),
+                    },
+                    task_id=emitter.task_id or None,
+                )
+        finally:
+            if not emitter.terminal:
+                await emitter.emit(
+                    EVENT_TASK_FAILED,
+                    {
+                        "task_id": emitter.task_id,
+                        "error": "stream ended without a terminal event",
+                    },
+                    task_id=emitter.task_id or None,
+                )
+            await emitter.close()
+
+    async def _generate():
+        runner = asyncio.create_task(_run())
+        try:
+            async for frame in iter_sse_frames(emitter, heartbeat_s=heartbeat_s):
+                if await request.is_disconnected():
+                    break
+                yield frame
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if not runner.done():
+                if emitter.terminal:
+                    try:
+                        await runner
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                else:
+                    runner.cancel()
+                    try:
+                        await runner
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            if not emitter.closed:
+                await emitter.close()
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("", response_model=list[TaskListItem])
