@@ -454,6 +454,46 @@ def test_filters_dedup_cooldown_and_delivery_history(monkeypatch: pytest.MonkeyP
         assert cooled.status_code == 429, cooled.text
         assert cooled.json()["status"] == "rate_limited"
 
+        still_cooled = _hook(
+            client,
+            trigger_id,
+            matched_payload,
+            secret,
+            extra_headers={"X-Delivery-Id": "deliv-2"},
+        )
+        assert still_cooled.status_code == 429, still_cooled.text
+        assert still_cooled.json()["status"] == "rate_limited"
+
+        history_limited = client.get(
+            f"/api/v1/triggers/{trigger_id}/deliveries",
+            headers=headers,
+        )
+        assert history_limited.status_code == 200, history_limited.text
+        limited_statuses = {row["status"] for row in history_limited.json()["deliveries"]}
+        assert "rate_limited" in limited_statuses
+
+        cleared = client.patch(
+            f"/api/v1/triggers/{trigger_id}",
+            headers=headers,
+            json={"cooldown_seconds": 0},
+        )
+        assert cleared.status_code == 200, cleared.text
+        retried = _hook(
+            client,
+            trigger_id,
+            matched_payload,
+            secret,
+            extra_headers={"X-Delivery-Id": "deliv-2"},
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["status"] == "dispatched"
+        assert retried.json()["task_id"]
+        task_count = get_db().fetchone(
+            "SELECT COUNT(*) AS n FROM tasks WHERE tenant_id=?",
+            (tenant["id"],),
+        )
+        assert int(task_count["n"]) == 2
+
         history = client.get(
             f"/api/v1/triggers/{trigger_id}/deliveries",
             headers=headers,
@@ -462,7 +502,6 @@ def test_filters_dedup_cooldown_and_delivery_history(monkeypatch: pytest.MonkeyP
         statuses = {row["status"] for row in history.json()["deliveries"]}
         assert "filtered" in statuses
         assert "dispatched" in statuses
-        assert "rate_limited" in statuses
         for row in history.json()["deliveries"]:
             assert "signing_secret" not in row
             assert row["payload_sha256"]

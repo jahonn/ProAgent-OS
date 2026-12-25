@@ -653,6 +653,55 @@ def _existing_delivery(trigger_id: str, delivery_key: str) -> Optional[Dict[str,
     )
 
 
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 503})
+
+
+def _delivery_is_retryable(row: Mapping[str, Any]) -> bool:
+    """True when a prior attempt failed before a task was created."""
+    if row.get("task_id"):
+        return False
+    status = str(row.get("status") or "")
+    if status not in {STATUS_RATE_LIMITED, STATUS_FAILED}:
+        return False
+    try:
+        http_status = int(row.get("http_status") or 0)
+    except (TypeError, ValueError):
+        return False
+    return http_status in _RETRYABLE_HTTP_STATUSES
+
+
+def _reclaim_retryable_delivery(trigger_id: str, delivery_key: str) -> Optional[Dict[str, Any]]:
+    """Reuse a delivery row after a retryable pre-dispatch rejection.
+
+    Returns the reclaimed row when this caller won the claim, otherwise None.
+    """
+    existing = _existing_delivery(trigger_id, delivery_key)
+    if existing is None or not _delivery_is_retryable(existing):
+        return None
+    with get_db().connect() as conn:
+        cur = conn.execute(
+            """
+            UPDATE event_trigger_deliveries
+            SET status=?, http_status=NULL, error_message=NULL, task_id=NULL
+            WHERE id=? AND trigger_id=? AND delivery_key=?
+              AND (task_id IS NULL OR task_id='')
+              AND status IN (?, ?)
+              AND http_status IN (429, 503)
+            """,
+            (
+                STATUS_DISPATCHED,
+                existing["id"],
+                trigger_id,
+                delivery_key,
+                STATUS_RATE_LIMITED,
+                STATUS_FAILED,
+            ),
+        )
+        if int(cur.rowcount or 0) != 1:
+            return None
+    return _existing_delivery(trigger_id, delivery_key)
+
+
 def _parse_iso(value: str) -> Optional[datetime]:
     text = str(value or "").strip()
     if not text:
@@ -807,13 +856,17 @@ async def ingest_signed_event(
                 http_status=None,
             )
         except sqlite3.IntegrityError:
-            existing = _existing_delivery(trigger_id, delivery_key)
-            return 200, {
-                "status": STATUS_DEDUPLICATED,
-                "delivery_id": (existing or {}).get("id"),
-                "task_id": (existing or {}).get("task_id"),
-                "trigger_id": trigger_id,
-            }
+            reclaimed = _reclaim_retryable_delivery(trigger_id, delivery_key)
+            if reclaimed is not None:
+                delivery_row = reclaimed
+            else:
+                existing = _existing_delivery(trigger_id, delivery_key)
+                return 200, {
+                    "status": STATUS_DEDUPLICATED,
+                    "delivery_id": (existing or {}).get("id"),
+                    "task_id": (existing or {}).get("task_id"),
+                    "trigger_id": trigger_id,
+                }
     else:
         delivery_row = _insert_delivery(
             trigger_id=trigger_id,
