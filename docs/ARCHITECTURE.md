@@ -665,6 +665,49 @@ content stays off spans unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`.
 Migration `0015_task_structured_output` adds the task columns. No new
 dependency.
 
+## Task create idempotency (`Idempotency-Key`)
+
+`POST /api/v1/tasks` accepts an optional Stripe-style `Idempotency-Key`
+header so a client retry after a network timeout or a gateway 502 does
+not start a second LLM run or re-invoke side-effecting tools. The header
+is read after tenant auth, `task.write` RBAC, and request validation, so
+unauthorized or invalid creates never write a row. Omitting the header
+keeps the historical create path and does zero extra database reads or
+writes.
+
+The key is stripped, then must be 1..255 printable ASCII characters with
+no control characters or newlines. An invalid key returns HTTP 422.
+`request_hash` is the SHA-256 hex digest of canonical JSON for the
+normalized payload (`input`, `conversation_id`, `session_id`,
+`output_schema`, `output_schema_name`). Claims live in
+`task_idempotency_keys` (migration `0017_task_idempotency`), keyed by
+`(tenant_id, idempotency_key)`.
+
+Atomic claim flow:
+
+1. Delete an expired row for that tenant and key (`expires_at <= now`),
+   and opportunistically delete other expired rows.
+2. `INSERT OR IGNORE` a row with `status='in_progress'`.
+3. If this caller inserted the row, run the orchestrator once. On a
+   normal return, including `completed` and `awaiting_human`, persist
+   `status='completed'`, `task_id`, `http_status=200`, and the
+   secret-redacted public create payload. The fresh response includes
+   `Idempotency-Key: <key>` and `X-Idempotency-Replayed: false`.
+4. If the insert did not take: a different `request_hash` returns HTTP
+   409 (`Idempotency-Key already used with a different request payload`);
+   `in_progress` returns HTTP 409 (`A request with this Idempotency-Key
+   is already in progress`); `completed` returns the stored JSON with
+   `X-Idempotency-Replayed: true` and does not call the orchestrator,
+   LLM, or tools.
+5. An unhandled exception before a response is produced deletes the
+   `in_progress` claim so the client can retry the same key.
+
+TTL is `PROAGENT_IDEMPOTENCY_TTL_S` (default 86400 seconds, clamped to
+`[60, 604800]`; invalid or empty values fall back to 86400). After
+expiry the same key may start a fresh task. Tenant B using the same key
+as tenant A runs independently. `POST /api/v1/tasks/stream` is unchanged.
+Code: `proagent_os/harness/idempotency.py`. No new dependency.
+
 ## Structured run replay and offline tool-stub eval
 
 A persisted task already has the plan, phase trace, HITL checkpoint /
@@ -747,6 +790,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`), including redacted `hitl.specialist_messages` | Hosted trajectory dashboards |
 | Real-time SSE task execution stream (`POST /api/v1/tasks/stream`) with typed lifecycle events, secret redaction, HITL / guardrail / budget frames, and keepalive comments | Resume / replay of an in-flight SSE cursor (`Last-Event-ID`) |
 | Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
+| Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -765,6 +809,7 @@ for fixture layout and matching rules.
 
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/structured_output.py` — output schema ingress checks, JSON extraction, validation, and repair prompts
+- `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge

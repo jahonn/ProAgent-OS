@@ -107,7 +107,7 @@ def test_migration_0012_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 16
+    assert versions[-1] == 17
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=12")["name"]
         == "0012_tenant_context_policies"

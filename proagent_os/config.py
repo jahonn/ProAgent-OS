@@ -146,6 +146,10 @@ class Settings(BaseSettings):
     # Flat plans and invalid DAGs stay sequential. Clamped to >= 1.
     # See docs/ARCHITECTURE.md.
     dag_max_concurrency: int = 1
+    # Stripe-style Idempotency-Key TTL for POST /api/v1/tasks. Default 86400s
+    # (24h). Clamped to [60, 604800]. Invalid or empty values fall back to
+    # 86400. Omitting the header does zero extra DB I/O. See docs/ARCHITECTURE.md.
+    idempotency_ttl_s: int = 86400
     # SSE task stream keepalives. Idle longer than this many seconds emits
     # ``: keepalive``. 0 disables heartbeats. Default 15s. Tests may lower it.
     sse_heartbeat_s: float = 15.0
@@ -600,6 +604,38 @@ class Settings(BaseSettings):
     def _coerce_dag_max_concurrency(cls, value: object) -> object:
         # Invalid / empty → sequential default (1). Values < 1 clamp to 1.
         return _coerce_positive_int(value, default=1)
+
+    @field_validator("idempotency_ttl_s", mode="before")
+    @classmethod
+    def _coerce_idempotency_ttl_s(cls, value: object) -> object:
+        # Invalid / empty → 86400. Clamp to [60, 604800]. Keep startup alive.
+        default = 86400
+        min_ttl = 60
+        max_ttl = 604800
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return default
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = int(float(text))
+                except ValueError:
+                    return default
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        if parsed < min_ttl:
+            return min_ttl
+        if parsed > max_ttl:
+            return max_ttl
+        return parsed
 
     @field_validator("sse_heartbeat_s", mode="before")
     @classmethod
