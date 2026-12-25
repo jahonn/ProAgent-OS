@@ -190,6 +190,9 @@ def test_rate_limit_429_is_per_tenant(caplog: pytest.LogCaptureFixture, monkeypa
         PROAGENT_RATE_LIMIT_REQUESTS="2",
         PROAGENT_RATE_LIMIT_WINDOW_SECONDS="60",
     )
+    # Pin the fixed window so a minute-boundary rollover cannot turn the
+    # third admin request into HTTP 200.
+    monkeypatch.setattr("proagent_os.ratelimit.time.time", lambda: 1_700_000_000.0)
     with _client() as client:
         first = _create(client, "Limited A")
         second = _create(client, "Limited B")
