@@ -140,7 +140,7 @@ flowchart LR
 
 | Piece | Behavior now | Still planned |
 | --- | --- | --- |
-| Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Richer session objects beyond `session_id` |
+| Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled`. `POST .../cancel` moves `awaiting_human` or a cooperative active run to `canceled` | Richer session objects beyond `session_id` |
 | Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or a pre-tool guardrail `REQUIRE_APPROVAL` decision, or `POST /api/v1/tasks/{id}/pause` | Richer policy engines beyond the built-in env hooks |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed, preview}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). `preview` is a redacted `ActionPreview` (`summary`, `risk_level`, `reversible`, `fields`, `source`) computed only at pause. Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution and no preview. | Session-wide action schemas |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, `gated_arguments` copied from the snapshot, optional `approved_tools` (sorted, deduplicated tool names granted with `scope="run"`), and a bounded `specialist_messages` window (role, content, name, `tool_call_id`, and `tool_calls` with `id` / `name` / `arguments`) captured at the gated pause. Session grants live in `session_tool_grants` (migration `0014`), not on the checkpoint | Per-call argument previews on the grant |
@@ -557,7 +557,7 @@ cross-tenant 404. PUT/DELETE write `tenant.mcp_server.updated` /
 ## Per-tenant lifecycle webhooks (opt-in)
 
 Tenants may register signed outbound webhooks in `tenant_webhooks`
-(migration `0016`). Supported events are `task.completed`, `task.failed`,
+(migration `0016`). Supported events are `task.completed`, `task.failed`, `task.canceled`,
 `hitl.paused`, `hitl.resumed`, and `hitl.rejected`. `events_json` is a
 JSON list of those names or `["*"]`. A tenant with no enabled rows does
 no webhook network I/O and does not add task latency.
@@ -620,9 +620,10 @@ tokens are redacted with the same helpers as replay export.
 | `budget.exceeded` | Per-run token/cost cap hits | `reason`, `tokens`, `cost_usd` |
 | `task.completed` | Aggregator finished | `task_id`, `status`, `answer`, `summary`, plus the create-task result fields (`structured_output*` when `output_schema` was set) |
 | `task.failed` | Unhandled run error | `task_id`, `error` (sanitized; no traceback) |
+| `task.canceled` | Cooperative cancel finished | `task_id`, `status`, `cancel_reason`, `canceled_at` |
 
 The stream always ends with one terminal event: `task.completed`,
-`hitl.paused`, or `task.failed`. Parallel DAG waves
+`hitl.paused`, `task.canceled`, or `task.failed`. Parallel DAG waves
 (`PROAGENT_DAG_MAX_CONCURRENCY > 1`) may interleave step events, but
 each SSE frame is written atomically. Idle periods longer than
 `PROAGENT_SSE_HEARTBEAT_S` (default 15; `0` disables) emit a comment
@@ -664,6 +665,45 @@ records `output_schema_present` and `structured_output_valid`. GenAI
 content stays off spans unless `PROAGENT_OTEL_CAPTURE_CONTENT=true`.
 Migration `0015_task_structured_output` adds the task columns. No new
 dependency.
+
+## Cooperative task cancellation
+
+`POST /api/v1/tasks/{task_id}/cancel` accepts an optional JSON body
+`{"reason":"..."}`. The reason is stripped; empty is allowed; more than
+500 characters after strip returns HTTP 422. The route requires a tenant
+API key and `task.write` (same writer guard as `POST /api/v1/tasks`).
+A missing task and a non-admin cross-tenant id both return 404.
+
+Durable state lives in `task_cancellations` (migration `0018`), keyed by
+`(tenant_id, task_id)`, with `requested_at`, `canceled_at`, `reason`, and
+`requested_by`. An in-process registry of `asyncio.Event` wakeups lets a
+running loop notice immediately; a cancel issued in another process is
+visible on the next planner / step / LLM / tool boundary via one indexed
+lookup. When no cancel has been requested, that lookup is the only extra
+DB work, and only at those boundaries.
+
+State transitions:
+
+* Already `canceled`: HTTP 200 with the canceled task payload,
+  `canceled: true`, and `idempotent: true`. No second audit row and no
+  second `task.canceled` webhook.
+* Already terminal (`completed`, `failed`, HITL `cancelled`, `rejected`):
+  HTTP 409.
+* `awaiting_human`: the task moves to `canceled` immediately. Pending
+  HITL checkpoint and `pending_action` are cleared so a later
+  `POST /api/v1/tasks/{id}/resume` or `POST .../reject` returns HTTP 409. The
+  route writes `task.canceled` to the audit log and dispatches the
+  `task.canceled` webhook when the tenant has one enabled.
+* Active (`running` / `pending` / `in_progress`): the request is
+  persisted, the in-process event is set, `task.cancel_requested` is
+  audited, and the response is HTTP 200 with the current status and
+  `cancel_requested: true`. The orchestrator then stops at the next
+  safe boundary, persists `status="canceled"` (not `failed`), emits
+  SSE `task.canceled`, records the OTel span attribute, writes
+  `task.canceled` to the audit log, and dispatches the webhook.
+
+`POST /api/v1/tasks/{id}/resume` and `POST /api/v1/tasks/{id}/reject`
+refuse a `canceled` task with HTTP 409.
 
 ## Task create idempotency (`Idempotency-Key`)
 
@@ -791,6 +831,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Real-time SSE task execution stream (`POST /api/v1/tasks/stream`) with typed lifecycle events, secret redaction, HITL / guardrail / budget frames, and keepalive comments | Resume / replay of an in-flight SSE cursor (`Last-Event-ID`) |
 | Opt-in structured JSON Schema task output (`output_schema`) with bounded validation-repair, HITL checkpoint preservation, and `PROAGENT_STRUCTURED_OUTPUT_MAX_RETRIES` | Full JSON Schema Draft-07 (`$ref`, `allOf`, `if`/`then`) |
 | Stripe-style `Idempotency-Key` request deduplication on `POST /api/v1/tasks` (`task_idempotency_keys`, `PROAGENT_IDEMPOTENCY_TTL_S`) so a retry after timeout or 502 does not double-run the orchestrator | Idempotency for `POST /api/v1/tasks/stream` and other mutating routes |
+| Cooperative task cancellation (`POST /api/v1/tasks/{id}/cancel`, `task_cancellations`, SSE / webhook / audit `task.canceled`) | Hard-kill of an in-flight LLM or tool call before the next safe boundary |
 | Docs mapping to platform patterns | Richer live policy dashboards |
 | Pre-tool / post-tool guardrails (`GuardrailEngine`, opt-in `PROAGENT_TOOL_DENY_PATTERNS` / `PROAGENT_TOOL_ARG_DENY_REGEX` / `PROAGENT_TOOL_OUTPUT_REDACT_PATTERNS` / `PROAGENT_TOOL_REDACT_SECRETS`) with mid-batch `DENY` and `REQUIRE_APPROVAL` interrupts on the existing HITL pause path | Richer policy engines beyond the built-in env hooks |
 | Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, session-wide approval grants (`scope="session"`, `session_tool_grants`, bounded TTL, `GET`/`DELETE /api/v1/sessions/{session_id}/approval-grants`) that last across later tasks sharing `(tenant_id, session_id)`, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`), and specialist message-history checkpoint / restore on HITL resume (`specialist_messages` inside `hitl_checkpoint_json`) | Per-call argument constraints on a session grant |
@@ -810,6 +851,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/orchestrator.py` — outer + inner loops
 - `proagent_os/harness/structured_output.py` — output schema ingress checks, JSON extraction, validation, and repair prompts
 - `proagent_os/harness/idempotency.py` — Stripe-style `Idempotency-Key` claim, replay, and TTL for `POST /api/v1/tasks`
+- `proagent_os/harness/cancellation.py` — cooperative cancel registry, durable `task_cancellations` helpers, `TaskCanceledError`
 - `proagent_os/harness/events.py` — typed task events, bounded queue sink, SSE framing
 - `proagent_os/harness/loop.py` — phases and trajectory helpers
 - `proagent_os/harness/replan.py` — heuristic replan triggers and optional LLM sufficiency judge

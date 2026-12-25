@@ -165,6 +165,12 @@ def _isolate_db(tmp_path, monkeypatch):
         reset_webhooks()
     except Exception:
         pass
+    try:
+        from proagent_os.harness.cancellation import reset_cancellation_registry
+
+        reset_cancellation_registry()
+    except Exception:
+        pass
     reset_token_verifier()
     get_settings.cache_clear()
     reset_llm_cache()

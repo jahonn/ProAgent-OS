@@ -18,6 +18,8 @@ from proagent_os.harness.events import (
     sanitize_error_message,
 )
 from proagent_os.harness.audit import (
+    EVENT_TASK_CANCEL_REQUESTED,
+    EVENT_TASK_CANCELED,
     EVENT_TASK_PAUSED,
     EVENT_TASK_REJECTED,
     EVENT_TASK_RESUMED,
@@ -25,6 +27,16 @@ from proagent_os.harness.audit import (
     list_task_audit_events,
     record_principal_audit_event,
     resolve_audit_actor,
+)
+from proagent_os.harness.cancellation import (
+    ACTIVE_STATUSES,
+    MAX_CANCEL_REASON_CHARS,
+    STATUS_AWAITING_HUMAN,
+    STATUS_CANCELED,
+    TERMINAL_STATUSES,
+    cancel_awaiting_human_task,
+    public_cancel_fields,
+    request_task_cancellation,
 )
 from proagent_os.harness.idempotency import (
     IdempotencyConflict,
@@ -59,6 +71,7 @@ from proagent_os.harness.structured_output import (
     validate_output_schema,
 )
 from proagent_os.models.schemas import (
+    TaskCancel,
     TaskCreate,
     TaskHitlNote,
     TaskListItem,
@@ -271,8 +284,8 @@ async def stream_task(body: TaskCreate, tenant: TenantDep, request: Request) -> 
 
     Auth, RBAC, rate limiting, request schema, and ``session_id`` match
     ``POST /api/v1/tasks``. Optional ``output_schema`` is validated the same
-    way. The stream always ends with ``task.completed``, ``hitl.paused``, or
-    ``task.failed``. Payloads are secret-redacted.
+    way. The stream always ends with ``task.completed``, ``hitl.paused``,
+    ``task.canceled``, or ``task.failed``. Payloads are secret-redacted.
     """
     _require_task_writer(tenant)
     session_id = _normalized_create_session_id(body)
@@ -521,6 +534,8 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     row = _get_owned_task(task_id, tenant)
     if row["tenant_id"] != tenant["id"]:
         raise HTTPException(404, "task not found")
+    if str(row.get("status") or "") == STATUS_CANCELED:
+        raise HTTPException(409, "task is canceled")
     note = (body.note if body else "") or ""
     reexecute = bool(body.reexecute) if body else False
     scope = body.scope if body else "once"
@@ -598,6 +613,8 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
     row = _get_owned_task(task_id, tenant)
     if row["tenant_id"] != tenant["id"]:
         raise HTTPException(404, "task not found")
+    if str(row.get("status") or "") == STATUS_CANCELED:
+        raise HTTPException(409, "task is canceled")
     note = (body.note if body else "") or ""
     _audit_task_decide("reject", tenant, task_id)
     try:
@@ -618,3 +635,176 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
         details={"has_note": bool(note)},
     )
     return rejected
+
+
+def _normalize_cancel_reason(body: TaskCancel | None) -> str:
+    raw = "" if body is None else body.reason
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str):
+        raise HTTPException(422, "reason must be a string")
+    reason = raw.strip()
+    if len(reason) > MAX_CANCEL_REASON_CHARS:
+        raise HTTPException(422, "reason must be at most 500 characters")
+    return reason
+
+
+def _canceled_task_payload(row: dict, *, idempotent: bool = False) -> dict:
+    payload = _with_execute_receipts([_decode_task_row(row)])[0]
+    payload.update(public_cancel_fields(str(row["tenant_id"]), str(row["id"])))
+    payload["canceled"] = True
+    payload["status"] = STATUS_CANCELED
+    payload["task_id"] = str(row["id"])
+    if idempotent:
+        payload["idempotent"] = True
+    return payload
+
+
+def _dispatch_canceled_webhook(tenant_id: str, task_id: str, payload: dict) -> None:
+    try:
+        from proagent_os.harness.webhooks import (
+            EVENT_TASK_CANCELED as WEBHOOK_TASK_CANCELED,
+            dispatch_task_lifecycle,
+        )
+
+        dispatch_task_lifecycle(
+            tenant_id,
+            WEBHOOK_TASK_CANCELED,
+            payload,
+            task_id=task_id,
+            extra={
+                "status": STATUS_CANCELED,
+                "reason": payload.get("cancel_reason") or "",
+                "canceled_at": payload.get("canceled_at") or "",
+            },
+        )
+    except Exception:
+        logger.exception(
+            "webhook task.canceled dispatch failed tenant_id=%s task_id=%s",
+            tenant_id,
+            task_id,
+        )
+
+
+@router.post("/{task_id}/cancel")
+def cancel_task(task_id: str, tenant: TenantDep, body: TaskCancel | None = None) -> dict:
+    """Request cooperative cancellation of a task.
+
+    ``awaiting_human`` transitions to ``canceled`` immediately and fences
+    pending HITL state. Active runs persist a cancel request and stop at the
+    next planner / step / LLM / tool boundary. Already ``canceled`` is
+    idempotent HTTP 200. Other terminal statuses return HTTP 409.
+    Requires ``task.write``. Cross-tenant or missing tasks return 404.
+    """
+    _require_task_writer(tenant)
+    row = _get_owned_task(task_id, tenant)
+    if row["tenant_id"] != tenant["id"]:
+        raise HTTPException(404, "task not found")
+    reason = _normalize_cancel_reason(body)
+    status = str(row.get("status") or "")
+    tenant_id = str(tenant["id"])
+    actor = resolve_audit_actor(tenant)
+
+    if status == STATUS_CANCELED:
+        return _canceled_task_payload(row, idempotent=True)
+
+    if status in TERMINAL_STATUSES:
+        raise HTTPException(
+            409,
+            f"cannot cancel task in status {status!r}",
+        )
+
+    if status == STATUS_AWAITING_HUMAN:
+        updated = cancel_awaiting_human_task(
+            tenant_id,
+            task_id,
+            reason=reason,
+            requested_by=actor,
+        )
+        if updated is None:
+            row = _get_owned_task(task_id, tenant)
+            status = str(row.get("status") or "")
+            if status == STATUS_CANCELED:
+                return _canceled_task_payload(row, idempotent=True)
+            if status in TERMINAL_STATUSES:
+                raise HTTPException(
+                    409,
+                    f"cannot cancel task in status {status!r}",
+                )
+            # Resume won the race and re-opened the task; fall through to
+            # cooperative cancel of the now-active run.
+        else:
+            payload = _canceled_task_payload(updated)
+            record_principal_audit_event(
+                tenant,
+                EVENT_TASK_CANCELED,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                details={
+                    "reason": reason,
+                    "canceled_at": payload.get("canceled_at") or "",
+                    "immediate": True,
+                },
+            )
+            _dispatch_canceled_webhook(tenant_id, task_id, payload)
+            return payload
+
+    if status not in ACTIVE_STATUSES and status != STATUS_AWAITING_HUMAN:
+        # Unknown non-terminal status: still accept a cooperative request.
+        pass
+
+    record = request_task_cancellation(
+        tenant_id,
+        task_id,
+        reason=reason,
+        requested_by=actor,
+    )
+    created = bool(record.get("created"))
+    # If the runner already finished between the status read and this write,
+    # re-check and apply the terminal / canceled branches.
+    latest = _get_owned_task(task_id, tenant)
+    latest_status = str(latest.get("status") or "")
+    if latest_status == STATUS_CANCELED:
+        return _canceled_task_payload(latest, idempotent=not created)
+    if latest_status in TERMINAL_STATUSES:
+        raise HTTPException(
+            409,
+            f"cannot cancel task in status {latest_status!r}",
+        )
+    if latest_status == STATUS_AWAITING_HUMAN:
+        updated = cancel_awaiting_human_task(
+            tenant_id,
+            task_id,
+            reason=reason,
+            requested_by=actor,
+        )
+        if updated is not None:
+            payload = _canceled_task_payload(updated)
+            record_principal_audit_event(
+                tenant,
+                EVENT_TASK_CANCELED,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                details={
+                    "reason": reason,
+                    "canceled_at": payload.get("canceled_at") or "",
+                    "immediate": True,
+                },
+            )
+            _dispatch_canceled_webhook(tenant_id, task_id, payload)
+            return payload
+
+    if created:
+        record_principal_audit_event(
+            tenant,
+            EVENT_TASK_CANCEL_REQUESTED,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            details={"reason": reason, "status": latest_status},
+        )
+    current = _with_execute_receipts([_decode_task_row(latest)])[0]
+    current.update(public_cancel_fields(tenant_id, task_id))
+    current["cancel_requested"] = True
+    current["task_id"] = task_id
+    current["status"] = latest_status
+    return current

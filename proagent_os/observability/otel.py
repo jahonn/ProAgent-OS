@@ -671,8 +671,8 @@ def start_span(
     try:
         yield span
     except Exception as exc:
-        # HITL pauses are control flow, not span failures.
-        if type(exc).__name__ != "RunPaused":
+        # HITL pauses and cooperative cancels are control flow, not span failures.
+        if type(exc).__name__ not in {"RunPaused", "TaskCanceledError"}:
             span.set_status(2, type(exc).__name__)
         raise
     finally:

@@ -1256,6 +1256,8 @@ class TaskHitlService:
           continue remaining plan steps with the human decision injected.
         """
         row = self._require(tenant_id, task_id)
+        if row["status"] == "canceled":
+            raise ValueError("cannot resume a canceled task")
         if row["status"] != STATUS_AWAITING_HUMAN:
             raise ValueError(
                 f"cannot resume task in status {row['status']!r}; "
@@ -1672,6 +1674,8 @@ class TaskHitlService:
             stuck_continue = row["status"] == STATUS_RUNNING and checkpoint_is_resumable(
                 row.get("hitl_checkpoint")
             )
+            if row["status"] == "canceled":
+                raise ValueError("cannot reject a canceled task")
             if row["status"] != STATUS_AWAITING_HUMAN and not stuck_continue:
                 raise ValueError(
                     f"cannot reject task in status {row['status']!r}; "

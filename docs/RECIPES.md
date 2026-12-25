@@ -323,7 +323,7 @@ export PROAGENT_WEBHOOK_ALLOW_PRIVATE_URLS=false
 curl -s -X POST "http://localhost:8080/api/v1/tenants/${TENANT_ID}/webhooks" \
   -H "Authorization: Bearer ${TENANT_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://hooks.example.com/proagent","events":["task.completed","task.failed","hitl.paused","hitl.resumed","hitl.rejected"]}'
+  -d '{"url":"https://hooks.example.com/proagent","events":["task.completed","task.failed","task.canceled","hitl.paused","hitl.resumed","hitl.rejected"]}'
 ```
 
 The create response includes `secret` once. Later `GET` list/detail
@@ -358,5 +358,30 @@ same curl: the body matches, `task_id` is unchanged, and
 `X-Idempotency-Replayed` is `true`. Keys are 1..255 printable ASCII
 characters after trimming. TTL defaults to 24 hours and is clamped to
 `[60, 604800]`.
+
+Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 9. Cancel a running or paused task
+
+`POST /api/v1/tasks/{id}/cancel` requires `task.write`. An optional
+`reason` is stripped and capped at 500 characters. An `awaiting_human`
+task becomes `canceled` immediately; a later resume or reject returns
+HTTP 409. A `running` task records the request and stops at the next
+planner, step, LLM, or tool boundary. Repeating cancel on an already
+`canceled` task is HTTP 200 with `idempotent: true`. Canceling a
+`completed` or `failed` task is HTTP 409.
+
+```bash
+export PROAGENT_LLM_PROVIDER=mock
+
+curl -s -X POST "http://localhost:8080/api/v1/tasks/${TASK_ID}/cancel" \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"operator requested stop"}'
+```
+
+Subscribe a webhook to `task.canceled` (or `["*"]`) to receive the
+terminal cancel event. SSE `POST /api/v1/tasks/stream` ends with
+`task.canceled` when a cooperative cancel finishes the run.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
