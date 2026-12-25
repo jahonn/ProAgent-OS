@@ -304,6 +304,11 @@ def _normalize_timeline_event(index: int, row: Mapping[str, Any]) -> Dict[str, A
         "judge",
         "follow_up_hint",
         "budget",
+        "reused",
+        "step_id",
+        "replan_round",
+        "step_index",
+        "dag_order_fallback",
     ):
         if key in row and key != "kind":
             value = row.get(key)

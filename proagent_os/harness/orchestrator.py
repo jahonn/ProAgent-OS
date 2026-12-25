@@ -54,6 +54,12 @@ from proagent_os.harness.budget import (
     record_run_usage,
     unbind_run_budget,
 )
+from proagent_os.harness.dag import (
+    apply_plan_order,
+    normalize_plan,
+    select_reusable_steps,
+    step_id_of,
+)
 from proagent_os.harness.loop import LoopPhase, event
 from proagent_os.harness.memory import ConversationMemory
 from proagent_os.harness.registry import AgentRegistry
@@ -118,6 +124,50 @@ def _open_gated_snapshot(pending: Any, checkpoint: Any) -> Optional[Dict[str, An
     if not isinstance(ckpt_args, dict) or not _json_obj_equal(ckpt_args, parsed["arguments"]):
         return None
     return parsed
+
+
+def _format_prior_step_results(
+    step_results: Optional[List[Dict[str, Any]]],
+    *,
+    limit: int = 2400,
+) -> str:
+    """Compact completed step outputs for a downstream specialist prompt."""
+    if not step_results:
+        return ""
+    lines = ["Prior step results:"]
+    for item in step_results:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("id") or item.get("agent") or "step")
+        agent = str(item.get("agent") or "")
+        preview = str(item.get("result") or "").strip()
+        if len(preview) > 800:
+            preview = preview[:797] + "..."
+        if agent and agent != label:
+            lines.append(f"- {label} ({agent}): {preview}")
+        else:
+            lines.append(f"- {label}: {preview}")
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _step_result_row(
+    step: Dict[str, Any],
+    *,
+    agent_id: str,
+    goal: str,
+    result: str,
+    reused: bool = False,
+) -> Dict[str, Any]:
+    row: Dict[str, Any] = {"agent": agent_id, "goal": goal, "result": result}
+    sid = step_id_of(step)
+    if sid:
+        row["id"] = sid
+    if reused:
+        row["reused"] = True
+    return row
 
 
 def _args_summary(arguments: Dict[str, Any], limit: int = 240) -> str:
@@ -455,31 +505,32 @@ class Orchestrator:
         ctx = ToolContext(tenant_id=tenant_id, task_id=task_id)
         hitl = TaskHitlService()
         replan_attempt = 0
+        prior_plan: Optional[Dict[str, Any]] = None
+        prior_step_results: Optional[List[Dict[str, Any]]] = None
         while True:
+            plan = apply_plan_order(plan)
+            self.db.update(
+                "tasks",
+                {"plan_json": dumps(plan), "updated_at": utcnow()},
+                "id=?",
+                (task_id,),
+            )
             step_results = []
             try:
-                for step_index, step in enumerate(plan.get("steps", [])):
-                    if self._note_budget_exceeded(
-                        trace,
-                        boundary="specialist_step",
-                        noted=budget_noted,
-                        step_index=step_index,
-                    ):
-                        break
-                    agent_id = step.get("agent", "researcher")
-                    goal = step.get("goal", input_text)
-                    result = await self._run_specialist(
-                        agent_id,
-                        goal,
-                        input_text,
-                        brand_block,
-                        ctx,
-                        trace,
-                        prior_context=prior_block,
-                        step_index=step_index,
-                        follow_up_hint=follow_up_hint,
-                    )
-                    step_results.append({"agent": agent_id, "goal": goal, "result": result})
+                step_results = await self._run_plan(
+                    plan=plan,
+                    input_text=input_text,
+                    brand_block=brand_block,
+                    ctx=ctx,
+                    trace=trace,
+                    prior_block=prior_block,
+                    budget_noted=budget_noted,
+                    follow_up_hint=follow_up_hint,
+                    replan_round=replan_attempt,
+                    prior_plan=prior_plan,
+                    prior_results=prior_step_results,
+                    step_results=step_results,
+                )
             except RunPaused as paused:
                 return self._pause_for_hitl(
                     hitl=hitl,
@@ -539,6 +590,8 @@ class Orchestrator:
             if follow_up_hint:
                 replan_fields["follow_up_hint"] = follow_up_hint[:500]
             trace.append(event(LoopPhase.REPLAN, **replan_fields))
+            prior_plan = plan
+            prior_step_results = list(step_results)
             plan = await self._plan(
                 input_text,
                 brand_block,
@@ -870,6 +923,7 @@ class Orchestrator:
         plan = checkpoint.get("plan") if isinstance(checkpoint.get("plan"), dict) else (row.get("plan") or {})
         if not isinstance(plan, dict):
             plan = {"steps": [], "summary": ""}
+        plan = apply_plan_order(plan)
         step_results: List[Dict[str, Any]] = list(checkpoint.get("completed_steps") or [])
         if not isinstance(step_results, list):
             step_results = []
@@ -917,44 +971,40 @@ class Orchestrator:
                 hitl_seed_arguments=gated.get("seed_arguments"),
                 hitl_specialist_messages=specialist_messages_from_checkpoint(checkpoint),
                 approved_tools=approved_tools,
+                prior_step_results=step_results,
             )
-            step_results.append(
-                {
-                    "agent": paused_agent,
-                    "goal": paused_goal,
-                    "result": result,
-                    "hitl_resumed": True,
-                }
-            )
-
+            resumed_row: Dict[str, Any] = {
+                "agent": paused_agent,
+                "goal": paused_goal,
+                "result": result,
+                "hitl_resumed": True,
+            }
             steps = list(plan.get("steps") or [])
+            if 0 <= paused_idx < len(steps):
+                paused_step = steps[paused_idx] if isinstance(steps[paused_idx], dict) else {}
+                paused_id = step_id_of(paused_step)
+                if paused_id:
+                    resumed_row["id"] = paused_id
+            step_results.append(resumed_row)
+
             budget_noted = {"budget": False}
-            for step_index, step in enumerate(steps):
-                if step_index <= paused_idx:
-                    continue
-                if lease is not None:
-                    require_hitl_lease(lease)
-                if self._note_budget_exceeded(
-                    trace,
-                    boundary="specialist_step",
-                    noted=budget_noted,
-                    step_index=step_index,
-                ):
-                    break
-                agent_id = step.get("agent", "researcher")
-                goal = step.get("goal", input_text)
-                step_out = await self._run_specialist(
-                    agent_id,
-                    goal,
-                    input_text,
-                    brand_block,
-                    ctx,
-                    trace,
-                    prior_context=prior_block,
-                    step_index=step_index,
-                    approved_tools=approved_tools,
-                )
-                step_results.append({"agent": agent_id, "goal": goal, "result": step_out})
+            step_results = await self._run_plan(
+                plan=plan,
+                input_text=input_text,
+                brand_block=brand_block,
+                ctx=ctx,
+                trace=trace,
+                prior_block=prior_block,
+                budget_noted=budget_noted,
+                follow_up_hint="",
+                replan_round=0,
+                prior_plan=None,
+                prior_results=None,
+                step_results=step_results,
+                start_index=paused_idx + 1,
+                approved_tools=approved_tools,
+                lease=lease,
+            )
         except RunPaused as paused:
             # Nested HITL during continue — pause again with a fresh checkpoint.
             if lease is not None:
@@ -1661,6 +1711,112 @@ class Orchestrator:
             receipt="recorded",
         )
 
+    async def _run_plan(
+        self,
+        *,
+        plan: Dict[str, Any],
+        input_text: str,
+        brand_block: str,
+        ctx: ToolContext,
+        trace: List[Dict[str, Any]],
+        prior_block: str,
+        budget_noted: Dict[str, bool],
+        follow_up_hint: str,
+        replan_round: int,
+        prior_plan: Optional[Dict[str, Any]],
+        prior_results: Optional[List[Dict[str, Any]]],
+        step_results: List[Dict[str, Any]],
+        start_index: int = 0,
+        approved_tools: Optional[List[str]] = None,
+        lease: Optional[HitlLease] = None,
+    ) -> List[Dict[str, Any]]:
+        """Execute plan steps in DAG order, reusing succeeded replan steps.
+
+        ``plan`` is ordered in place. ``step_results`` is appended as steps
+        finish so a HITL pause can persist the completed prefix. Reused
+        steps inject the cached result, emit ``reused: True``, and do not
+        call the specialist LLM or tools.
+        """
+        ordered = apply_plan_order(plan)
+        plan.clear()
+        plan.update(ordered)
+        steps = list(plan.get("steps") or [])
+        if plan.get("dag_order_fallback"):
+            trace.append(
+                event(
+                    LoopPhase.PLAN,
+                    dag_order_fallback=plan.get("dag_order_fallback"),
+                    replan_round=replan_round,
+                    note="invalid DAG metadata; running original sequential order",
+                )
+            )
+
+        reusable: Dict[int, Dict[str, Any]] = {}
+        if replan_round > 0 and prior_plan is not None and prior_results is not None:
+            reusable = select_reusable_steps(prior_plan, prior_results, plan)
+
+        for step_index, step in enumerate(steps):
+            if step_index < start_index:
+                continue
+            if not isinstance(step, dict):
+                step = {}
+            if lease is not None:
+                require_hitl_lease(lease)
+
+            cached = reusable.get(step_index)
+            if cached is not None:
+                agent_id = str(step.get("agent") or cached.get("agent") or "researcher")
+                goal = str(step.get("goal") or cached.get("goal") or input_text)
+                cached_result = str(cached.get("result") or "")
+                row = _step_result_row(
+                    step,
+                    agent_id=agent_id,
+                    goal=goal,
+                    result=cached_result,
+                    reused=True,
+                )
+                step_results.append(row)
+                reuse_fields: Dict[str, Any] = {
+                    "agent": agent_id,
+                    "reused": True,
+                    "replan_round": replan_round,
+                    "step_index": step_index,
+                    "content_preview": cached_result[:500],
+                    "tool_call_count": 0,
+                }
+                sid = step_id_of(step)
+                if sid:
+                    reuse_fields["step_id"] = sid
+                trace.append(event(LoopPhase.SPECIALIST, **reuse_fields))
+                continue
+
+            if self._note_budget_exceeded(
+                trace,
+                boundary="specialist_step",
+                noted=budget_noted,
+                step_index=step_index,
+            ):
+                break
+            agent_id = step.get("agent", "researcher")
+            goal = step.get("goal", input_text)
+            result = await self._run_specialist(
+                agent_id,
+                goal,
+                input_text,
+                brand_block,
+                ctx,
+                trace,
+                prior_context=prior_block,
+                step_index=step_index,
+                follow_up_hint=follow_up_hint,
+                approved_tools=approved_tools,
+                prior_step_results=step_results,
+            )
+            step_results.append(
+                _step_result_row(step, agent_id=agent_id, goal=goal, result=result)
+            )
+        return step_results
+
     async def _plan(
         self,
         task: str,
@@ -1677,10 +1833,17 @@ class Orchestrator:
             "You are the Planner agent. Create a short plan as JSON with keys "
             "`steps` (list of {agent, goal, tools}) and `summary`."
         )
+        system += (
+            " Steps may include optional `id` (string) and `depends_on` "
+            "(list of earlier step ids) so independent work can be ordered as a DAG."
+        )
         if phase == LoopPhase.REPLAN or prior_plan is not None:
             system += (
                 " Revise the plan given the prior plan and observations. "
-                "Return JSON with the same `steps` / `summary` shape."
+                "Return JSON with the same `steps` / `summary` shape. "
+                "Keep unchanged succeeded steps with the same `id` and the same "
+                "`agent` / `goal` so the harness can reuse those results without "
+                "re-running the specialist. Only add or edit steps that still need work."
             )
         user_content = f"Task: {task}\n\nAvailable agents: {[a.id for a in self.agents.list()]}"
         if prior_plan is not None:
@@ -1705,6 +1868,7 @@ class Orchestrator:
             ],
             "summary": "Default two-step plan",
         }
+        parsed = normalize_plan(parsed)
         trace.append(
             event(
                 phase,
@@ -1735,6 +1899,7 @@ class Orchestrator:
         hitl_specialist_messages: Optional[List[Any]] = None,
         approved_tools: Optional[List[str]] = None,
         follow_up_hint: str = "",
+        prior_step_results: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         spec = self.agents.get(agent_id)
         tools_allowed = list((spec.tools if spec else []) or ["kb_search", "clock"])
@@ -1754,6 +1919,9 @@ class Orchestrator:
         user_blob = f"Overall task: {task}\nYour goal: {goal}"
         if follow_up_hint:
             user_blob += f"\nFollow-up hint: {follow_up_hint[:1000]}"
+        prior_block_text = _format_prior_step_results(prior_step_results)
+        if prior_block_text:
+            user_blob += "\n\n" + prior_block_text
         if prior_context:
             user_blob = (
                 f"Prior conversation (compacted):\n{prior_context}\n\n{user_blob}"
