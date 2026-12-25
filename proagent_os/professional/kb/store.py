@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -19,6 +18,7 @@ from proagent_os.professional.kb.fts import (
 )
 from proagent_os.professional.kb.ingest import fetch_url_text, read_local_file
 from proagent_os.professional.kb.retrieve import (
+    pack_embedding,
     rank_chunks,
     rank_chunks_lexical,
     rank_chunks_with_embeddings,
@@ -32,11 +32,16 @@ _VALID_MODES = {"bm25", "hybrid", "vector"}
 
 
 def new_stack_mode_from_env() -> Optional[str]:
-    """Return the FTS5/RRF mode when ``PROAGENT_KB_RETRIEVAL_MODE`` is set."""
-    raw = os.environ.get("PROAGENT_KB_RETRIEVAL_MODE")
+    """Return the FTS5/RRF mode when ``PROAGENT_KB_RETRIEVAL_MODE`` is set.
+
+    Resolves through ``Settings`` so both process env vars and ``.env`` files
+    are honored. ``None`` means the variable is unset and search keeps the
+    historical ``PROAGENT_KB_RETRIEVAL`` path.
+    """
+    raw = get_settings().kb_retrieval_mode
     if raw is None:
         return None
-    value = raw.strip().lower()
+    value = str(raw).strip().lower()
     if not value:
         return None
     if value not in _VALID_MODES:
@@ -68,10 +73,10 @@ def resolve_search_mode(
 
 
 def process_needs_embeddings() -> bool:
-    settings = get_settings()
     env_mode = new_stack_mode_from_env()
-    if env_mode in {"hybrid", "vector"}:
-        return True
+    if env_mode is not None:
+        return env_mode != "bm25"
+    settings = get_settings()
     return settings.kb_retrieval != "bm25"
 
 
@@ -189,48 +194,99 @@ class KnowledgeBase:
             tag_list = _normalize_tags(meta.get("tags"))
         if tag_list:
             meta["tags"] = tag_list
-        self._delete_document_rows(tenant_id, document_id, keep_document=True)
-        self.db.update(
-            "kb_documents",
-            {
-                "source": new_source,
-                "title": new_title,
-                "content": new_content,
-                "metadata_json": dumps(meta),
-                "tags_json": dumps(tag_list),
-            },
-            "id=? AND tenant_id=?",
+        chunks = chunk_text(new_content)
+        # Embed before any destructive write so a failed request leaves the
+        # previously searchable chunks, embeddings, and FTS rows intact.
+        vectors, model, dims = self._embed_chunks(chunks)
+        old_chunks = self.db.fetchall(
+            "SELECT id FROM kb_chunks WHERE document_id=? AND tenant_id=?",
             (document_id, tenant_id),
         )
-        chunks = chunk_text(new_content)
-        vectors = None
-        model = ""
-        dims = 0
-        settings = get_settings()
-        if process_needs_embeddings() and chunks:
-            embedder = get_embedder()
-            get_vector_store(settings).ensure_available(self.db)
-            vectors = embedder.embed_texts(chunks)
-            model = embedder.model
-            dims = embedder.dims
+        old_ids = [row["id"] for row in old_chunks]
         written: List[Tuple[str, str]] = []
+        new_rows: List[Tuple[str, int, str]] = []
         for i, ch in enumerate(chunks):
             chunk_id = new_id("chk")
-            self.db.insert(
-                "kb_chunks",
-                {
-                    "id": chunk_id,
-                    "document_id": document_id,
-                    "tenant_id": tenant_id,
-                    "chunk_index": i,
-                    "content": ch,
-                    "tokens_estimate": max(1, len(ch.split())),
-                },
-            )
             written.append((chunk_id, ch))
-            if vectors is not None:
-                self._write_embedding(chunk_id, tenant_id, vectors[i], dims=dims, model=model)
-        self._index_chunks(tenant_id, document_id, new_title, new_source, written)
+            new_rows.append((chunk_id, i, ch))
+        settings = get_settings()
+        store = get_vector_store(settings)
+        with self.db.connect() as conn:
+            fts_delete_document(conn, tenant_id, document_id)
+            for chunk_id in old_ids:
+                conn.execute(
+                    "DELETE FROM kb_chunk_embeddings WHERE chunk_id=? AND tenant_id=?",
+                    (chunk_id, tenant_id),
+                )
+            conn.execute(
+                "DELETE FROM kb_chunks WHERE document_id=? AND tenant_id=?",
+                (document_id, tenant_id),
+            )
+            conn.execute(
+                """
+                UPDATE kb_documents
+                SET source=?, title=?, content=?, metadata_json=?, tags_json=?
+                WHERE id=? AND tenant_id=?
+                """,
+                (
+                    new_source,
+                    new_title,
+                    new_content,
+                    dumps(meta),
+                    dumps(tag_list),
+                    document_id,
+                    tenant_id,
+                ),
+            )
+            for i, (chunk_id, _chunk_index, ch) in enumerate(new_rows):
+                conn.execute(
+                    """
+                    INSERT INTO kb_chunks (
+                        id, document_id, tenant_id, chunk_index, content, tokens_estimate
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chunk_id,
+                        document_id,
+                        tenant_id,
+                        _chunk_index,
+                        ch,
+                        max(1, len(ch.split())),
+                    ),
+                )
+                if vectors is not None and store.kind == "blob":
+                    conn.execute(
+                        """
+                        INSERT INTO kb_chunk_embeddings (
+                            chunk_id, tenant_id, dims, embedding, model
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            chunk_id,
+                            tenant_id,
+                            dims,
+                            pack_embedding(vectors[i]),
+                            model,
+                        ),
+                    )
+                upsert_chunk(
+                    conn,
+                    chunk_id=chunk_id,
+                    tenant_id=tenant_id,
+                    document_id=document_id,
+                    content=ch,
+                    title=new_title,
+                    source=new_source,
+                )
+        # sqlite-vec rows live outside the blob tables. Drop stale vectors only
+        # after replacement embeddings exist and the SQL transaction committed.
+        if store.kind != "blob" and old_ids:
+            store.delete(self.db, old_ids)
+        if vectors is not None and store.kind != "blob":
+            for i, (chunk_id, _content) in enumerate(written):
+                self._write_embedding(
+                    chunk_id, tenant_id, vectors[i], dims=dims, model=model
+                )
         return {
             "document_id": document_id,
             "title": new_title,
@@ -567,6 +623,21 @@ class KnowledgeBase:
             vectors.append(vec)
         return vectors
 
+    def _embed_chunks(
+        self, chunks: Sequence[str]
+    ) -> Tuple[Optional[List[List[float]]], str, int]:
+        if not process_needs_embeddings() or not chunks:
+            return None, "", 0
+        embedder = get_embedder()
+        settings = get_settings()
+        get_vector_store(settings).ensure_available(self.db)
+        vectors = embedder.embed_texts(list(chunks))
+        if len(vectors) != len(chunks):
+            raise EmbeddingsError(
+                f"embedder returned {len(vectors)} vectors for {len(chunks)} chunks"
+            )
+        return vectors, embedder.model, embedder.dims
+
     def _write_embedding(
         self,
         chunk_id: str,
@@ -637,16 +708,9 @@ class KnowledgeBase:
                     (document_id, tenant_id),
                 )
         store = get_vector_store()
-        if store.kind != "blob":
-            # sqlite-vec rows are keyed by chunk id; missing cleanup is non-fatal
-            # for the blob default. Best-effort delete when the store exposes it.
-            deleter = getattr(store, "delete", None)
-            if callable(deleter):
-                for chunk in chunks:
-                    try:
-                        deleter(self.db, chunk["id"], tenant_id)
-                    except Exception:
-                        pass
+        chunk_ids = [chunk["id"] for chunk in chunks]
+        if chunk_ids and store.kind != "blob":
+            store.delete(self.db, chunk_ids)
 
 
 def _legacy_methods(mode: str) -> List[str]:

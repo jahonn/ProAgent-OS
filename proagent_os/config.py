@@ -4,7 +4,7 @@ import json
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, List, Literal
+from typing import Any, List, Literal, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -286,10 +286,10 @@ class Settings(BaseSettings):
     # blob: float32 rows in kb_chunk_embeddings, cosine in Python.
     # sqlite_vec: optional vec0 index (the vec extra). BM25 does not read this.
     kb_vector_store: Literal["blob", "sqlite_vec"] = "blob"
-    # FTS5 BM25 + Reciprocal Rank Fusion stack. Default hybrid when this
-    # variable selects the new path. Leave unset to keep PROAGENT_KB_RETRIEVAL
-    # (bm25 by default) so existing installs keep historical ranking.
-    kb_retrieval_mode: Literal["hybrid", "bm25", "vector"] = "hybrid"
+    # FTS5 BM25 + Reciprocal Rank Fusion stack. None (unset) keeps
+    # PROAGENT_KB_RETRIEVAL (bm25 by default). When set, hybrid is the
+    # documented default for that variable. Loaded from env and .env.
+    kb_retrieval_mode: Optional[Literal["hybrid", "bm25", "vector"]] = None
     kb_rrf_k: int = Field(default=60, ge=1, le=1000)
 
     # In-process fixed window per tenant (admin and anonymous are separate buckets).
@@ -337,6 +337,15 @@ class Settings(BaseSettings):
     def _normalize_choice(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
+        return value
+
+    @field_validator("kb_retrieval_mode", mode="before")
+    @classmethod
+    def _unset_empty_kb_retrieval_mode(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("oidc_issuer", "oidc_audience", "oidc_client_id", mode="before")

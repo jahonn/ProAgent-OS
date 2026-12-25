@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- KB review follow-ups: `update_document` embeds before replacing chunks, `PROAGENT_KB_RETRIEVAL_MODE` is read from Settings/`.env` (explicit `bm25` skips embeddings), filtered FTS search applies allowed chunk ids before `LIMIT`, and `SqliteVecVectorStore.delete` removes stale `kb_vec_d*` rows on update/delete. Package version stays `0.1.1`.
 - Scoped tenant API keys now require matching write permissions on remaining mutating routes, and grace-period rotation keeps an earlier key expiry and rejects expired keys.
 
 ### Docs

@@ -390,3 +390,166 @@ def test_migration_backfills_existing_chunks():
     _use_mode_search = kb.search(tid, "mnopqr", top_k=1, mode="bm25")
     assert _use_mode_search
     assert _use_mode_search[0]["title"] == "Backfill"
+
+
+def test_update_document_keeps_old_chunks_when_embedder_fails(monkeypatch):
+    _use(monkeypatch, PROAGENT_KB_RETRIEVAL_MODE="hybrid")
+    tid = _tenant()
+    kb = get_services().kb
+    meta = kb.ingest_text(tid, "manual", "Keep", "original uniquephrase_keep content")
+    doc_id = meta["document_id"]
+    before_chunks = get_db().fetchall(
+        "SELECT id, content FROM kb_chunks WHERE document_id=?",
+        (doc_id,),
+    )
+    before_fts = get_db().fetchall(
+        "SELECT chunk_id, body FROM kb_chunks_fts WHERE document_id=?",
+        (doc_id,),
+    )
+    assert before_chunks and before_fts
+    assert kb.search(tid, "uniquephrase_keep", top_k=3)
+
+    fail = {"on": True}
+
+    class BoomEmbedder:
+        model = "stub"
+        dims = 64
+
+        def embed_texts(self, texts):
+            from proagent_os.professional.kb.embeddings import EmbeddingsError, StubEmbedder
+
+            if fail["on"]:
+                raise EmbeddingsError("transient embeddings failure")
+            return StubEmbedder(dims=64).embed_texts(texts)
+
+    monkeypatch.setattr(
+        "proagent_os.professional.kb.store.get_embedder",
+        lambda settings=None: BoomEmbedder(),
+    )
+    from proagent_os.professional.kb.embeddings import EmbeddingsError
+
+    with pytest.raises(EmbeddingsError, match="transient"):
+        kb.update_document(tid, doc_id, content="replacement uniquephrase_lost content")
+
+    fail["on"] = False
+
+    after_chunks = get_db().fetchall(
+        "SELECT id, content FROM kb_chunks WHERE document_id=?",
+        (doc_id,),
+    )
+    after_fts = get_db().fetchall(
+        "SELECT chunk_id, body FROM kb_chunks_fts WHERE document_id=?",
+        (doc_id,),
+    )
+    assert [row["id"] for row in after_chunks] == [row["id"] for row in before_chunks]
+    assert [row["content"] for row in after_chunks] == [row["content"] for row in before_chunks]
+    assert [row["chunk_id"] for row in after_fts] == [row["chunk_id"] for row in before_fts]
+    hits = kb.search(tid, "uniquephrase_keep", top_k=3)
+    assert hits and hits[0]["doc_id"] == doc_id
+    assert kb.search(tid, "uniquephrase_lost", top_k=3) == []
+    stored = get_db().fetchone("SELECT content FROM kb_documents WHERE id=?", (doc_id,))
+    assert "uniquephrase_keep" in stored["content"]
+
+
+def test_retrieval_mode_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROAGENT_KB_RETRIEVAL_MODE", raising=False)
+    (tmp_path / ".env").write_text("PROAGENT_KB_RETRIEVAL_MODE=hybrid\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    get_settings.cache_clear()
+    from proagent_os.professional.kb.store import (
+        new_stack_mode_from_env,
+        process_needs_embeddings,
+        resolve_search_mode,
+    )
+
+    assert get_settings().kb_retrieval_mode == "hybrid"
+    assert new_stack_mode_from_env() == "hybrid"
+    mode, use_new_stack = resolve_search_mode()
+    assert mode == "hybrid"
+    assert use_new_stack is True
+    assert process_needs_embeddings() is True
+
+
+def test_search_bm25_filters_allowed_chunks_before_limit(monkeypatch):
+    _use(monkeypatch, PROAGENT_KB_RETRIEVAL_MODE="bm25")
+    tid = _tenant()
+    kb = get_services().kb
+    allowed_ids = []
+    for i in range(35):
+        meta = kb.ingest_text(
+            tid,
+            "manual",
+            f"Excluded {i}",
+            "rankterm_qzx " * 12,
+            tags=["skip"],
+        )
+        del meta
+    first = kb.ingest_text(
+        tid,
+        "manual",
+        "Allowed A",
+        "rankterm_qzx allowed alpha",
+        tags=["keep"],
+    )
+    second = kb.ingest_text(
+        tid,
+        "manual",
+        "Allowed B",
+        "rankterm_qzx allowed beta with extra filler words",
+        tags=["keep"],
+    )
+    rows = get_db().fetchall(
+        "SELECT id, document_id FROM kb_chunks WHERE tenant_id=?",
+        (tid,),
+    )
+    allowed_docs = {first["document_id"], second["document_id"]}
+    allowed_ids = [row["id"] for row in rows if row["document_id"] in allowed_docs]
+    assert len(allowed_ids) == 2
+
+    with get_db().connect() as conn:
+        unfiltered = search_bm25(conn, tid, "rankterm_qzx", limit=2)
+        filtered = search_bm25(
+            conn,
+            tid,
+            "rankterm_qzx",
+            limit=2,
+            chunk_ids=allowed_ids,
+        )
+    assert unfiltered is not None and len(unfiltered) == 2
+    assert all(chunk_id not in allowed_ids for chunk_id, _score in unfiltered)
+    assert filtered is not None
+    assert [chunk_id for chunk_id, _score in filtered] == [
+        chunk_id for chunk_id, _score in filtered if chunk_id in allowed_ids
+    ]
+    assert len(filtered) == 2
+    assert set(chunk_id for chunk_id, _score in filtered) == set(allowed_ids)
+
+    hits = kb.search(tid, "rankterm_qzx", top_k=2, filters={"tags": ["keep"]})
+    assert len(hits) == 2
+    assert {hit["title"] for hit in hits} == {"Allowed A", "Allowed B"}
+
+
+def test_explicit_bm25_mode_skips_embeddings_despite_legacy_hybrid(monkeypatch):
+    _use(
+        monkeypatch,
+        PROAGENT_KB_RETRIEVAL="hybrid",
+        PROAGENT_KB_RETRIEVAL_MODE="bm25",
+    )
+    from proagent_os.professional.kb.store import process_needs_embeddings
+
+    assert process_needs_embeddings() is False
+
+    def boom(settings=None):
+        raise AssertionError("BM25 mode must not construct an embedder")
+
+    monkeypatch.setattr("proagent_os.professional.kb.store.get_embedder", boom)
+    tid = _tenant()
+    kb = get_services().kb
+    meta = kb.ingest_text(tid, "manual", "Offline", "bm25 only uniquephrase_nobed")
+    assert meta["chunks"] >= 1
+    assert get_db().fetchone("SELECT COUNT(*) AS n FROM kb_chunk_embeddings")["n"] == 0
+    hits = kb.search(tid, "uniquephrase_nobed", top_k=1)
+    assert hits and hits[0]["title"] == "Offline"
+    kb.update_document(tid, meta["document_id"], content="bm25 only uniquephrase_still")
+    assert get_db().fetchone("SELECT COUNT(*) AS n FROM kb_chunk_embeddings")["n"] == 0
+    assert kb.search(tid, "uniquephrase_still", top_k=1)

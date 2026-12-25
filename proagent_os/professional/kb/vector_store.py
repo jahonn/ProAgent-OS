@@ -136,6 +136,17 @@ class BlobVectorStore:
                 (chunk_id, tenant_id, dims, blob, model),
             )
 
+    def delete(self, db: Database, chunk_ids: Sequence[str]) -> None:
+        """Remove stored embeddings for ``chunk_ids``. Missing rows are ignored."""
+        ids = [chunk_id for chunk_id in chunk_ids if chunk_id]
+        if not ids:
+            return
+        with db.connect() as conn:
+            conn.executemany(
+                "DELETE FROM kb_chunk_embeddings WHERE chunk_id=?",
+                [(chunk_id,) for chunk_id in ids],
+            )
+
 
 class SqliteVecVectorStore:
     """sqlite-vec ``vec0`` index, partitioned by tenant, cosine distance.
@@ -178,6 +189,28 @@ class SqliteVecVectorStore:
                 f"INSERT INTO {table} (chunk_id, tenant_id, model, embedding) VALUES (?, ?, ?, ?)",
                 (chunk_id, tenant_id, model, blob),
             )
+
+    def delete(self, db: Database, chunk_ids: Sequence[str]) -> None:
+        """Remove ``kb_vec_d*`` rows for ``chunk_ids``. Missing tables are ignored.
+
+        BM25-only databases never create ``kb_vec_index``. Probe that table on
+        an ordinary connection first so update/delete stay extension-free when
+        sqlite-vec is selected but unused.
+        """
+        ids = [chunk_id for chunk_id in chunk_ids if chunk_id]
+        if not ids:
+            return
+        with db.connect() as conn:
+            if not _table_exists(conn, "kb_vec_index"):
+                return
+            row = conn.execute("SELECT 1 FROM kb_vec_index LIMIT 1").fetchone()
+            if row is None:
+                return
+        with db.connect(initializer=self._loader) as conn:
+            if not _table_exists(conn, "kb_vec_index"):
+                return
+            for chunk_id in ids:
+                self._delete_chunk(conn, chunk_id)
 
     def covers(
         self,
