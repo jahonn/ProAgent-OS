@@ -23,8 +23,10 @@ from proagent_os.harness.prompts import (
     rollback_prompt,
     set_prompt_canary,
 )
-from proagent_os.llm.base import LLMMessage, LLMResponse
+from proagent_os.harness.hitl import STATUS_AWAITING_HUMAN, STATUS_COMPLETED
+from proagent_os.llm.base import LLMMessage, LLMResponse, ToolCall
 from proagent_os.llm.mock import MockLLMProvider
+from proagent_os.professional.tools.base import Tool, ToolContext, ToolResult
 from proagent_os.main import create_app
 from proagent_os.migrations import apply_migrations
 from proagent_os.observability import get_finished_spans, reset_observability
@@ -331,6 +333,128 @@ async def test_harness_uses_deployed_prompts_and_reverts_on_delete() -> None:
     assert "CUSTOM_PLANNER_PROMPT_XYZ" not in joined_after
     assert "CUSTOM_SPECIALIST_PROMPT_XYZ" not in joined_after
     assert "You are the Planner agent for ProAgent OS." in joined_after
+
+
+class _GatedLedgerTool(Tool):
+    name = "gated_ledger"
+    description = "Gated write used by prompt resume tests."
+    requires_human_approval = True
+    parameters = {
+        "type": "object",
+        "properties": {"entry": {"type": "string"}},
+        "additionalProperties": True,
+    }
+
+    async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return ToolResult(ok=True, output={"wrote": arguments.get("entry"), "task_id": ctx.task_id})
+
+
+class _PauseThenResumeLLM:
+    def __init__(self) -> None:
+        self.resume_systems: List[str] = []
+
+    async def chat(
+        self,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Any = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        del tool_choice, kwargs
+        if not tools:
+            user = ""
+            for message in messages:
+                if message.role == "user" and message.content:
+                    user = message.content
+                    break
+            if "Specialist results" in user:
+                return LLMResponse(content="Final after resume.", model="scripted")
+            return LLMResponse(
+                content=(
+                    '{"steps":[{"agent":"analyst","goal":"gate","tools":["gated_ledger"]}],'
+                    '"summary":"hitl"}'
+                ),
+                model="scripted",
+            )
+        joined = " ".join(
+            str(message.content or "")
+            for message in messages
+            if isinstance(message.content, str)
+        )
+        if "A human approved the pending action" in joined:
+            for message in messages:
+                if message.role == "system" and message.content:
+                    self.resume_systems.append(message.content)
+            return LLMResponse(content="Continued with original prompt.", model="scripted")
+        return LLMResponse(
+            content=None,
+            model="scripted",
+            tool_calls=[
+                ToolCall(
+                    id="tc_gated_prompt",
+                    name="gated_ledger",
+                    arguments={"entry": "deposit"},
+                    raw_arguments="",
+                )
+            ],
+        )
+
+
+@pytest.mark.asyncio
+async def test_hitl_resume_keeps_original_specialist_prompt() -> None:
+    tenant_id = _insert_tenant("Resume Prompt Co")
+    create_prompt_version(
+        tenant_id,
+        "specialist",
+        "You are the Analyst specialist. SPECIALIST_PROMPT_V1",
+        activate=True,
+    )
+    services = get_services()
+    services.tools.register(_GatedLedgerTool())
+    analyst = services.agents.get("analyst")
+    assert analyst is not None
+    if "gated_ledger" not in analyst.tools:
+        analyst.tools = list(analyst.tools) + ["gated_ledger"]
+    llm = _PauseThenResumeLLM()
+    services.orchestrator.llm = llm
+
+    paused = await services.orchestrator.run_task(tenant_id, "Write the ledger")
+    assert paused["status"] == STATUS_AWAITING_HUMAN
+    checkpoint = paused.get("hitl_checkpoint") or {}
+    assert checkpoint.get("prompt_resolution", {}).get("version") == 1
+    first_events = _audit(tenant_id, "prompt.resolved")
+    specialist_versions = []
+    for row in first_events:
+        payload = row["details_json"]
+        if "specialist" in str(payload):
+            specialist_versions.append(payload)
+    assert specialist_versions
+
+    create_prompt_version(
+        tenant_id,
+        "specialist",
+        "You are the Analyst specialist. SPECIALIST_PROMPT_V2",
+        activate=True,
+    )
+    resumed = _client().post(
+        f"/api/v1/tasks/{paused['task_id']}/resume",
+        headers=_headers(f"pk_{tenant_id}"),
+        json={"note": "ship it"},
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == STATUS_COMPLETED
+    joined = "\n".join(llm.resume_systems)
+    assert "SPECIALIST_PROMPT_V1" in joined
+    assert "SPECIALIST_PROMPT_V2" not in joined
+    later = get_db().fetchall(
+        "SELECT details_json FROM task_audit_events "
+        "WHERE tenant_id=? AND event_type=? AND task_id=?",
+        (tenant_id, "prompt.resolved", paused["task_id"]),
+    )
+    for row in later:
+        assert "SPECIALIST_PROMPT_V2" not in str(row["details_json"])
+        if '"name": "specialist"' in str(row["details_json"]) or '"name":"specialist"' in str(row["details_json"]):
+            assert '"version": 2' not in str(row["details_json"]) and '"version":2' not in str(row["details_json"])
 
 
 @pytest.mark.asyncio

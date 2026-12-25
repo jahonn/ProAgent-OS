@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import sqlite3
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -38,6 +39,11 @@ TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9._-]+)\s*\}\}")
 MAX_TEMPLATE_BYTES = 64 * 1024
 MAX_CREATE_RETRIES = 8
 HARNESS_PROMPT_NAMES = ("planner", "specialist", "replan_judge", "synthesizer")
+
+_prompt_resolutions: ContextVar[Optional[Dict[str, "ResolvedPrompt"]]] = ContextVar(
+    "proagent_prompt_resolutions",
+    default=None,
+)
 
 
 class PromptRegistryError(ValueError):
@@ -789,6 +795,55 @@ def apply_harness_prompt(
         fallback=fallback,
         variables=variables,
     )
+    _remember_prompt_resolution(resolved)
     if record and tenant:
         record_prompt_resolved(tenant, resolved, task_id=run_id)
     return resolved.text
+
+
+def _remember_prompt_resolution(resolved: ResolvedPrompt) -> None:
+    current = _prompt_resolutions.get()
+    updated = dict(current or {})
+    updated[resolved.name] = resolved
+    _prompt_resolutions.set(updated)
+
+
+def remembered_prompt_resolution(name: str) -> Optional[ResolvedPrompt]:
+    current = _prompt_resolutions.get() or {}
+    return current.get(str(name or ""))
+
+
+def prompt_resolution_metadata(resolved: Optional[ResolvedPrompt]) -> Optional[Dict[str, Any]]:
+    if resolved is None or resolved.source == "default" or resolved.version is None:
+        return None
+    return {
+        "name": resolved.name,
+        "version": int(resolved.version),
+        "channel": resolved.channel,
+        "source": resolved.source,
+    }
+
+
+def restore_prompt_resolution(meta: Any) -> Optional[ResolvedPrompt]:
+    """Re-annotate a resumed run with the prompt version actually sent earlier."""
+    if not isinstance(meta, Mapping):
+        return None
+    name = str(meta.get("name") or "").strip()
+    source = str(meta.get("source") or "")
+    channel = str(meta.get("channel") or "")
+    try:
+        version = int(meta.get("version"))
+    except (TypeError, ValueError):
+        return None
+    if not name or source == "default" or version < 1:
+        return None
+    resolved = ResolvedPrompt(
+        source=source or "registry",
+        name=name,
+        version=version,
+        channel=channel or "active",
+        text="",
+    )
+    _remember_prompt_resolution(resolved)
+    annotate_prompt_span(resolved)
+    return resolved
