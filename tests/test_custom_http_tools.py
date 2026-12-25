@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from proagent_os.config import get_settings
 from proagent_os.db import get_db
+from proagent_os.harness.dlp import invalidate_policy_cache, upsert_policy
 from proagent_os.harness.hitl import STATUS_AWAITING_HUMAN, TaskHitlService
 from proagent_os.llm.base import LLMMessage, LLMResponse, ToolCall
 from proagent_os.main import create_app
@@ -432,6 +433,86 @@ async def test_parameter_binding_and_response_truncation(monkeypatch: pytest.Mon
         assert sent.method == "POST"
         assert "abc" in str(sent.url)
         assert SECRET_VALUE not in json.dumps(result.output)
+
+
+@pytest.mark.asyncio
+async def test_dlp_scrubs_outbound_non_secret_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable(monkeypatch)
+    recorder = _Recorder(body=b'{"ok":true}')
+    monkeypatch.setattr(http_tools_mod, "_TEST_HTTP_TRANSPORT", httpx.MockTransport(recorder.handler))
+    email = "alice.dlp@example.com"
+    with _client() as client:
+        tenant = _create(client, "HTTP DLP Co")
+        upsert_policy(tenant["id"], enabled=True, mode="redact")
+        invalidate_policy_cache()
+        stored = create_http_tool(
+            tenant["id"],
+            name="notify",
+            method="POST",
+            url_template=f"{PUBLIC_BASE}/notify",
+            headers={"X-User": email},
+            secret_headers={"Authorization": f"Bearer {SECRET_VALUE}"},
+            parameters_schema={"type": "object", "properties": {}},
+            requires_approval=False,
+        )
+        row = get_db().fetchone("SELECT * FROM tenant_http_tools WHERE id=?", (stored["id"],))
+        result = await CustomHttpTool(row).run({}, ToolContext(tenant_id=tenant["id"]))
+        assert result.ok is True
+        assert recorder.requests
+        sent = recorder.requests[0]
+        assert email not in str(sent.headers.get("X-User") or "")
+        assert sent.headers.get("Authorization") == f"Bearer {SECRET_VALUE}"
+
+
+@pytest.mark.asyncio
+async def test_openapi_root_array_body_is_sent_unwrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable(monkeypatch)
+    recorder = _Recorder(body=b'{"ok":true}')
+    monkeypatch.setattr(http_tools_mod, "_TEST_HTTP_TRANSPORT", httpx.MockTransport(recorder.handler))
+    spec = {
+        "openapi": "3.0.3",
+        "servers": [{"url": PUBLIC_BASE}],
+        "paths": {
+            "/bulk": {
+                "post": {
+                    "operationId": "bulkCreate",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                }
+                            }
+                        },
+                    },
+                }
+            }
+        },
+    }
+    with _client() as client:
+        tenant = _create(client, "HTTP Array Body Co")
+        headers = _headers(tenant["api_key"])
+        imported = client.post(
+            "/api/v1/tools/http/import-openapi",
+            headers=headers,
+            json={"spec": spec},
+        )
+        assert imported.status_code == 200, imported.text
+        created = imported.json()["created"][0]
+        assert created["param_locations"]["body"] == "body"
+        row = get_db().fetchone("SELECT * FROM tenant_http_tools WHERE id=?", (created["id"],))
+        method, url, _hdrs, body = bind_request(row, {"body": ["a", "b"]})
+        assert method == "POST"
+        assert body == ["a", "b"]
+        result = await CustomHttpTool(row).run(
+            {"body": ["a", "b"]},
+            ToolContext(tenant_id=tenant["id"]),
+        )
+        assert result.ok is True
+        assert recorder.requests
+        assert json.loads(recorder.requests[0].content.decode("utf-8")) == ["a", "b"]
 
 
 @pytest.mark.asyncio

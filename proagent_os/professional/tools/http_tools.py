@@ -803,7 +803,12 @@ def bind_request(
     headers.update(header_values)
     json_body: Optional[Any] = None
     if method in MUTATING_METHODS and (body_values or method in {"POST", "PUT", "PATCH"}):
-        json_body = body_values
+        # A single ``body`` argument is the raw JSON payload (array/primitive
+        # OpenAPI request bodies). Object properties stay a JSON object.
+        if list(body_values.keys()) == ["body"]:
+            json_body = body_values["body"]
+        else:
+            json_body = body_values
         headers.setdefault("Content-Type", "application/json")
     return method, url, headers, json_body
 
@@ -815,6 +820,33 @@ def _truncate_bytes(data: bytes, limit: int) -> Tuple[str, bool]:
     if truncated:
         text = text + _TRUNCATION_MARKER
     return text, truncated
+
+
+def _append_capped(buf: bytearray, chunk: bytes, limit: int) -> bool:
+    """Append ``chunk`` up to ``limit`` bytes. True when more data remains."""
+    if not chunk:
+        return False
+    remaining = limit - len(buf)
+    if remaining <= 0:
+        return True
+    if len(chunk) > remaining:
+        buf.extend(chunk[:remaining])
+        return True
+    buf.extend(chunk)
+    return False
+
+
+def _read_stream_capped(chunks: Iterable[bytes], limit: int) -> Tuple[bytes, bool]:
+    """Read at most ``limit + 1`` bytes so truncation can be detected."""
+    buf = bytearray()
+    cap = limit + 1
+    for chunk in chunks:
+        if _append_capped(buf, chunk, cap):
+            break
+        if len(buf) >= cap:
+            break
+    truncated = len(buf) > limit
+    return bytes(buf[:limit] if truncated else buf), truncated
 
 
 def _apply_outbound_dlp(payload: Any, ctx: ToolContext) -> Any:
@@ -878,12 +910,28 @@ class CustomHttpTool(Tool):
         secrets = list(_row_headers(self._row, "secret_headers_json").values())
         try:
             method, url, headers, json_body = bind_request(self._row, arguments or {})
-            outbound = {"url": url, "headers": {k: v for k, v in headers.items() if k not in _row_headers(self._row, "secret_headers_json")}, "body": json_body}
+            secret_headers = _row_headers(self._row, "secret_headers_json")
+            secret_names = {name.lower() for name in secret_headers}
+            outbound = {
+                "url": url,
+                "headers": {
+                    key: value
+                    for key, value in headers.items()
+                    if key.lower() not in secret_names
+                },
+                "body": json_body,
+            }
             scrubbed = _apply_outbound_dlp(outbound, ctx)
             if isinstance(scrubbed, dict):
                 url = str(scrubbed.get("url") or url)
-                body = scrubbed.get("body")
-                json_body = body if isinstance(body, dict) or body is None else json_body
+                if "body" in scrubbed:
+                    json_body = scrubbed.get("body")
+                scrubbed_headers = scrubbed.get("headers")
+                if isinstance(scrubbed_headers, dict):
+                    for key, value in scrubbed_headers.items():
+                        if not isinstance(key, str) or key.lower() in secret_names:
+                            continue
+                        headers[key] = "" if value is None else str(value)
             validate_url_template(_template_for_validation(url) if "{" in url else url)
             connect_ip = resolve_http_tool_connect_ip(url)
             timeout = float(self._row.get("timeout_seconds") or default_timeout_seconds())
@@ -913,33 +961,46 @@ class CustomHttpTool(Tool):
                         follow_redirects=False,
                         transport=_TEST_HTTP_TRANSPORT,
                     ) as sync_client:
-                        response = sync_client.request(
+                        with sync_client.stream(
                             method,
                             url,
                             headers=request_headers,
                             json=json_body,
-                        )
-                        raw = response.content
-                        status_code = response.status_code
-                        is_redirect = response.is_redirect
+                        ) as response:
+                            status_code = response.status_code
+                            is_redirect = response.is_redirect
+                            raw, truncated = _read_stream_capped(
+                                response.iter_bytes(), limit
+                            )
                 else:
-                    response = await client.request(
+                    async with client.stream(
                         method,
                         dial_url,
                         headers=request_headers,
                         json=json_body,
                         extensions=extensions or None,
-                    )
-                    raw = response.content
-                    status_code = response.status_code
-                    is_redirect = response.is_redirect
+                    ) as response:
+                        status_code = response.status_code
+                        is_redirect = response.is_redirect
+                        buf = bytearray()
+                        cap = limit + 1
+                        async for chunk in response.aiter_bytes():
+                            if _append_capped(buf, chunk, cap):
+                                break
+                            if len(buf) >= cap:
+                                break
+                        truncated = len(buf) > limit
+                        raw = bytes(buf[:limit] if truncated else buf)
             if is_redirect or 300 <= status_code < 400:
                 return ToolResult(
                     ok=False,
                     output={"status": status_code, "url": url},
                     error="redirects are disabled for custom HTTP tools",
                 )
-            text, truncated = _truncate_bytes(raw, limit)
+            text, truncated_text = _truncate_bytes(raw, limit)
+            truncated = truncated or truncated_text
+            if truncated and not text.endswith(_TRUNCATION_MARKER):
+                text = text + _TRUNCATION_MARKER
             text = _scrub_secrets(text, secrets)
             payload = {
                 "status": status_code,
