@@ -1213,6 +1213,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Named scoped tenant API keys (`tenant_api_keys`, SHA-256 at rest, `apikey.manage`, grace-period rotation) | Per-key IP allowlists / hosted key dashboards |
 | Plan-and-replan outer loop (`PROAGENT_REPLAN_*`, default off) with optional LLM sufficiency judge (`PROAGENT_REPLAN_JUDGE=llm`) and opt-in per-run token/cost budgets (`PROAGENT_RUN_MAX_*`, default unlimited). Plan steps may carry optional `id` / `depends_on`; execution is DAG-ordered, and a replan reuses unchanged succeeded steps. Opt-in parallel DAG waves (`PROAGENT_DAG_MAX_CONCURRENCY`, default 1) run independent ready steps concurrently with bounded concurrency | Distributed worker pools / multi-process specialist execution |
 | W3C TraceContext plus OpenTelemetry GenAI semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`) and OTLP/HTTP JSON export (`PROAGENT_OTEL_EXPORTER=memory|jsonl|otlp_http`, default `none`), plus usage metering including golden `eval_run` (quantity = cases evaluated). Zero new dependency; optional SDK extra remains available | Hosted LangSmith/ADK eval runs and dashboards |
+| Opt-in Prometheus `/metrics` (text 0.0.4), Kubernetes `/healthz` and `/readyz`, and admin SQLite hot backup / WAL checkpoint (`PROAGENT_ADMIN_OPS_ENABLED`) | Hosted metrics backends / multi-node shared metric stores |
 
 Default `PROAGENT_LLM_PROVIDER=mock` stays offline and green. See [EVAL.md](EVAL.md)
 for fixture layout and matching rules.
@@ -1304,6 +1305,10 @@ When tenant DLP is enabled, cache rows persist redacted `query_text` and `payloa
 - `proagent_os/professional/kb/` — ingest, chunking, embeddings, FTS5 BM25 (`fts.py`), Reciprocal Rank Fusion, and vector stores
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; per-tenant MCP store and isolated sessions in `tenant_mcp.py`; per-tenant custom HTTP / OpenAPI tools in `http_tools.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/api/http_tools.py` — tenant-scoped `/api/v1/tools/http` management and OpenAPI import routes
+- `proagent_os/observability/prometheus.py` — zero-dependency Prometheus registry and `/metrics` exposition
+- `proagent_os/observability/probes.py` — `/healthz` liveness, `/readyz` readiness, and drain state
+- `proagent_os/ops/sqlite_ops.py` — SQLite `Connection.backup()` hot backup and `PRAGMA wal_checkpoint`
+- `proagent_os/api/ops.py` — opt-in `/api/v1/admin/ops/db/*` admin routes
 - `proagent_os/harness/guardrails.py` — pre-tool / post-tool guardrail protocol, engine, and opt-in env builtins
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
 - `proagent_os/harness/webhooks.py` — per-tenant signed lifecycle webhooks, SSRF checks, retries, delivery log
@@ -1318,3 +1323,11 @@ When tenant DLP is enabled, cache rows persist redacted `query_text` and `payloa
 - `proagent_os/proactive/event_triggers.py` — inbound webhook HMAC verification, filters, dedupe, and task dispatch
 - `proagent_os/api/event_triggers.py` — `/api/v1/triggers` management and public `/api/v1/hooks/{trigger_id}` ingest
 - `docs/AUTH.md`, `docs/DATABASE.md`, `docs/DEMO.md`, `docs/EVAL.md`, `docs/MEMORY.md`, `docs/TOOLS.md`, `docs/VERTICAL_SKILL.md`
+
+## Production probes and Prometheus metrics
+
+`GET /health` is unchanged. `GET /healthz` is the Kubernetes liveness probe and returns HTTP 503 while the FastAPI lifespan is draining. `GET /readyz` is the readiness probe: it requires a non-draining process, SQLite `SELECT 1`, and applied `schema_migrations` matching this build's latest version.
+
+`PROAGENT_PROMETHEUS_METRICS_ENABLED` defaults to false, so `GET /metrics` returns HTTP 404. When enabled, `proagent_os/observability/prometheus.py` renders Prometheus text format 0.0.4 from a process-local, lock-guarded registry. HTTP labels use the matched route template, or `unmatched` when no route matched. Optional `PROAGENT_PROMETHEUS_METRICS_TOKEN` requires `Authorization: Bearer` and compares with `hmac.compare_digest`.
+
+`PROAGENT_ADMIN_OPS_ENABLED` defaults to false. When true, the admin role (`ops.write`) can `POST /api/v1/admin/ops/db/backup`, list backups, and `POST /api/v1/admin/ops/db/checkpoint`. Hot backup uses stdlib `sqlite3.Connection.backup()` into `PROAGENT_BACKUP_DIR` (default `<db_dir>/backups`). Filenames are allowlisted and resolved paths cannot escape that directory.

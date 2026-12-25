@@ -1325,6 +1325,12 @@ class TaskHitlService:
         )
         resumed = self._require(tenant_id, task_id)
         try:
+            from proagent_os.observability.prometheus import record_hitl_decision
+
+            record_hitl_decision("approved")
+        except Exception:
+            pass
+        try:
             from proagent_os.harness.webhooks import (
                 EVENT_HITL_RESUMED,
                 EVENT_TASK_COMPLETED,
@@ -1743,6 +1749,12 @@ class TaskHitlService:
                     task_id,
                     tenant_id,
                 )
+            try:
+                from proagent_os.observability.prometheus import record_hitl_decision
+
+                record_hitl_decision("rejected")
+            except Exception:
+                pass
             return rejected
 
     def _require(self, tenant_id: str, task_id: str) -> Dict[str, Any]:

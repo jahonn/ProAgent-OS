@@ -1033,6 +1033,69 @@ curl -s -X POST http://localhost:8080/api/v1/triggers \
 
 The create response includes `signing_secret` and `hook_url` once. Later GET/list omit the secret. Sign the raw body with HMAC-SHA256 and send `X-ProAgent-Signature-256: sha256=<hex>` (or `X-Hub-Signature-256`). Optional `X-Delivery-Id` deduplicates retries. Optional `X-ProAgent-Timestamp` is checked against the replay window. Rotate with `POST /api/v1/triggers/{id}/rotate-secret`. Inspect `GET /api/v1/triggers/{id}/deliveries`. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
 
+## 31. Prometheus scrape, Kubernetes probes, and SQLite hot backup
+
+Leave `PROAGENT_PROMETHEUS_METRICS_ENABLED=false` and `PROAGENT_ADMIN_OPS_ENABLED=false` (defaults) to keep `/metrics` and `/api/v1/admin/ops/*` at HTTP 404. `GET /health` stays the historical check. Orchestrators should use `/healthz` and `/readyz`.
+
+```bash
+export PROAGENT_PROMETHEUS_METRICS_ENABLED=true
+# optional scrape token:
+# export PROAGENT_PROMETHEUS_METRICS_TOKEN=replace-me
+export PROAGENT_ADMIN_OPS_ENABLED=true
+# optional: export PROAGENT_BACKUP_DIR=/var/lib/proagent/backups
+uvicorn proagent_os.main:app --host 0.0.0.0 --port 8080
+```
+
+```bash
+curl -s http://localhost:8080/healthz
+curl -s http://localhost:8080/readyz
+curl -s http://localhost:8080/metrics
+# with a token:
+# curl -s http://localhost:8080/metrics -H "Authorization: Bearer replace-me"
+
+curl -s -X POST http://localhost:8080/api/v1/admin/ops/db/backup \
+  -H "Authorization: Bearer ${PROAGENT_ADMIN_KEY:-dev-admin-key}" \
+  -H "Content-Type: application/json" \
+  -d '{"filename":"nightly.db"}'
+
+curl -s http://localhost:8080/api/v1/admin/ops/db/backups \
+  -H "Authorization: Bearer ${PROAGENT_ADMIN_KEY:-dev-admin-key}"
+
+curl -s -X POST http://localhost:8080/api/v1/admin/ops/db/checkpoint \
+  -H "Authorization: Bearer ${PROAGENT_ADMIN_KEY:-dev-admin-key}" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"PASSIVE"}'
+```
+
+Prometheus scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: proagent-os
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["proagent-os:8080"]
+    # authorization:
+    #   credentials: replace-me
+```
+
+Kubernetes probes:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8080
+  periodSeconds: 5
+```
+
+`/healthz` returns HTTP 503 while the process is draining. `/readyz` also fails when SQLite `SELECT 1` fails or applied migrations do not match this build. Backup filenames must match `^[a-zA-Z0-9._-]{1,120}$` and stay inside the resolved backup directory. `:memory:` databases reject hot backup with HTTP 400.
+
 
 
 
