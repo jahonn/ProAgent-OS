@@ -111,10 +111,12 @@ flowchart LR
   reuse --> reopen
   receipt -->|started| block[409 unless reexecute, stay awaiting_human]
   gate -->|no snapshot or execute flag off| reopen
-  reopen --> done[completed + hitl_decision=approved]
+  reopen --> lease[hitl_run_leases fence]
+  lease --> done[completed + hitl_decision=approved]
   reopen -->|crash, receipt already succeeded or failed| stuck[running + finished receipt]
-  stuck -->|POST resume| recover[re-inject observation, no second invoke]
+  stuck -->|POST resume, lease free or expired| recover[re-inject observation, no second invoke]
   recover --> done
+  stuck -->|live lease on another worker| busy[409 Conflict]
   pause -->|continue flag off or no checkpoint| stub[completed stub, tool not run]
   pause -->|POST reject| cancel[cancelled, tool not run]
   stuck -->|POST reject| cancel
@@ -126,7 +128,8 @@ flowchart LR
 | Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
 | Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution. | Typed action schemas + dry-run previews |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, and `gated_arguments` copied from the snapshot | Full message-history replay of the specialist window |
-| Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Cross-process fence while the original continue is still alive |
+| Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Dedicated task audit table |
+| Run lease | `hitl_run_leases` (migration `0010`): `task_id`, `owner_id`, monotonic `fence_token`, `acquired_at`, `expires_at`. `POST .../resume` and `POST .../reject` acquire the lease before mutating. A live lease returns HTTP 409. TTL is `PROAGENT_HITL_LEASE_TTL_S` (default 60s). The continue path renews while alive. After expiry another worker takes over with `fence_token + 1`. Renew, release, and final task writes match `(owner_id, fence_token)` | Approval that lasts across later calls in the same run |
 | Decide API | `POST .../resume`, `POST .../reject` require `task.decide`. `task.write` / `task.run` can create a run and cannot approve it. In-flight receipt while `awaiting_human` → HTTP 409 unless `{"reexecute": true}`. Same routes recover or fail-closed a stuck `running` task (below) | Approval that lasts across later calls in the same run |
 | Tenant policy | `GET`/`PUT`/`DELETE /api/v1/tenants/{id}/approval-policy`. `merge` unions tenant patterns with the global list. `replace` (admin only) uses the tenant list, including `[]`. No override keeps the process-wide policy | Per-tenant MCP sessions |
 | Orchestrator | On approve with checkpoint + `PROAGENT_HITL_RESUME_CONTINUE=true` (default): if `PROAGENT_HITL_EXECUTE_ON_APPROVE` is true (default) and the snapshot matches the checkpoint, claim a receipt, `ToolRegistry.invoke` once (schema checked again; tool must still be gated for that tenant), store the observation on the receipt, inject it, finish remaining plan steps, aggregate. A later resume with a `succeeded` or `failed` receipt reuses that observation and does not invoke. A `started` receipt while `awaiting_human` fails closed (409) until explicit `reexecute`. If the process dies after status is already `running` and the receipt is finished, `POST .../resume` re-injects that observation and finishes the checkpoint; it does not invoke, and `reexecute` does not change that. A `running` task with a `started` receipt is 409 even with `reexecute`. Execute flag false: continue with an ack and do not run the tool. Continue flag false or no checkpoint: legacy mark-completed stub, tool not run. Reject never executes. | Approval that lasts across later calls in the same run |
@@ -184,7 +187,7 @@ The receipt is finished **before** `resume` moves the task to `running`. If the 
 
 The orchestrator re-injects that observation, runs the remaining plan steps, and marks the task `completed`. It does not call `ToolRegistry.invoke`. `{"reexecute": true}` does not change that. Trace phase `hitl` uses `action=recover` and the tool row is `hitl_receipt=reused`.
 
-This assumes the original process is gone. Two overlapping continues can repeat later plan steps. They still do not run the gated tool a second time. Reject does not fence that process either: if it is still alive it can write `completed` after the cancel. Call resume or reject after the original process is gone.
+A live continue holds a row in `hitl_run_leases`. `POST .../resume` and `POST .../reject` acquire that lease first (`BEGIN IMMEDIATE`). If another worker still holds an unexpired lease, the call returns HTTP 409 and does not invoke or change status. The continue renews `expires_at` on a heartbeat. If the original process dies, the lease expires (`PROAGENT_HITL_LEASE_TTL_S`, default 60s) and a later resume or reject takes over with `fence_token + 1`. The stalled worker's renew and release then fail, and it does not write `completed`, `cancelled`, or `awaiting_human` over the newer worker. The gated tool still does not run a second time: recovery reuses the finished receipt.
 
 If status is `running` and the receipt is `started`, resume returns HTTP 409 and does not invoke, including when `reexecute` is true. `reexecute` stays the explicit re-approve only for `awaiting_human`. Cancel that run with `POST .../reject`.
 
@@ -192,8 +195,24 @@ If status is `running` and the receipt is `started`, resume returns HTTP 409 and
 
 A `running` task with an open checkpoint but no finished receipt (no row, or the snapshot does not match) is not recovered and the tool is not invoked (HTTP 400). Use reject to cancel it when a checkpoint is open. A `started` receipt in that state is the 409 above, not a 400.
 
-Code: `proagent_os/harness/hitl.py`, `Orchestrator.resume_after_hitl`, migrations
-`0005_task_hitl_pause` + `0006_hitl_checkpoint` + `0007_hitl_execute_receipts`.
+### Cross-process HITL run lease
+
+`hitl_run_leases` stores one row per task while a worker is deciding or continuing:
+
+| Column | Meaning |
+| --- | --- |
+| `task_id` | Primary key, `REFERENCES tasks(id)` |
+| `owner_id` | Worker identifier (`hostname:pid:uuid`) |
+| `fence_token` | Starts at 1; increments on every successful acquire or takeover |
+| `acquired_at` | ISO-8601 UTC |
+| `expires_at` | ISO-8601 UTC. `expires_at <= now` may be taken over |
+
+Acquire is atomic. Two concurrent workers racing on the same `task_id` cannot both succeed. Renew extends `expires_at` only when `task_id`, `owner_id`, and `fence_token` still match. Release deletes the row only on that same triple, so a stale worker cannot drop a newer lease. Before the continue writes `completed` or pauses again, and before reject writes `cancelled`, the holder checks that the fence is still active. A lost lease raises and leaves the newer worker's row alone. The lease is always released in `finally` with the matching token, including after pause-again or an exception. Default single-worker runs acquire and release on the same request, so mock demos stay unchanged.
+
+`GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` add `hitl_lease_active` (boolean). The rest of the payload is unchanged.
+
+Code: `proagent_os/harness/hitl.py`, `proagent_os/harness/hitl_leases.py`, `Orchestrator.resume_after_hitl`, migrations
+`0005_task_hitl_pause` + `0006_hitl_checkpoint` + `0007_hitl_execute_receipts` + `0010_hitl_run_leases`.
 Trace phase `hitl` (`LoopPhase.HITL`). A reused or recorded execute adds
 `hitl_receipt` (`reused` or `recorded`) on the tool trace row. Proactive
 `emit_recommendation` is unchanged.
@@ -417,7 +436,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`) | Full specialist message-history replay; hosted trajectory dashboards |
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
-| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, and dedicated `task.decide` RBAC on resume/reject | Approval that survives later calls; cross-process fence while the original continue is still alive |
+| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, and a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`) | Approval that survives later calls |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing | Per-tenant token budgets; optional tiktoken |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |
@@ -436,6 +455,7 @@ for fixture layout and matching rules.
 - `proagent_os/harness/replay.py` — versioned replay bundle export, secret redaction, stub registry, offline eval CLI
 - `proagent_os/professional/tools/` — JSON-schema tools / OpenAI function wire format + arg validation; opt-in `strict: true` schemas in `strict_schema.py`; opt-in MCP stdio and Streamable HTTP client in `mcp_client.py`; approval policy and per-tenant overrides in `approval.py`; timeouts in `timeout.py`; rate limits in `rate_limit.py`
 - `proagent_os/harness/hitl.py` — task-run pause / resume (mid-loop continue) / reject
+- `proagent_os/harness/hitl_leases.py` — cross-process HITL run leases and fencing tokens
 - `proagent_os/harness/memory.py` / `compaction.py` — conversation store + session compaction stub
 - `proagent_os/harness/context_compaction.py` — specialist-loop observation pruning + boundary-aware folding
 - `proagent_os/proactive/` — monitors, recommendations, executors

@@ -8,7 +8,10 @@ from proagent_os.auth import TenantDep, enforce
 from proagent_os.db import get_db, loads
 from proagent_os.harness.hitl import (
     HitlExecuteBlocked,
+    HitlLeaseConflict,
+    HitlLeaseLost,
     TaskHitlService,
+    hitl_lease_is_active,
     public_execute_receipts,
 )
 from proagent_os.harness.replay import TaskNotFound, build_replay_bundle
@@ -58,6 +61,7 @@ def _with_execute_receipts(rows: list[dict]) -> list[dict]:
         item["hitl_execute_receipts"] = public_execute_receipts(
             grouped.get(item["id"], [])
         )
+        item["hitl_lease_active"] = hitl_lease_is_active(str(item["id"]))
         enriched.append(item)
     return enriched
 
@@ -95,7 +99,8 @@ def list_tasks(tenant: TenantDep, limit: int = 50) -> list:
 
     Each item includes ``hitl_execute_receipts``: tool name, fingerprint
     prefix, args hash, status, timestamps, and a capped observation and
-    error. Raw arguments are omitted. Same read access as this list.
+    error. Raw arguments are omitted. ``hitl_lease_active`` is true while a
+    worker holds an unexpired HITL run lease. Same read access as this list.
     Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
@@ -123,7 +128,8 @@ def get_task(task_id: str, tenant: TenantDep) -> dict:
     or the admin key. Another tenant receives 404. The receipt array is a
     summary (fingerprint prefix, tool name, status, timestamps, capped
     observation and error). It does not include raw arguments or secrets.
-    Requires ``task.read``.
+    ``hitl_lease_active`` is true while a worker holds an unexpired HITL run
+    lease. Requires ``task.read``.
     """
     enforce(tenant, Permission.TASK_READ)
     row = _get_owned_task(task_id, tenant)
@@ -189,6 +195,7 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
     ``running`` task with a ``started`` receipt returns 409 even when
     ``reexecute`` is true. Without a checkpoint, or when the continue flag
     is false, marks ``completed`` (legacy stub) and does not run the tool.
+    A live cross-process HITL lease on this task returns 409 until it expires.
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
@@ -207,6 +214,10 @@ async def resume_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None
             note=note,
             reexecute=reexecute,
         )
+    except HitlLeaseConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except HitlLeaseLost as exc:
+        raise HTTPException(409, str(exc)) from None
     except HitlExecuteBlocked as exc:
         raise HTTPException(409, str(exc)) from None
     except ValueError as exc:
@@ -223,6 +234,7 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
     (force-cancel after a crash, or a ``started`` receipt while ``running``).
     A ``running`` task with no checkpoint is refused. Never continues the
     specialist loop and never executes a gated tool.
+    A live cross-process HITL lease on this task returns 409 until it expires.
     """
     if tenant.get("is_admin"):
         raise HTTPException(400, "Use a tenant API key")
@@ -236,5 +248,9 @@ def reject_task(task_id: str, tenant: TenantDep, body: TaskHitlNote | None = Non
         return get_services().hitl.reject_task(
             tenant["id"], task_id, actor=tenant["id"], note=note
         )
+    except HitlLeaseConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except HitlLeaseLost as exc:
+        raise HTTPException(409, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None

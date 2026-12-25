@@ -119,6 +119,11 @@ class Settings(BaseSettings):
     # There is no separate env switch for that guard.
     # See docs/ARCHITECTURE.md.
     hitl_execute_on_approve: bool = True
+    # Cross-process HITL run lease TTL. Default 60s. A live continue renews
+    # the lease; after expiry another worker may take over with fence_token+1.
+    # Invalid values fall back to 60. Values below 1 second are raised to 1.
+    # See docs/ARCHITECTURE.md.
+    hitl_lease_ttl_s: float = 60.0
 
     # Session / conversation compaction (stub). Summarize older turns; keep a
     # recent raw window. Default summarizer is extractive (no live LLM).
@@ -258,6 +263,30 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_context_compact_preview_chars(cls, value: object) -> object:
         return _coerce_positive_int(value, default=240)
+
+    @field_validator("hitl_lease_ttl_s", mode="before")
+    @classmethod
+    def _coerce_hitl_lease_ttl_s(cls, value: object) -> object:
+        # Keep startup alive on a bad env value. Lease helpers also clamp.
+        if value is None or value == "":
+            return 60.0
+        if isinstance(value, bool):
+            return 60.0
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return 60.0
+            try:
+                value = float(text)
+            except ValueError:
+                return 60.0
+        try:
+            parsed = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 60.0
+        if parsed != parsed:
+            return 60.0
+        return parsed if parsed >= 1.0 else 1.0
 
     @field_validator("tool_timeout_s", mode="before")
     @classmethod
