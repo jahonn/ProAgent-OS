@@ -49,6 +49,73 @@ class ToolResult:
     error: Optional[str] = None
 
 
+# Human-readable dry-run of a gated tool call. Stored on HITL pause only.
+# Values must already be redacted by the caller that persists the preview.
+ACTION_PREVIEW_RISK_LEVELS = frozenset({"low", "medium", "high", "critical"})
+ACTION_PREVIEW_SOURCES = frozenset({"tool", "schema"})
+ACTION_PREVIEW_SUMMARY_CHARS = 240
+
+
+@dataclass
+class ActionPreview:
+    """Typed, bounded preview of a gated tool call for human reviewers.
+
+    ``fields`` is a redacted key/value view of the validated arguments.
+    ``source`` is ``tool`` when ``Tool.preview`` produced it and ``schema``
+    when the automatic fallback built it. This object is never executed.
+    """
+
+    summary: str
+    risk_level: str = "medium"
+    reversible: Optional[bool] = None
+    fields: Dict[str, Any] = field(default_factory=dict)
+    source: str = "schema"
+
+    def to_dict(self) -> Dict[str, Any]:
+        risk = self.risk_level if self.risk_level in ACTION_PREVIEW_RISK_LEVELS else "medium"
+        source = self.source if self.source in ACTION_PREVIEW_SOURCES else "schema"
+        summary = self.summary if isinstance(self.summary, str) else str(self.summary or "")
+        if len(summary) > ACTION_PREVIEW_SUMMARY_CHARS:
+            summary = summary[: ACTION_PREVIEW_SUMMARY_CHARS - 3] + "..."
+        reversible = self.reversible if isinstance(self.reversible, bool) else None
+        fields = self.fields if isinstance(self.fields, dict) else {}
+        return {
+            "summary": summary,
+            "risk_level": risk,
+            "reversible": reversible,
+            "fields": fields,
+            "source": source,
+        }
+
+
+def coerce_action_preview(raw: Any, *, default_source: str = "schema") -> Optional[ActionPreview]:
+    """Accept an ``ActionPreview`` or a dict. Invalid input returns ``None``."""
+    if raw is None:
+        return None
+    if isinstance(raw, ActionPreview):
+        preview = raw
+    elif isinstance(raw, dict):
+        reversible = raw.get("reversible")
+        preview = ActionPreview(
+            summary=str(raw.get("summary") or ""),
+            risk_level=str(raw.get("risk_level") or "medium"),
+            reversible=reversible if isinstance(reversible, bool) else None,
+            fields=raw.get("fields") if isinstance(raw.get("fields"), dict) else {},
+            source=str(raw.get("source") or default_source),
+        )
+    else:
+        return None
+    if preview.risk_level not in ACTION_PREVIEW_RISK_LEVELS:
+        preview.risk_level = "medium"
+    if preview.source not in ACTION_PREVIEW_SOURCES:
+        preview.source = default_source if default_source in ACTION_PREVIEW_SOURCES else "schema"
+    if not isinstance(preview.fields, dict):
+        preview.fields = {}
+    if not isinstance(preview.summary, str):
+        preview.summary = str(preview.summary or "")
+    return preview
+
+
 class Tool(ABC):
     name: str
     description: str
@@ -74,6 +141,20 @@ class Tool(ABC):
     @abstractmethod
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         raise NotImplementedError
+
+    async def preview(
+        self, args: Dict[str, Any], ctx: ToolContext
+    ) -> Optional[ActionPreview | Dict[str, Any]]:
+        """Optional read-only dry-run of a gated call.
+
+        Must not mutate ``args``, call ``run``, or perform I/O that changes
+        external state. Returning ``None`` (the default) asks the HITL pause
+        path to build a schema-driven preview. A raised exception is caught
+        by that path and also falls back; a broken preview never blocks a
+        pause.
+        """
+        del args, ctx
+        return None
 
     def schema(self) -> Dict[str, Any]:
         return {

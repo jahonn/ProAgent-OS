@@ -128,7 +128,7 @@ flowchart LR
 | --- | --- | --- |
 | Status | `running` → `awaiting_human` → (approve) continue → `completed`, or reject → `cancelled` | Session-wide grants that outlive one task |
 | Trigger | Tool with `requires_human_approval` (builtin `request_run_approval`, a vertical tool that sets the flag, MCP `require_approval` / `approval_tools`) or a name matched by the tenant's effective approval policy (`PROAGENT_TOOL_APPROVAL_REQUIRED` plus optional `tenant_approval_policies`) or `POST /api/v1/tasks/{id}/pause` | Guardrail / policy interrupts mid-tool batch |
-| Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution. | Typed action schemas + dry-run previews |
+| Payload | `pending_action_json`: gated pauses store `{kind: gated_tool, tool, tool_call_id, arguments, proposed, preview}`. `arguments` is the validated snapshot re-invoked on approve. `proposed` is opaque human context (often the `action` object). `preview` is a redacted `ActionPreview` (`summary`, `risk_level`, `reversible`, `fields`, `source`) computed only at pause. Never interpreted as a URL or shell command. Manual pause payloads stay opaque objects with no tool execution and no preview. | Session-wide action schemas |
 | Checkpoint | `hitl_checkpoint_json` (migration `0006`): plan, completed steps, pause locus, `gated_arguments` copied from the snapshot, and optional `approved_tools` (sorted, deduplicated tool names granted with `scope="run"`) | Full message-history replay of the specialist window |
 | Execute receipt | `hitl_execute_receipts` (migration `0007`): fingerprint of `(task_id, tool, args hash)`, `tool_call_id`, status `started` / `succeeded` / `failed`, observation snippet. Claimed before `invoke`; outcome stored before the task leaves `awaiting_human`. A later `running` task with a finished receipt for the open checkpoint is recovered without a second invoke. `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}` include a safe summary (`hitl_execute_receipts`) | Per-call argument previews on the grant |
 | Audit log | `task_audit_events` (migration `0011`): durable HITL and tenant-policy events. `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Dashboards over the audit table |
@@ -235,6 +235,16 @@ Trace phase `hitl` (`LoopPhase.HITL`). A reused or recorded execute adds
 
 `GET /api/v1/tasks/{id}` and each item from `GET /api/v1/tasks` include `hitl_execute_receipts`, a summary of that task's execute receipts. The read uses the same scope as the task itself: the owning tenant (operator or readonly) or the admin key. Another tenant gets 404 on the detail route and does not see the task in the list. Each summary has the receipt id, tool name, tool call id, the first 12 hex characters of the fingerprint, `args_hash`, status (`started`, `succeeded`, or `failed`), `created_at`, `updated_at`, and a capped observation plus error. The argument object and the full fingerprint are omitted. Keys and values that look like secrets are replaced with `[redacted]`. At most the latest 50 receipts are returned. The list loads them with one indexed query for the page. This read does not claim a receipt, call `invoke`, or change resume.
 
+The same task GETs also include `hitl_action_preview`: the stored redacted dry-run of a gated tool that is currently `awaiting_human`, or `null` for a manual pause, a completed/cancelled task, or an older paused row that has no `preview` field. Reviewers see `summary`, `risk_level` (`low` / `medium` / `high` / `critical`), optional `reversible`, bounded `fields`, and `source` (`tool` or `schema`). Raw secrets are not included.
+
+### Typed action dry-run previews
+
+When a gated tool pauses the run, the orchestrator builds an `ActionPreview` **before** writing `awaiting_human`. Resume re-invokes the original `arguments` snapshot and does not rebuild the preview, so the execute-receipt fingerprint `(task_id, tool, args_hash)` stays unchanged.
+
+`Tool.preview(args, ctx)` is optional and must stay read-only. Builtin `request_run_approval` summarizes `reason` / `action` and defaults `risk_level` to `high` (`source="tool"`). MCP proxy tools name the remote server and tool, set `risk_level="high"` and `reversible=None` (`source="tool"`), and do not call `tools/call`. If `preview()` returns `None`, `build_action_preview` builds a schema fallback from the tool name, description, and validated arguments (`source="schema"`, default `risk_level="medium"`). If `preview()` raises, the pause logs a warning and uses that same fallback. A broken preview never blocks `awaiting_human`.
+
+Preview `fields` drop or mask secret-like keys (`api_key`, `password`, `authorization`, tokens) and always pass through `redact_secrets()`. Strings and the summary are capped (summary 240 characters). The preview lives inside existing `pending_action_json`; no migration is required. `build_replay_bundle` copies the same object to `hitl.action_preview` and `task.hitl_action_preview` and keeps `schema_version: "1.0"`.
+
 ### Dedicated task audit table
 
 HITL lifecycle actions and tenant approval-policy changes are written to
@@ -250,7 +260,7 @@ OIDC `sub`, then the tenant id.
 
 Recorded event types:
 
-* `task.paused` — manual `POST /api/v1/tasks/{id}/pause` (`reason`, `manual: true`) and orchestrator gated-tool pause (`tool`, `reason`)
+* `task.paused` — manual `POST /api/v1/tasks/{id}/pause` (`reason`, `manual: true`) and orchestrator gated-tool pause (`tool`, `reason`, plus redacted `preview_risk_level`, `preview_source`, and `preview_summary` when a preview was stored)
 * `task.resumed` — `POST .../resume` (`approval_scope`, `reexecute`, `has_note`)
 * `task.rejected` — `POST .../reject` (`has_note`)
 * `task.approval_bypassed` — a run-scoped grant skipped a pause (`tool`, `grant_scope: "run"`)
@@ -463,7 +473,9 @@ cross-tenant non-admin → 404). The HTTP route always redacts secrets.
 `redact_secrets` walks the bundle and replaces values under sensitive keys
 (`authorization`, `api_key`, `token`, `password`, `x-admin-key`, …) and
 inline `Bearer …` / `sk-…` / `ghp_…` patterns with `[redacted]`, so a
-bundle can be committed as a golden CI fixture.
+bundle can be committed as a golden CI fixture. A paused gated task also
+exports the redacted dry-run as `hitl.action_preview` and
+`task.hitl_action_preview`.
 
 Offline replay does not call live tool handlers. `StubToolRegistry` clones
 the process `ToolRegistry` and returns recorded stub outputs. Matching
@@ -504,7 +516,7 @@ quantity per tenant. The response stays `billing: stub`. Details: [EVAL.md](EVAL
 | Golden-task runner: ordered-subset default, optional `PROAGENT_EVAL_JUDGE=llm` with ordered-subset fallback | Live LangSmith datasets; multi-criterion numeric judges |
 | Structured run replay export (`GET /api/v1/tasks/{id}/replay`) and offline deterministic tool-stub replay / eval (`proagent_os/harness/replay.py`) | Full specialist message-history replay; hosted trajectory dashboards |
 | Docs mapping to platform patterns | Guardrail interrupts mid-tool-batch with policy engines |
-| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, and a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit` | Session-wide grants that outlive one task |
+| Task-run HITL mid-loop resume, execute-on-approve, recover of `running` + a finished execute receipt (no second invoke), a safe receipt summary on `GET /api/v1/tasks` and `GET /api/v1/tasks/{id}`, dedicated `task.decide` RBAC on resume/reject, a cross-process HITL run lease with monotonic fencing tokens (`hitl_run_leases`, `PROAGENT_HITL_LEASE_TTL_S`), run-scoped approval grants (`scope` once or run) that last across later calls to the same gated tool in the same task, a dedicated task audit table (`task_audit_events`) with `GET /api/v1/tasks/{id}/audit` and `GET /api/v1/tenants/{id}/audit`, and typed HITL action dry-run previews (`Tool.preview()`, schema fallback, `hitl_action_preview`) | Session-wide grants that outlive one task |
 | Session / conversation compaction stub (`summary` + keep last N; optional LLM summarizer flag, default extractive) | Dedicated compaction model, tiktoken budgets, per-tenant limits |
 | Boundary-aware specialist-loop context compaction (`PROAGENT_CONTEXT_COMPACT_*`, default off): prune old bulky tool results, fold middle atomic groups, keep `tool_call_id` pairing; per-tenant overrides in `tenant_context_policies` with optional `tiktoken` counting and heuristic fallback | Dedicated compaction model |
 | Tool JSON-schema validation before execute (`PROAGENT_TOOL_SCHEMA_STRICT`); opt-in OpenAI `strict: true` tool schemas (`PROAGENT_LLM_STRICT_TOOLS`, default false) with optional-null stripping and `PROAGENT_TOOL_VALIDATE_ARGS`; opt-in process-wide tool approval (`PROAGENT_TOOL_APPROVAL_REQUIRED`, default empty) plus per-tenant approval policy overrides (`tenant_approval_policies`); per-tool execution timeout (`PROAGENT_TOOL_TIMEOUT_S`, default 30s; `PROAGENT_TOOL_TIMEOUTS` overrides); opt-in per-tool / per-tenant rate limits (`PROAGENT_TOOL_RATE_LIMITS`, default empty) | Generated Pydantic models per tool |

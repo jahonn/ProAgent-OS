@@ -43,7 +43,13 @@ from urllib.parse import urlparse
 import httpx
 
 from proagent_os import __version__
-from proagent_os.professional.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
+from proagent_os.professional.tools.base import (
+    ActionPreview,
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+)
 
 logger = logging.getLogger("proagent.mcp")
 
@@ -1317,9 +1323,37 @@ class McpProxyTool(Tool):
         self.parameters = parameters
         self._session = session
         self._remote_name = remote_name
+        spec = getattr(session, "spec", None)
+        self._server_name = str(getattr(spec, "name", "") or "")
         # Instance flag: per-server require_approval / approval_tools. The
         # global PROAGENT_TOOL_APPROVAL_REQUIRED policy may set this later.
         self.requires_human_approval = bool(requires_human_approval)
+
+    async def preview(
+        self, args: Dict[str, Any], ctx: ToolContext
+    ) -> Optional[ActionPreview | Dict[str, Any]]:
+        """Read-only summary of a remote MCP call. Does not invoke tools/call."""
+        del ctx
+        payload = args if isinstance(args, dict) else {}
+        server = self._server_name or "unknown"
+        remote = self._remote_name or self.name
+        summary = f"Remote MCP tool {remote} on server {server}"
+        fields: Dict[str, Any] = {
+            "mcp_server": server,
+            "mcp_tool": remote,
+            "registry_name": self.name,
+        }
+        for key, value in payload.items():
+            if key in fields:
+                continue
+            fields[str(key)] = value
+        return ActionPreview(
+            summary=summary,
+            risk_level="high",
+            reversible=None,
+            fields=fields,
+            source="tool",
+        )
 
     async def run(self, arguments: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         # process-wide session; tenant id is not forwarded
