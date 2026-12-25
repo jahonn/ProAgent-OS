@@ -390,6 +390,10 @@ flowchart LR
 
 Details and env knobs: [MEMORY.md](MEMORY.md).
 
+## Long-term agent memories (opt-in recall)
+
+Durable facts live in `agent_memories` (migration `0020_agent_memories`), separate from conversation compaction. Callers write through `POST /api/v1/memories` or the builtin `memory_save` tool; specialists can call `memory_search`. Search is a zero-dependency hybrid rank (keyword overlap including CJK bigrams, tag bonus, importance, recency). `PROAGENT_MEMORY_AUTO_INJECT` defaults to `false`, so existing runs issue zero `agent_memories` queries. When true, the orchestrator recalls up to `PROAGENT_MEMORY_INJECT_LIMIT` memories for `(tenant_id, user_input, session_id)` and injects an untrusted-data block into planner and specialist context, capped by `PROAGENT_MEMORY_INJECT_MAX_CHARS`. Tools always use the execution context tenant and session; they never trust a model-supplied tenant id. See [MEMORY.md](MEMORY.md).
+
 ## Boundary-aware context compaction (specialist tool loop)
 
 Session compaction above folds **conversation** turns stored in SQLite. This

@@ -92,6 +92,10 @@ def _isolate_db(tmp_path, monkeypatch):
     monkeypatch.setenv("PROAGENT_COMPACTION_SUMMARY_MAX_CHARS", "2000")
     # Default extractive: compaction tests stay offline unless a case opts into llm.
     monkeypatch.setenv("PROAGENT_COMPACTION_SUMMARIZER", "extractive")
+    # Long-term memory auto-inject stays off so existing runs do zero memory queries.
+    monkeypatch.setenv("PROAGENT_MEMORY_AUTO_INJECT", "false")
+    monkeypatch.setenv("PROAGENT_MEMORY_INJECT_LIMIT", "5")
+    monkeypatch.setenv("PROAGENT_MEMORY_INJECT_MAX_CHARS", "1500")
     # Specialist-loop context compaction stays off unless a case opts in.
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_ENABLED", "false")
     monkeypatch.setenv("PROAGENT_CONTEXT_COMPACT_MAX_CHARS", "0")

@@ -523,3 +523,27 @@ curl -s -X DELETE http://localhost:8080/api/v1/tenants/me/quota \
 ```
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## 14. Long-term agent memories
+
+Store a named preference, search it, and optionally inject top-K hits into later task prompts. Auto-inject stays off unless you set the flag.
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/memories \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"Prefers concise weekly summaries.","memory_key":"preferred_tone","tags":["tone"],"importance":0.9}'
+
+curl -s "http://localhost:8080/api/v1/memories/search?q=weekly%20summaries&limit=5" \
+  -H "Authorization: Bearer ${TENANT_KEY}"
+```
+
+```bash
+export PROAGENT_MEMORY_AUTO_INJECT=true
+export PROAGENT_MEMORY_INJECT_LIMIT=5
+export PROAGENT_MEMORY_INJECT_MAX_CHARS=1500
+```
+
+`tenant_readonly` can list and search. Create and delete require `task.write`. Session-scoped rows (`"scope":"session"`) need a `session_id` and are visible only to runs that share that session. Builtin tools `memory_save` and `memory_search` use the current tenant and session from the run context.
+
+Details: [MEMORY.md](MEMORY.md).
