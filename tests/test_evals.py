@@ -12,6 +12,7 @@ from proagent_os.db import get_db, new_id, utcnow
 from proagent_os.harness.dlp import upsert_policy
 from proagent_os.harness.evals import (
     EvalError,
+    _graders_for_case,
     compare_runs,
     create_case,
     create_suite,
@@ -20,6 +21,7 @@ from proagent_os.harness.evals import (
     import_cases_from_feedback,
     run_suite,
 )
+from proagent_os.harness.quotas import upsert_tenant_quota
 from proagent_os.harness.feedback import record_feedback
 from proagent_os.harness.prompts import (
     create_prompt_version,
@@ -419,6 +421,8 @@ async def test_deterministic_graders() -> None:
 
     with pytest.raises(EvalError, match="regex"):
         await grade_output("x", [{"type": "regex", "pattern": "(a+)+"}])
+    with pytest.raises(EvalError, match="regex"):
+        await grade_output("x", [{"type": "regex", "pattern": "(a|aa)+$"}])
 
 
 @pytest.mark.asyncio
@@ -616,3 +620,87 @@ async def test_run_compare_and_regression_gate() -> None:
         body = compared.json()
         assert "pass_rate_delta" in body
         assert "regressed_case_ids" in body
+
+
+def test_default_graders_are_provider_independent() -> None:
+    graders = _graders_for_case({"graders": []}, {"expected_output": None, "expected_tools": []})
+    assert graders == []
+    covered = _graders_for_case(
+        {"graders": [{"type": "tool_called", "tool": "kb_search"}]},
+        {"expected_tools": ["kb_search", "http_fetch"]},
+    )
+    tools = [item.get("tool") for item in covered if item.get("type") == "tool_called"]
+    assert tools == ["kb_search", "http_fetch"]
+
+
+@pytest.mark.asyncio
+async def test_regex_rejects_or_bounds_catastrophic_patterns() -> None:
+    with pytest.raises(EvalError, match="regex"):
+        await grade_output("a" * 41 + "b", [{"type": "regex", "pattern": "(a|aa)+$"}])
+
+
+def test_cost_gate_fails_when_spend_rises_from_zero() -> None:
+    passed, summary = evaluate_regression_gate(
+        {"pass_rate": 1.0, "avg_score": 1.0},
+        thresholds={"max_cost_increase_ratio": 1.25},
+        comparison={
+            "pass_rate_delta": 0.0,
+            "avg_score_delta": 0.0,
+            "regressed_case_ids": [],
+            "improved_case_ids": [],
+            "cost_increase_ratio": None,
+            "cost_increased_from_zero": True,
+            "baseline_run_id": "ern_base",
+            "reasons": [],
+        },
+    )
+    assert passed is False
+    assert any("zero baseline" in reason for reason in summary["reasons"])
+
+    zero_ok, _ = evaluate_regression_gate(
+        {"pass_rate": 1.0, "avg_score": 1.0},
+        thresholds={"max_cost_increase_ratio": 1.25},
+        comparison={
+            "pass_rate_delta": 0.0,
+            "avg_score_delta": 0.0,
+            "regressed_case_ids": [],
+            "improved_case_ids": [],
+            "cost_increase_ratio": 1.0,
+            "cost_increased_from_zero": False,
+            "baseline_run_id": "ern_base",
+            "reasons": [],
+        },
+    )
+    assert zero_ok is True
+
+
+@pytest.mark.asyncio
+async def test_eval_run_respects_tenant_quota() -> None:
+    tenant_id = _insert_tenant("Quota Eval Co")
+    suite = create_suite(
+        tenant_id,
+        "quota suite",
+        graders=[{"type": "contains", "value": "MockLLM"}],
+    )
+    create_case(tenant_id, suite["id"], "Summarize conversion")
+    upsert_tenant_quota(tenant_id, daily_max_tasks=1)
+    first = await run_suite(tenant_id, suite["id"])
+    assert first["status"] == "completed"
+    with pytest.raises(Exception) as excinfo:
+        await run_suite(tenant_id, suite["id"])
+    from proagent_os.harness.quotas import TenantQuotaExceeded
+
+    assert isinstance(excinfo.value, TenantQuotaExceeded)
+
+    with _client() as client:
+        tenant_row = get_db().fetchone(
+            "SELECT api_key FROM tenants WHERE id=?", (tenant_id,)
+        )
+        headers = _headers(tenant_row["api_key"])
+        blocked = client.post(
+            f"/api/v1/evals/suites/{suite['id']}/runs",
+            headers=headers,
+            json={},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"] == "tenant_quota_exceeded"

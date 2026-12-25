@@ -12,9 +12,15 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from proagent_os.auth import TenantDep, enforce, enforce_if_scoped
-from proagent_os.harness.audit import resolve_audit_actor
+from proagent_os.harness.audit import (
+    EVENT_QUOTA_EXCEEDED,
+    record_principal_audit_event,
+    resolve_audit_actor,
+)
+from proagent_os.harness.quotas import TenantQuotaExceeded
 from proagent_os.harness.evals import (
     DEFAULT_LIST_LIMIT,
     EvalError,
@@ -220,7 +226,7 @@ async def create_eval_run(
     suite_id: str,
     tenant: TenantDep,
     body: Optional[EvalRunCreate] = None,
-) -> dict:
+) -> Any:
     tenant_id = _require_writer(tenant)
     payload = body or EvalRunCreate()
     try:
@@ -237,6 +243,26 @@ async def create_eval_run(
     except EvalError as exc:
         _raise_validation(exc)
         raise
+    except TenantQuotaExceeded as exc:
+        try:
+            record_principal_audit_event(
+                tenant,
+                EVENT_QUOTA_EXCEEDED,
+                tenant_id=tenant_id,
+                details={
+                    "window": exc.window,
+                    "metric": exc.metric,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                },
+            )
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=429,
+            content=exc.as_detail(),
+            headers={"Retry-After": str(exc.retry_after_s)},
+        )
     return _scrub(tenant_id, run)
 
 

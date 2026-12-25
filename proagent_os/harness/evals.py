@@ -12,6 +12,7 @@ and applies outbound DLP scrubbing before the case is stored.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -37,6 +38,7 @@ from proagent_os.harness.prompts import (
     pinned_prompt_versions,
     validate_prompt_name,
 )
+from proagent_os.harness.quotas import TenantQuotaExceeded, check_tenant_quota
 from proagent_os.harness.structured_output import (
     OutputSchemaError,
     parse_and_validate,
@@ -55,6 +57,7 @@ MAX_CASES_PER_SUITE = 500
 MAX_GRADERS = 32
 MAX_REGEX_PATTERN = 200
 MAX_REGEX_HAYSTACK = 32_000
+REGEX_TIMEOUT_S = 0.25
 MAX_OUTPUT_PREVIEW = 2000
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 500
@@ -500,6 +503,8 @@ async def run_suite(
         if str(baseline.get("suite_id") or "") != str(suite["id"]):
             raise EvalError("baseline_run_id must belong to the same suite")
 
+    check_tenant_quota(owner)
+
     now = utcnow()
     run_id = new_id("ern")
     run_row = {
@@ -545,7 +550,23 @@ async def run_suite(
     results: List[Dict[str, Any]] = []
     try:
         with pinned_prompt_versions(pins):
-            for case in cases:
+            for index, case in enumerate(cases):
+                try:
+                    check_tenant_quota(owner)
+                except TenantQuotaExceeded as exc:
+                    if not results:
+                        raise
+                    for remaining in cases[index:]:
+                        results.append(
+                            _quota_skipped_result(
+                                owner,
+                                remaining,
+                                run_id=run_id,
+                                error=str(exc),
+                                db=store,
+                            )
+                        )
+                    break
                 results.append(
                     await _run_one_case(
                         owner,
@@ -555,6 +576,18 @@ async def run_suite(
                         db=store,
                     )
                 )
+    except TenantQuotaExceeded:
+        store.update(
+            "eval_runs",
+            {
+                "status": "failed",
+                "completed_at": utcnow(),
+                "regression_summary_json": dumps({"error": "tenant_quota_exceeded"}),
+            },
+            "id=? AND tenant_id=?",
+            (run_id, owner),
+        )
+        raise
     except Exception as exc:
         store.update(
             "eval_runs",
@@ -699,10 +732,13 @@ def compare_runs(
     baseline_score = _as_float(baseline.get("avg_score"))
     current_cost = _as_float(current.get("total_cost_usd"))
     baseline_cost = _as_float(baseline.get("total_cost_usd"))
-    cost_ratio = None
+    cost_increased_from_zero = baseline_cost <= 0 and current_cost > 0
+    cost_ratio: Optional[float]
     if baseline_cost > 0:
         cost_ratio = round(current_cost / baseline_cost, 6)
-    elif current_cost > 0:
+    elif current_cost <= 0:
+        cost_ratio = 1.0
+    else:
         cost_ratio = None
 
     case_ids = sorted(set(current_map) | set(baseline_map))
@@ -732,6 +768,7 @@ def compare_runs(
         "pass_rate_delta": pass_rate_delta,
         "avg_score_delta": avg_score_delta,
         "cost_increase_ratio": cost_ratio,
+        "cost_increased_from_zero": cost_increased_from_zero,
         "regressed_case_ids": regressed,
         "improved_case_ids": improved,
         "reasons": reasons,
@@ -780,6 +817,9 @@ def evaluate_regression_gate(
         payload["regressed_case_ids"] = list(comparison.get("regressed_case_ids") or [])
         payload["improved_case_ids"] = list(comparison.get("improved_case_ids") or [])
         payload["cost_increase_ratio"] = comparison.get("cost_increase_ratio")
+        payload["cost_increased_from_zero"] = bool(
+            comparison.get("cost_increased_from_zero")
+        )
         payload["baseline_run_id"] = comparison.get("baseline_run_id")
         drop = parsed.get("max_pass_rate_drop")
         delta = comparison.get("pass_rate_delta")
@@ -799,7 +839,12 @@ def evaluate_regression_gate(
             )
         cost_ratio_limit = parsed.get("max_cost_increase_ratio")
         cost_ratio = comparison.get("cost_increase_ratio")
-        if (
+        if cost_ratio_limit is not None and comparison.get("cost_increased_from_zero"):
+            reasons.append(
+                "cost increased from a zero baseline and exceeds "
+                f"max_cost_increase_ratio {float(cost_ratio_limit):.4f}"
+            )
+        elif (
             cost_ratio_limit is not None
             and cost_ratio is not None
             and float(cost_ratio) > float(cost_ratio_limit) + 1e-12
@@ -1009,11 +1054,16 @@ def _graders_for_case(
     ):
         combined.append({"type": "contains", "value": str(expected_output)})
     expected_tools = list(case.get("expected_tools") or [])
-    if expected_tools and "tool_called" not in types:
-        for name in expected_tools:
-            combined.append({"type": "tool_called", "tool": str(name)})
-    if not combined:
-        combined.append({"type": "contains", "value": "MockLLM"})
+    covered_tools = {
+        str(item.get("tool") or item.get("value") or "").strip()
+        for item in combined
+        if str(item.get("type") or "") == "tool_called"
+    }
+    for name in expected_tools:
+        tool_name = str(name or "").strip()
+        if tool_name and tool_name not in covered_tools:
+            combined.append({"type": "tool_called", "tool": tool_name})
+            covered_tools.add(tool_name)
     return combined
 
 
@@ -1043,7 +1093,14 @@ async def _apply_grader(
         pattern = str(spec.get("pattern") or spec.get("value") or "")
         compiled = _compile_safe_regex(pattern, case_sensitive=bool(spec.get("case_sensitive")))
         haystack = output[:MAX_REGEX_HAYSTACK]
-        passed = compiled.search(haystack) is not None
+        try:
+            matched = await asyncio.wait_for(
+                asyncio.to_thread(compiled.search, haystack),
+                timeout=REGEX_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            return _grader_result(kind, False, "regex timed out")
+        passed = matched is not None
         return _grader_result(kind, passed, "matched" if passed else "pattern did not match")
     if kind == "exact_match":
         expected = _grader_text(spec, expected_output)
@@ -1260,6 +1317,15 @@ def _compile_safe_regex(pattern: str, *, case_sensitive: bool = False) -> re.Pat
         raise EvalError(f"regex pattern must be at most {MAX_REGEX_PATTERN} characters")
     if _NESTED_QUANTIFIER_RE.search(text) or _BACKREF_RE.search(text):
         raise EvalError("regex pattern is not allowed")
+    try:
+        from proagent_os.harness.dlp import _custom_pattern_unsafe
+
+        if _custom_pattern_unsafe(text):
+            raise EvalError("regex pattern is not allowed")
+    except EvalError:
+        raise
+    except Exception:
+        pass
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
         return re.compile(text, flags)
@@ -1288,6 +1354,36 @@ def _grader_result(kind: str, passed: bool, reason: str) -> Dict[str, Any]:
         "score": 1.0 if passed else 0.0,
         "reason": reason,
     }
+
+
+def _quota_skipped_result(
+    tenant_id: str,
+    case: Mapping[str, Any],
+    *,
+    run_id: str,
+    error: str,
+    db: Any,
+) -> Dict[str, Any]:
+    row = {
+        "id": new_id("ecr"),
+        "run_id": run_id,
+        "case_id": str(case.get("id") or ""),
+        "tenant_id": tenant_id,
+        "task_id": None,
+        "passed": 0,
+        "score": 0.0,
+        "grader_results_json": dumps(
+            [{"type": "quota", "passed": False, "score": 0.0, "reason": error}]
+        ),
+        "output_preview": "",
+        "latency_ms": 0,
+        "tokens": 0,
+        "cost_usd": 0.0,
+        "error": error,
+        "created_at": utcnow(),
+    }
+    db.insert("eval_case_results", row)
+    return _public_case_result(row)
 
 
 def _aggregate_results(results: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
