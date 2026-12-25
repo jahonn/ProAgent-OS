@@ -115,7 +115,7 @@ def test_migration_0017_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 31
+    assert versions[-1] == 32
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=17")["name"]
         == "0017_task_idempotency"

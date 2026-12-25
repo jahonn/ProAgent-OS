@@ -1097,6 +1097,64 @@ def _migration_0031_custom_http_tools(conn: sqlite3.Connection) -> None:
     _exec_script(conn, _CUSTOM_HTTP_TOOLS_SQL)
 
 
+_EVENT_TRIGGERS_SQL = """
+CREATE TABLE IF NOT EXISTS tenant_event_triggers (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    signing_secret TEXT NOT NULL,
+    signature_header TEXT NOT NULL DEFAULT 'X-ProAgent-Signature-256',
+    delivery_id_header TEXT NOT NULL DEFAULT 'X-Delivery-Id',
+    event_filters_json TEXT NOT NULL DEFAULT '{}',
+    prompt_template TEXT NOT NULL,
+    session_id_template TEXT NOT NULL DEFAULT '',
+    execution_mode TEXT NOT NULL DEFAULT 'background',
+    cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    UNIQUE (tenant_id, name),
+    CHECK (execution_mode IN ('sync', 'background')),
+    CHECK (enabled IN (0, 1)),
+    CHECK (cooldown_seconds >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_event_triggers_tenant
+    ON tenant_event_triggers(tenant_id, name);
+
+CREATE TABLE IF NOT EXISTS event_trigger_deliveries (
+    id TEXT PRIMARY KEY,
+    trigger_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    delivery_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    task_id TEXT,
+    http_status INTEGER,
+    error_message TEXT,
+    payload_sha256 TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (trigger_id) REFERENCES tenant_event_triggers(id),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+    UNIQUE (trigger_id, delivery_key),
+    CHECK (status IN ('dispatched', 'filtered', 'deduplicated', 'rate_limited', 'failed'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_trigger_deliveries_trigger
+    ON event_trigger_deliveries(trigger_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_event_trigger_deliveries_tenant
+    ON event_trigger_deliveries(tenant_id, created_at DESC);
+"""
+
+
+def _migration_0032_event_triggers(conn: sqlite3.Connection) -> None:
+    """Per-tenant inbound webhook event triggers and delivery log."""
+    _exec_script(conn, _EVENT_TRIGGERS_SQL)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "0001_baseline", _migration_0001_baseline),
     Migration(2, "0002_tenant_list_indexes", _migration_0002_tenant_list_indexes),
@@ -1129,6 +1187,7 @@ MIGRATIONS: List[Migration] = [
     Migration(29, "0029_eval_suites", _migration_0029_eval_suites),
     Migration(30, "0030_response_cache", _migration_0030_response_cache),
     Migration(31, "0031_custom_http_tools", _migration_0031_custom_http_tools),
+    Migration(32, "0032_event_triggers", _migration_0032_event_triggers),
 ]
 
 

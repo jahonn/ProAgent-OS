@@ -92,6 +92,9 @@ Managing keys requires `apikey.manage` (`tenant_operator` primary keys have it).
 | `PUT /api/v1/cache/policy`, `DELETE /api/v1/cache/entries`, `DELETE /api/v1/cache/entries/{id}` | `cache.write` | 403 |
 | `GET /api/v1/tools/http`, `GET /api/v1/tools/http/{tool_id}` | `http_tools.read` | allowed; HTTP 404 when `PROAGENT_CUSTOM_HTTP_TOOLS_ENABLED=false` |
 | `POST /api/v1/tools/http`, `PATCH` / `DELETE /api/v1/tools/http/{tool_id}`, `POST /api/v1/tools/http/import-openapi` | `http_tools.write` | 403; HTTP 404 when the feature flag is false |
+| `GET /api/v1/triggers`, `GET /api/v1/triggers/{trigger_id}`, `GET /api/v1/triggers/{trigger_id}/deliveries` | `triggers.read` | allowed; HTTP 404 when `PROAGENT_EVENT_TRIGGERS_ENABLED=false` |
+| `POST /api/v1/triggers`, `PATCH` / `DELETE /api/v1/triggers/{trigger_id}`, `POST .../rotate-secret` | `triggers.write` | 403; HTTP 404 when the feature flag is false |
+| `POST /api/v1/hooks/{trigger_id}` | none (per-trigger HMAC-SHA256) | HTTP 404 when the feature flag is false, the trigger is missing, or the trigger is disabled; HTTP 401 on a missing or invalid signature |
 | `GET /metrics` | none (optional `PROAGENT_PROMETHEUS_METRICS_TOKEN`) | HTTP 404 when `PROAGENT_PROMETHEUS_METRICS_ENABLED=false`; HTTP 401 when a token is set and the bearer is missing or wrong |
 | `GET /healthz`, `GET /readyz` | none (public probes) | HTTP 503 while draining or, for `/readyz`, when SQLite or migrations fail |
 | `POST /api/v1/admin/ops/db/backup`, `POST /api/v1/admin/ops/db/checkpoint`, `GET /api/v1/admin/ops/db/backups` | `ops.write` (admin) | HTTP 404 when `PROAGENT_ADMIN_OPS_ENABLED=false`; tenant keys receive 403 |

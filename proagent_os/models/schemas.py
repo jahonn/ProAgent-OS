@@ -600,6 +600,41 @@ class HttpToolUpdate(BaseModel):
     enabled: Optional[bool] = None
 
 
+class EventTriggerCreate(BaseModel):
+    """POST body for ``/api/v1/triggers``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    prompt_template: str
+    description: str = ""
+    enabled: bool = True
+    signing_secret: Optional[str] = None
+    signature_header: str = "X-ProAgent-Signature-256"
+    delivery_id_header: Optional[str] = "X-Delivery-Id"
+    event_filters: Optional[Dict[str, Any]] = None
+    session_id_template: Optional[str] = None
+    execution_mode: Literal["sync", "background"] = "background"
+    cooldown_seconds: int = Field(default=0, ge=0)
+
+
+class EventTriggerUpdate(BaseModel):
+    """PATCH body for ``/api/v1/triggers/{trigger_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    prompt_template: Optional[str] = None
+    description: Optional[str] = None
+    enabled: Optional[bool] = None
+    signature_header: Optional[str] = None
+    delivery_id_header: Optional[str] = None
+    event_filters: Optional[Dict[str, Any]] = None
+    session_id_template: Optional[str] = None
+    execution_mode: Optional[Literal["sync", "background"]] = None
+    cooldown_seconds: Optional[int] = Field(default=None, ge=0)
+
+
 class HttpToolImportOpenAPI(BaseModel):
     """POST body for ``/api/v1/tools/http/import-openapi``.
 

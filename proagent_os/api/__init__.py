@@ -7,6 +7,7 @@ from proagent_os.api import (
     dashboard,
     dlp,
     evals,
+    event_triggers,
     feedback,
     http_tools,
     kb,
@@ -50,4 +51,6 @@ api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboar
 api_router.include_router(a2a.rpc_router, prefix="/a2a", tags=["a2a"])
 api_router.include_router(mcp_server.router, prefix="/mcp", tags=["mcp"])
 api_router.include_router(http_tools.router, prefix="/tools/http", tags=["http-tools"])
+api_router.include_router(event_triggers.router, prefix="/triggers", tags=["event-triggers"])
+api_router.include_router(event_triggers.hooks_router, prefix="/hooks", tags=["event-triggers"])
 api_router.include_router(ops.router, prefix="/admin/ops", tags=["ops"])

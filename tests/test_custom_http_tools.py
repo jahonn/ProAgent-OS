@@ -180,7 +180,7 @@ def test_migration_0031_schema_and_idempotency() -> None:
         row["version"]
         for row in db.fetchall("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert versions[-1] == 31
+    assert versions[-1] == 32
     assert (
         db.fetchone("SELECT name FROM schema_migrations WHERE version=31")["name"]
         == "0031_custom_http_tools"

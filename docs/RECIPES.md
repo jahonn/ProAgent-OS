@@ -1016,7 +1016,24 @@ curl -s -X POST http://localhost:8080/api/v1/tools/http/import-openapi \
 
 The stored name `weather` is invoked as `http_weather`. List/get responses include `secret_header_names` and omit secret values. POST/PUT/PATCH/DELETE tools default to HITL approval.
 
-## 30. Prometheus scrape, Kubernetes probes, and SQLite hot backup
+## 30. Opt-in inbound webhook event triggers
+
+Default is off: `/api/v1/triggers` and `POST /api/v1/hooks/{trigger_id}` return HTTP 404. Enable the process flag, create a trigger, store the signing secret from the create response, and point GitHub, Stripe, Zendesk, Linear, Alertmanager, Shopify, or a custom app at the hook URL.
+
+```bash
+export PROAGENT_EVENT_TRIGGERS_ENABLED=true
+export PROAGENT_EVENT_TRIGGERS_MAX_BODY_BYTES=262144
+export PROAGENT_EVENT_TRIGGERS_TIMESTAMP_TOLERANCE_SECONDS=300
+
+curl -s -X POST http://localhost:8080/api/v1/triggers \
+  -H "Authorization: Bearer ${TENANT_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"github-issues","prompt_template":"Triage issue {{issue.title}} by {{sender.login}}","event_filters":{"action":"opened","issue.state":["open","reopened"]},"session_id_template":"gh-{{repository.name}}-{{issue.number}}","execution_mode":"background"}'
+```
+
+The create response includes `signing_secret` and `hook_url` once. Later GET/list omit the secret. Sign the raw body with HMAC-SHA256 and send `X-ProAgent-Signature-256: sha256=<hex>` (or `X-Hub-Signature-256`). Optional `X-Delivery-Id` deduplicates retries. Optional `X-ProAgent-Timestamp` is checked against the replay window. Rotate with `POST /api/v1/triggers/{id}/rotate-secret`. Inspect `GET /api/v1/triggers/{id}/deliveries`. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [AUTH.md](AUTH.md).
+
+## 31. Prometheus scrape, Kubernetes probes, and SQLite hot backup
 
 Leave `PROAGENT_PROMETHEUS_METRICS_ENABLED=false` and `PROAGENT_ADMIN_OPS_ENABLED=false` (defaults) to keep `/metrics` and `/api/v1/admin/ops/*` at HTTP 404. `GET /health` stays the historical check. Orchestrators should use `/healthz` and `/readyz`.
 
